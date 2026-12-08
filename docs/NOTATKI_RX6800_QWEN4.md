@@ -26,12 +26,24 @@ Profil `launch-gsq-rco-iq3_xxs-128k`, port 8080, **dostępny w sieci lokalnej** 
 | rekurencja GDN | `env STRATA_GDN_HEAD=1`, `STRATA_GDN_PP=1` | +2-3% |
 | #7519 gęste int8 | binarka + 6 x `env STRATA_DENSE_I8*` | +12% |
 | bez zapisu cache na dysk | `args --conversation-spill-mib 0` | (krótkie odpowiedzi, nie prompt) |
+| krótkie czaty nie wypychają długich | `args --conversation-cache-min-tokens 2000` | (cache rozmów) |
+| fused router/plan | `env STRATA_Q4_OPT=1` | dekodowanie +5-10% |
 
 Prompt 32K: ok. 1240 tok/s na świeżym buildzie, ok. 2200 tok/s po zmianach (z różnych przebiegów, orientacyjnie).
 Dekodowanie: `Q4_OPT` daje +5-10%; mieszanka z MTP ok. 109 tok/s (zmierzone z włączonym `Q4_OPT`).
 
-**Binarka:** `build-q4lite-q4opt/strata` (`main` + łatka `Q4_OPT`); bez łatki: `build-q4lite-main/strata`. Kopie robocze `Strata-dense` i `Strata-decode`
-usunięte. Przebudowa: `cmake --build build-q4lite-main --target strata`.
+**Start (np. po restarcie komputera):** `strata runtime start --profile launch-gsq-rco-iq3_xxs-128k --wait 600`;
+stop: `strata runtime stop --profile …`. Autostartu nie ustawiałem.
+
+**MTP w użyciu:** warstwa drafta wbudowana w GGUF od ISTA-DASLab (`blk.40`, pliki w `prepared/…/mtp-rt-blk40`):
+eksperci Q4_K, projekcje Q8_0, hyper-connections BF16; ok. 540 MiB VRAM; `--spec 3 --spec-min-p 0.5`.
+
+**Binarka:** `build-q4lite-main/strata`, przebudowana z `main` (`bc15b47c3`) i wpisana w `exe`. Sprawdzona: 6/6 prób z `t.py` poprawnych.
+Poprzednia: `build-q4lite-q4opt/strata`, kopia
+konfiguracji `.before-rebuild`. Przebudowa: `cmake --build build-q4lite-main --target strata`.
+
+**Start przez SSH:** konto `user` jest w grupie `render` (dodane 2026-12-08). W sesjach otwartych wcześniej
+(np. stary serwer tmux) uruchamiać przez `sg render -c '…'`.
 
 **Git:** na `main` (i na GitHubie) są #8738, #8397, #7519, tabela rocBLAS, test GDN i te notatki. Dekodowanie
 (`Q4_OPT`) też jest na `main`.
@@ -57,6 +69,23 @@ długie zadania z kodem, praca przez wiele godzin ze wszystkimi zmianami naraz.
 - Powrót do tylko lokalnego: `overrides.host` = `127.0.0.1` w tym pliku, restart. Kopie sprzed zmiany:
   `…/launch/gsq-rco-iq3_xxs-128k.json.before-lan` i `…/launch/profile-gsq.before-lan`.
 - `strata launch --status` i `runtime` nadal pokazują `127.0.0.1`; faktyczny nasłuch pokaże `ss -tln`.
+
+## Inne karty (raporty społeczności z `docs/bench-results`, nie sprawdzane przeze mnie)
+
+Różne wersje modelu, silnika i narzędzia, więc tylko orientacyjnie.
+
+| Karta | Model | Prompt 16K | Dekodowanie |
+|---|---|---|---|
+| RTX 5090 | UD-Q4_K_XL | 8400 | 233 (MTP 293) |
+| RTX 4090 | IQ3_XXS | 5400 | 258 |
+| RTX 4070 | UD-Q4_K_XL | 4580 | 133 |
+| RTX 3090 | UD-Q4_K_M | 4410 | 144 |
+| RX 7900 XTX | UD-Q4_K_XL | 3400-3770 | 116 (MTP) |
+| R9700 | GSQ-RCO IQ3_XXS | ok. 3200 | ok. 85 |
+| RX 6900 XT | Q6_K | 2460 | 104 |
+| **RX 6800 (ta)** | GSQ-RCO IQ3_XXS | ok. 2250 | ok. 90 czat, ok. 110 mieszanka |
+| RTX 2080 Ti | Q4_K_M | 1740 | 90 |
+| Radeon VII | IQ3_XXS | 515 | 50 |
 
 ## Build
 
@@ -397,8 +426,7 @@ Na włączonej konfiguracji, binarka z `main` (`~/strata-stability-2026-12-08/`)
 ## Następne kroki
 
 1. Używać i obserwować (log: błędy, `paused the GPU`).
-2. Obserwować `Q4_OPT` w pracy z agentem. Przy okazji przebudować `build-q4lite-main` z `main` i przestawić `exe`
-   (obecny `build-q4lite-q4opt` powstał z usuniętej kopii roboczej, więc nie da się go przebudować).
+2. Obserwować `Q4_OPT` w pracy z agentem.
 3. ~~MTP~~ sprawdzone, ustawienie domyślne jest najlepsze z mierzonych.
 4. Później: `STRATA_HC_PERSIST=1`, `STRATA_PF_FUSED=1`, `STRATA_SELECT_SIMT`, taktowanie (`sudo`).
 5. Z niskim priorytetem: pauzy GPU, cache i PLE na NVMe.
