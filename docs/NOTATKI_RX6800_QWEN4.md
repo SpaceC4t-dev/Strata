@@ -375,6 +375,13 @@ niedokończony. Test długiej pracy jest napisany i nieuruchomiony: `~/strata-st
 
 ## Jak mierzyć
 
+Skrypty i surowe wyniki porównań A/B z 2026-12-08: `~/strata-measurements-2026-12-08/` (`pf.py` prompt 4K/16K/32K,
+`t.py` 6 prób kontrolnych, `ab*.sh` i `ab*.out` poszczególne łatki, `qd.*` test jakości #7519, wzorzec odpowiedzi
+`pa-off.answers.txt`). Skrypty mają wpisane ścieżki katalogu tymczasowego (zmienna `S`) i starych buildów, więc przed
+ponownym użyciem trzeba je poprawić; przy włączonym kluczu API trzeba też dodać nagłówek `Authorization`.
+
+Wbudowany benchmark:
+
 ```sh
 ~/.local/share/strata/terminal/0.1.77/python/bin/python3.12 terminal/tools/strata_bench.py \
     --url http://127.0.0.1:8080 --long --out KATALOG_POZA_REPO
