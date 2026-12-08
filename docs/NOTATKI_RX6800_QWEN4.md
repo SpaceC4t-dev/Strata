@@ -28,13 +28,13 @@ Profil `launch-gsq-rco-iq3_xxs-128k`, port 8080, **dostępny w sieci lokalnej** 
 | bez zapisu cache na dysk | `args --conversation-spill-mib 0` | (krótkie odpowiedzi, nie prompt) |
 
 Prompt 32K: ok. 1240 tok/s na świeżym buildzie, ok. 2200 tok/s po zmianach (z różnych przebiegów, orientacyjnie).
-Dekodowanie bez zmian (84 tok/s w teście kontrolnym).
+Dekodowanie: `Q4_OPT` daje +5-10%; mieszanka z MTP ok. 109 tok/s (zmierzone z włączonym `Q4_OPT`).
 
-**Binarka:** `build-q4lite-main/strata`, zbudowana z `main`. Kopie robocze `Strata-dense` i `Strata-decode`
+**Binarka:** `build-q4lite-q4opt/strata` (`main` + łatka `Q4_OPT`); bez łatki: `build-q4lite-main/strata`. Kopie robocze `Strata-dense` i `Strata-decode`
 usunięte. Przebudowa: `cmake --build build-q4lite-main --target strata`.
 
 **Git:** na `main` (i na GitHubie) są #8738, #8397, #7519, tabela rocBLAS, test GDN i te notatki. Dekodowanie
-(`Q4_OPT`) istnieje tylko jako łatka `~/strata-decode-q4opt/q4opt.patch`.
+(`Q4_OPT`) też jest na `main`.
 
 **Cofanie:** kopie konfiguracji z końcówką `.before-fresh-build` (oryginał), `.before-8738`, `.before-8397`,
 `.before-gdn`, `.before-7519`, `.before-lan`, `.before-main-build`, `.before-mintokens`. Kopie `.before-7519`
@@ -339,7 +339,9 @@ Czytane README i wybrane dokumenty, nie kod. Nic nie przeniesione, nic nie zmier
   krótka odpowiedź 91 -> 97 tok/s, po prompcie 4K 86 -> 95, po 16K 86 -> 90, 1200 tokenów 116-120 -> 128-130.
   Prompt bez zmian, kontrole 11/12 w obu. Odpowiedzi różnią się sformułowaniami (inne zaokrąglenia); wariant
   włączony jest powtarzalny. Nie zrobiono testu hasła ani testu zgodności samych kerneli.
-- **Nie włączone** (najpierw stabilizacja). Łatka na `main`: `~/strata-decode-q4opt/q4opt.patch`.
+- **Włączone** (`env STRATA_Q4_OPT=1`, `exe` = `build-q4lite-q4opt/strata`). Test na działającym serwerze
+  (`~/strata-decode-q4opt/live.out`): hasło 6/6 (32K i 128K), kontrole 11/12, narzędzia 4/4, `stab.py` 0 problemów,
+  `evict.py` ok, log bez błędów. Cofanie: kopia `.before-q4opt`. Kod jest na `main`.
 - Autor #8346 na RX 7900 XTX: ok. +5% bez MTP, 1,6-4% z MTP.
 
 ## Co zostało sprawdzone (dziennik)
@@ -361,6 +363,22 @@ Czytane README i wybrane dokumenty, nie kod. Nic nie przeniesione, nic nie zmier
 | Pauzy GPU | głównie kompaktowanie i `munmap`; brak naprawy |
 | `STRATA_ARENA_PIN_GIB=none` | brak wykazanego efektu |
 
+## MTP (2026-12-08)
+
+`~/strata-mtp-2026-12-08/mtp.py`: 8 różnych zapytań, łączne tokeny / łączny czas dekodowania, 2 przebiegi.
+
+| `--spec` (próg 0,5) | tok/s | drafty przyjęte |
+|---|---|---|
+| bez MTP (`--spec 2`) | 76 | ok. 56% |
+| 2 | 101-103 | 3061/3500 |
+| **3 (domyślne, zostaje)** | **108-110** | 3650/4490 |
+| 4 | 105-106 | 3738/4955 |
+| 6 | 101-104 | 3700/5200 |
+
+Progu `--spec-min-p` **nie udało się zmierzyć**: serwer dla Qwen4 GGUF zawsze wpisuje 0,5 (`gguf_spec_args` w
+`strata_control/qwen4_family.py`), a podanie `--mtp` wprost w `args` kończy się wycięciem MTP. Wymagałoby to zmiany
+kodu; odpuszczone jako mało obiecujące.
+
 ## Stabilizacja (2026-12-08)
 
 Na włączonej konfiguracji, binarka z `main` (`~/strata-stability-2026-12-08/`):
@@ -379,8 +397,9 @@ Na włączonej konfiguracji, binarka z `main` (`~/strata-stability-2026-12-08/`)
 ## Następne kroki
 
 1. Używać i obserwować (log: błędy, `paused the GPU`).
-2. Dekodowanie `Q4_OPT` (+5-10%): przed włączeniem test hasła i dłuższe użycie.
-3. Strojenie MTP (`--spec`, `--spec-min-p`).
+2. Obserwować `Q4_OPT` w pracy z agentem. Przy okazji przebudować `build-q4lite-main` z `main` i przestawić `exe`
+   (obecny `build-q4lite-q4opt` powstał z usuniętej kopii roboczej, więc nie da się go przebudować).
+3. ~~MTP~~ sprawdzone, ustawienie domyślne jest najlepsze z mierzonych.
 4. Później: `STRATA_HC_PERSIST=1`, `STRATA_PF_FUSED=1`, `STRATA_SELECT_SIMT`, taktowanie (`sudo`).
 5. Z niskim priorytetem: pauzy GPU, cache i PLE na NVMe.
 
