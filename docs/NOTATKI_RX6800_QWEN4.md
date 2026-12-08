@@ -30,14 +30,15 @@ Profil `launch-gsq-rco-iq3_xxs-128k`, port 8080, **dostępny w sieci lokalnej** 
 Prompt 32K: ok. 1240 tok/s na świeżym buildzie, ok. 2200 tok/s po zmianach (z różnych przebiegów, orientacyjnie).
 Dekodowanie bez zmian (84 tok/s w teście kontrolnym).
 
-**Binarka:** `~/repos/Strata-dense/build-q4lite-dense/strata`. Kod jest już na `main`, ale serwer korzysta z tego
-katalogu: usunięcie kopii roboczej zatrzyma serwer przy następnym starcie (do czasu przebudowy i zmiany `exe`).
+**Binarka:** `build-q4lite-main/strata`, zbudowana z `main`. Kopie robocze `Strata-dense` i `Strata-decode`
+usunięte. Przebudowa: `cmake --build build-q4lite-main --target strata`.
 
-**Git:** na `main` (i na GitHubie) są #8738, #8397, #7519, tabela rocBLAS, test GDN i te notatki. Niezacommitowane są
-tylko prace nad dekodowaniem (`q4-decode-opt`).
+**Git:** na `main` (i na GitHubie) są #8738, #8397, #7519, tabela rocBLAS, test GDN i te notatki. Dekodowanie
+(`Q4_OPT`) istnieje tylko jako łatka `~/strata-decode-q4opt/q4opt.patch`.
 
 **Cofanie:** kopie konfiguracji z końcówką `.before-fresh-build` (oryginał), `.before-8738`, `.before-8397`,
-`.before-gdn`, `.before-7519`. Zatrzymać serwer, przywrócić plik, `strata runtime start --profile …`.
+`.before-gdn`, `.before-7519`, `.before-lan`, `.before-main-build`, `.before-mintokens`. Kopie `.before-7519`
+do `.before-main-build` mogą wskazywać na usunięty katalog `Strata-dense`: po przywróceniu poprawić `exe`. Zatrzymać serwer, przywrócić plik, `strata runtime start --profile …`.
 Ponowne `strata launch` może nadpisać zmiany (niesprawdzone). Działający serwer po edycji konfiguracji restartuje się
 przez `strata runtime restart --profile … --plan --allow-source-migration`, potem bez `--plan` z
 `--if-source-sha256` z planu.
@@ -360,18 +361,28 @@ Czytane README i wybrane dokumenty, nie kod. Nic nie przeniesione, nic nie zmier
 | Pauzy GPU | głównie kompaktowanie i `munmap`; brak naprawy |
 | `STRATA_ARENA_PIN_GIB=none` | brak wykazanego efektu |
 
+## Stabilizacja (2026-12-08)
+
+Na włączonej konfiguracji, binarka z `main` (`~/strata-stability-2026-12-08/`):
+
+- Testy kerneli: `native_i8_parity` all ok, `qsa_pattn_parity` 468/0, `hip_gdn_rec_head` 0 błędów. 6 prób kontrolnych
+  identycznych.
+- `stab.py` (rozmowa do ok. 127K, kod kontrolny z dowolnej wcześniejszej tury, narzędzia, krótkie rozmowy obok):
+  wszystkie kody i wywołania narzędzi poprawne, silnik się nie restartował, RAM +ok. 350 MiB, dwie pauzy GPU
+  po ok. 0,46 s. Przebieg do 114K z zadaniem z kodem: 0 problemów (kodu nie uruchamiano, tylko składnia).
+- Powyżej 128K serwer odmawia (poprawnie; nie obcina).
+- **Znalezione i naprawione:** bez zapisu na dysk 5 krótkich rozmów wypychało długą z cache (limit 4 rozmów), więc
+  była czytana od nowa (114K: ok. 52 s). Dodane `--conversation-cache-min-tokens 2000`; test `evict.py`:
+  po 6 krótkich 40543 z 40573 tokenów z cache. Cztery inne **długie** rozmowy nadal wypchną piątą.
+- Nie sprawdzone: wiele godzin pracy, prawdziwy agent na dużym repozytorium, obrazy.
+
 ## Następne kroki
 
-Stabilizację przerwano na życzenie (użytkownik testuje serwer ręcznie). Build z `main` w `build-q4lite-main` jest
-niedokończony. Test długiej pracy jest napisany i nieuruchomiony: `~/strata-stability-2026-12-08/stab.py`
-(`python3 stab.py http://127.0.0.1:8080`; przy włączonym kluczu trzeba mu dodać nagłówek `Authorization`).
-
-1. Przebudować silnik z `main`, przestawić `exe` i usunąć zbędne kopie robocze.
-2. Dekodowanie: zmierzyć `q4-decode-opt` (`STRATA_Q4_OPT=1` vs `0`, ta sama binarka).
-3. Strojenie MTP (`--spec`, `--spec-min-p`), bez przebudowy.
+1. Używać i obserwować (log: błędy, `paused the GPU`).
+2. Dekodowanie `Q4_OPT` (+5-10%): przed włączeniem test hasła i dłuższe użycie.
+3. Strojenie MTP (`--spec`, `--spec-min-p`).
 4. Później: `STRATA_HC_PERSIST=1`, `STRATA_PF_FUSED=1`, `STRATA_SELECT_SIMT`, taktowanie (`sudo`).
-5. Poprawność: długi kontekst blisko 128K w zadaniach z kodem, pełne `python tools/check`.
-6. Z niskim priorytetem: pauzy GPU (`compaction_proactiveness`, THP), cache i PLE na NVMe.
+5. Z niskim priorytetem: pauzy GPU, cache i PLE na NVMe.
 
 ## Jak mierzyć
 
