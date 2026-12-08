@@ -423,12 +423,46 @@ Na włączonej konfiguracji, binarka z `main` (`~/strata-stability-2026-12-08/`)
   po 6 krótkich 40543 z 40573 tokenów z cache. Cztery inne **długie** rozmowy nadal wypchną piątą.
 - Nie sprawdzone: wiele godzin pracy, prawdziwy agent na dużym repozytorium, obrazy.
 
+## `STRATA_PF_FUSED` i realny sufit (2026-12-08)
+
+**`STRATA_PF_FUSED=1`: brak zysku, nie włączone.** Ta sama binarka, warianty na przemian po 2 przebiegi, po 3
+powtórzenia, `STRATA_PREFILL_TIMING=1` w obu (`~/strata-pffused-2026-12-08/`):
+
+| Prompt | bez | z |
+|---|---|---|
+| 4K | ok. 2090-2290 | ok. 2070-2270 |
+| 16K | ok. 2160-2270 | ok. 2230-2280 |
+| 32K | ok. 2190-2200 | ok. 2190-2200 (jeden odczyt 1866) |
+
+W logu nie ma komunikatu o fused kernelach, więc przełącznik prawdopodobnie nic tu nie zmienia (w kodzie nie
+sprawdzone). Próby kontrolne czwartego przebiegu przerwał limit czasu; w pierwszych trzech odpowiedzi identyczne.
+
+`STRATA_SELECT_SIMT=2` jest już włączone domyślnie na tej karcie (log: `FP32 tiled scorer`).
+`STRATA_HC_PERSIST=1` dotyczy weryfikacji przy dekodowaniu, nie prompta.
+
+**Profil czytania prompta po wszystkich zmianach** (32K, 14,4 s GPU, czas całkowity 14,41 s, więc ogranicza karta):
+
+| Blok | Udział |
+|---|---|
+| Eksperci | ok. 32% (w tym `gemm gate/up` 25%) |
+| Attention QSA | ok. 26% (`attn` 14%, `select` 6%, `proj` 5%) |
+| GDN | ok. 20% |
+| Hyper-connections | ok. 20% |
+
+### Realny sufit
+
+To **szacunek**, nie zmierzona ani wyliczona granica: prompt ok. 2400-2500 tok/s (teraz ok. 2200). Nie ma jednego
+wąskiego gardła: 20% szybszy największy blok to ok. 7% całości i wymaga pisania kerneli. Limit mocy 203 W jest już
+maksymalny (`power1_cap_max`); zostaje overclocking, raczej kilka procent. Dekodowanie: najwyżej kilka procent.
+W pracy z agentem więcej da cache rozmów (ponowne czytanie 114K to ok. 52 s), czyli dysk NVMe.
+
 ## Następne kroki
 
 1. Używać i obserwować (log: błędy, `paused the GPU`).
 2. Obserwować `Q4_OPT` w pracy z agentem.
 3. ~~MTP~~ sprawdzone, ustawienie domyślne jest najlepsze z mierzonych.
-4. Później: `STRATA_HC_PERSIST=1`, `STRATA_PF_FUSED=1`, `STRATA_SELECT_SIMT`, taktowanie (`sudo`).
+4. Strojenie prompta uważać za w zasadzie skończone (patrz „Realny sufit”). Niezmierzone: `STRATA_HC_PERSIST=1`
+   (tylko dekodowanie), overclocking (`sudo`).
 5. Z niskim priorytetem: pauzy GPU, cache i PLE na NVMe.
 
 ## Jak mierzyć
