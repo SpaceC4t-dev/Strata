@@ -15,7 +15,7 @@ buildem, nie z oficjalnym wydaniem.
 
 ## Stan na teraz (2026-12-08)
 
-Profil `launch-gsq-rco-iq3_xxs-128k`, `http://127.0.0.1:8080`, konfiguracja
+Profil `launch-gsq-rco-iq3_xxs-128k`, port 8080, **dostępny w sieci lokalnej** (patrz niżej), konfiguracja
 `~/.local/state/strata/launch/gsq-rco-iq3_xxs-128k.json`.
 
 | Zmiana | Gdzie w konfiguracji | Zysk na prompcie (zmierzony osobno) |
@@ -44,6 +44,18 @@ przez `strata runtime restart --profile … --plan --allow-source-migration`, po
 
 **Nie sprawdzone:** pełne `python tools/check` (przeszły tylko kroki host-* i docs, reszta przerwana na życzenie),
 długie zadania z kodem, praca przez wiele godzin ze wszystkimi zmianami naraz.
+
+## Dostęp z sieci (2026-12-08)
+
+- Słucha na `0.0.0.0:8080`; z innej maszyny `http://<adres-tego-komputera>:8080` (adres: `ip -4 addr`; z DHCP może się zmienić).
+- Wymaga klucza API. Klucz jest w polu `api_key` konfiguracji (plik ma prawa 600). Odczyt:
+  `python3 -c 'import json,os;print(json.load(open(os.path.expanduser("~/.local/state/strata/launch/gsq-rco-iq3_xxs-128k.json")))["api_key"])'`
+- Połączenie jest po HTTP (bez szyfrowania): tylko w zaufanej sieci, nie przekierowywać portu z routera.
+- Adres ustawia **drugi plik**: `~/.config/strata/profiles/launch-gsq-rco-iq3_xxs-128k.json`, `overrides.host`.
+  Samo `host` w konfiguracji silnika nie działa przy `strata runtime start`.
+- Powrót do tylko lokalnego: `overrides.host` = `127.0.0.1` w tym pliku, restart. Kopie sprzed zmiany:
+  `…/launch/gsq-rco-iq3_xxs-128k.json.before-lan` i `…/launch/profile-gsq.before-lan`.
+- `strata launch --status` i `runtime` nadal pokazują `127.0.0.1`; faktyczny nasłuch pokaże `ss -tln`.
 
 ## Build
 
@@ -321,7 +333,12 @@ Czytane README i wybrane dokumenty, nie kod. Nic nie przeniesione, nic nie zmier
   `STRATA_RDNA23` (silnik przyjmuje wyłącznie RX 7900 XT i RX 6700 XT; część wymaga AVX-512, którego 3700X nie ma).
 - Gałąź `q4-decode-opt` (kopia `~/repos/Strata-decode`, build `build-q4lite-decode`, na bazie `q4-dense-i8`):
   połączone kernele router+plan kompilowane na HIP wave32 (emulacja `__match_any_sync` z #8346), części PDL/MTP-pick
-  zostają tylko dla CUDA, nowy opt-in `STRATA_Q4_OPT=1` w `q4_opt.hpp`. **Jeszcze niezmierzone.**
+  zostają tylko dla CUDA, nowy opt-in `STRATA_Q4_OPT=1` w `q4_opt.hpp`.
+- Zmierzone, ta sama binarka, 2 przebiegi na wariant na przemian (`~/strata-decode-q4opt/`), `Q4_OPT` 0 -> 1:
+  krótka odpowiedź 91 -> 97 tok/s, po prompcie 4K 86 -> 95, po 16K 86 -> 90, 1200 tokenów 116-120 -> 128-130.
+  Prompt bez zmian, kontrole 11/12 w obu. Odpowiedzi różnią się sformułowaniami (inne zaokrąglenia); wariant
+  włączony jest powtarzalny. Nie zrobiono testu hasła ani testu zgodności samych kerneli.
+- **Nie włączone** (najpierw stabilizacja). Łatka na `main`: `~/strata-decode-q4opt/q4opt.patch`.
 - Autor #8346 na RX 7900 XTX: ok. +5% bez MTP, 1,6-4% z MTP.
 
 ## Co zostało sprawdzone (dziennik)
@@ -344,6 +361,10 @@ Czytane README i wybrane dokumenty, nie kod. Nic nie przeniesione, nic nie zmier
 | `STRATA_ARENA_PIN_GIB=none` | brak wykazanego efektu |
 
 ## Następne kroki
+
+Stabilizację przerwano na życzenie (użytkownik testuje serwer ręcznie). Build z `main` w `build-q4lite-main` jest
+niedokończony. Test długiej pracy jest napisany i nieuruchomiony: `~/strata-stability-2026-12-08/stab.py`
+(`python3 stab.py http://127.0.0.1:8080`; przy włączonym kluczu trzeba mu dodać nagłówek `Authorization`).
 
 1. Przebudować silnik z `main`, przestawić `exe` i usunąć zbędne kopie robocze.
 2. Dekodowanie: zmierzyć `q4-decode-opt` (`STRATA_Q4_OPT=1` vs `0`, ta sama binarka).
