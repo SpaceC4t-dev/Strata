@@ -223,7 +223,11 @@ int main(int argc, char** argv) {
     ck(cudaSetDevice(device), "cudaSetDevice");
     cudaDeviceProp prop{};
     ck(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties");
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool on_pascal = true;   // HIP builds: the checked entry takes any wave32 card (sm6x_device)
+#else
     const bool on_pascal = prop.major == 6;
+#endif
     std::mt19937 rng(20261026u);
     Harness hx;
     const auto group = hx.s.n_head / hx.s.n_head_kv;

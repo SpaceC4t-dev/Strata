@@ -190,6 +190,25 @@ z tamtego testu, nie z tego. Głębokości 128K 50% i 90% oraz 128K poza 10% nie
 `.before-8738`. Łatka jest zacommitowana na gałęzi `q4-i8-iq-down`; po przebudowie z innej gałęzi w tym katalogu zniknie
 z binarki.
 
+## #8397 przeniesione i zmierzone (2026-12-08)
+
+Gałąź `q4-pattn-hip` (kopia robocza `~/repos/Strata-pattn`, build `build-q4lite-pattn`). Z PR wzięte dwa fragmenty
+`qsa_pattn.cu` (poprawka G=8 była już w `main`), do tego test dla HIP w CMake i poprawione założenie w
+`qsa_pattn_parity.cpp` (uznawał uruchomienie poza sm_6x za błąd). `qsa_pattn_parity` na RX 6800: 468 przypadków,
+0 różnic.
+
+Ta sama binarka, mediany z 3 powtórzeń, `STRATA_PREFILL_TIMING=1` w obu, zapis cache na dysk wyłączony:
+
+| `STRATA_PATTN_SM60` | 4K | 16K | 32K | Dekodowanie (1 próba) |
+|---|---|---|---|---|
+| 0 | 1670 | 1686 | 1628 | 84 |
+| 1 | 1691 | 1970 (+17%) | 1906 (+17%) | 84 |
+
+Hasło i 6 prób kontrolnych: identyczne. `qsa attn` na 32K: 4961 -> 1994 ms.
+
+Profil 32K po #8738 i #8397 (16,4 s GPU): GDN ok. 29%, eksperci ok. 25%, QSA ok. 25% (z tego attn 12%),
+hyper-connections ok. 16%, router i shared ok. 4%. Następne cele: GDN i gęste mnożenia (`STRATA_GDN_PAIR`, #7519).
+
 ## PolyStrata i RedStrata (sprawdzone 2026-12-08)
 
 Czytane README i wybrane dokumenty, nie kod. Nic nie przeniesione, nic nie zmierzone u nas.
@@ -225,7 +244,7 @@ Czytane README i wybrane dokumenty, nie kod. Nic nie przeniesione, nic nie zmier
 
 1. ~~#8738~~ zrobione i włączone.
 2. `--prefill 16384`: z int8 prawie nic nie daje, odłożone.
-3. #8397 (HIP pattn).
+3. ~~#8397~~ zmierzone, +17%.
 4. `STRATA_PF_FUSED=1`, `STRATA_SELECT_SIMT` 0/1/2 (domyślnie 2 na RDNA2), `STRATA_RDNA23` (czy dotyczy tej karty).
 5. #7519 (dense int8).
 6. Taktowanie: `power_dpm_force_performance_level=high` (`sudo`).
