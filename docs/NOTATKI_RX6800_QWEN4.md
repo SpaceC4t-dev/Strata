@@ -26,7 +26,9 @@ cmake --build build-q4lite --target strata -j 10
 
 - Profil `launch-gsq-rco-iq3_xxs-128k`, `http://127.0.0.1:8080`.
 - Konfiguracja: `~/.local/state/strata/launch/gsq-rco-iq3_xxs-128k.json`. Zmienione:
-  `exe` na `build-q4lite-8738/strata` (wcześniej `build-q4lite/strata`), w `env` dodane `STRATA_ROCBLAS_TUNING`.
+  `exe` na `build-q4lite-8738/strata` (przebudowany z `main`, zawiera #8738 i #8397), w `env`
+  `STRATA_ROCBLAS_TUNING` i `STRATA_PATTN_SM60=1`. Przebudowa: `cmake --build build-q4lite-8738 --target strata`.
+  Wyłączenie #8397: usunąć `STRATA_PATTN_SM60` i uruchomić ponownie.
 - Oryginał: ten sam plik z końcówką `.before-fresh-build`.
 - Ponowne `strata launch` może nadpisać te zmiany (niesprawdzone).
 - Po edycji konfiguracji działający serwer restartuje się tak:
@@ -190,9 +192,9 @@ z tamtego testu, nie z tego. Głębokości 128K 50% i 90% oraz 128K poza 10% nie
 `.before-8738`. Łatka jest zacommitowana na gałęzi `q4-i8-iq-down`; po przebudowie z innej gałęzi w tym katalogu zniknie
 z binarki.
 
-## #8397 przeniesione i zmierzone (2026-12-08)
+## #8397 przeniesione, zmierzone i włączone (2026-12-08)
 
-Gałąź `q4-pattn-hip` (kopia robocza `~/repos/Strata-pattn`, build `build-q4lite-pattn`). Z PR wzięte dwa fragmenty
+Scalone z `main`. Z PR wzięte dwa fragmenty
 `qsa_pattn.cu` (poprawka G=8 była już w `main`), do tego test dla HIP w CMake i poprawione założenie w
 `qsa_pattn_parity.cpp` (uznawał uruchomienie poza sm_6x za błąd). `qsa_pattn_parity` na RX 6800: 468 przypadków,
 0 różnic.
