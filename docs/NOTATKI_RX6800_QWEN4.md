@@ -1,6 +1,6 @@
 # Notatki: Qwen4 na RX 6800 (2026-12-08)
 
-Prywatne notatki do forka. Cel: przyspieszyć **czytanie prompta** na tym komputerze. Porównujemy tylko z własnym
+Notatki do forka (repo jest publiczne). Cel: przyspieszyć Qwen4 na tym komputerze, najpierw **czytanie prompta**. Porównujemy tylko z własnym
 buildem, nie z oficjalnym wydaniem.
 
 ## Sprzęt i konfiguracja
@@ -11,29 +11,51 @@ buildem, nie z oficjalnym wydaniem.
   Samsung 970 EVO.
 - Model: Qwen4-35B-A3B GSQ-RCO-IQ3_XXS, kontekst 128K, `--kv int8 --kv-resident 32768 --prefill 4096`, MTP `--spec 3`.
 - Wszystkie 10 240 ekspertów mieści się w VRAM (wolne ok. 870 MiB).
-- Kod: `main` @ `3f72fa282` (silnik 0.1.77).
+- Kod bazowy: `3f72fa282` (silnik 0.1.77).
+
+## Stan na teraz (2026-12-08)
+
+Profil `launch-gsq-rco-iq3_xxs-128k`, `http://127.0.0.1:8080`, konfiguracja
+`~/.local/state/strata/launch/gsq-rco-iq3_xxs-128k.json`.
+
+| Zmiana | Gdzie w konfiguracji | Zysk na prompcie (zmierzony osobno) |
+|---|---|---|
+| tabela rocBLAS | `env STRATA_ROCBLAS_TUNING` | +14% |
+| #8738 int8 ekspertów | w binarce | +15% |
+| #8397 attention QSA | `env STRATA_PATTN_SM60=1` | +17% |
+| rekurencja GDN | `env STRATA_GDN_HEAD=1`, `STRATA_GDN_PP=1` | +2-3% |
+| #7519 gęste int8 | binarka + 6 x `env STRATA_DENSE_I8*` | +12% |
+| bez zapisu cache na dysk | `args --conversation-spill-mib 0` | (krótkie odpowiedzi, nie prompt) |
+
+Prompt 32K: ok. 1240 tok/s na świeżym buildzie, ok. 2200 tok/s po zmianach (z różnych przebiegów, orientacyjnie).
+Dekodowanie bez zmian (84 tok/s w teście kontrolnym).
+
+**Binarka:** `~/repos/Strata-dense/build-q4lite-dense/strata`. Kod jest już na `main`, ale serwer korzysta z tego
+katalogu: usunięcie kopii roboczej zatrzyma serwer przy następnym starcie (do czasu przebudowy i zmiany `exe`).
+
+**Git:** na `main` (i na GitHubie) są #8738, #8397, #7519, tabela rocBLAS, test GDN i te notatki. Niezacommitowane są
+tylko prace nad dekodowaniem (`q4-decode-opt`).
+
+**Cofanie:** kopie konfiguracji z końcówką `.before-fresh-build` (oryginał), `.before-8738`, `.before-8397`,
+`.before-gdn`, `.before-7519`. Zatrzymać serwer, przywrócić plik, `strata runtime start --profile …`.
+Ponowne `strata launch` może nadpisać zmiany (niesprawdzone). Działający serwer po edycji konfiguracji restartuje się
+przez `strata runtime restart --profile … --plan --allow-source-migration`, potem bez `--plan` z
+`--if-source-sha256` z planu.
+
+**Nie sprawdzone:** pełne `python tools/check` (przeszły tylko kroki host-* i docs, reszta przerwana na życzenie),
+długie zadania z kodem, praca przez wiele godzin ze wszystkimi zmianami naraz.
 
 ## Build
 
-Silnik ma kształt modelu wkompilowany. `build-hip` to `flash_next`; dla Qwen4 jest `build-q4lite`
-(`STRATA_GEOMETRY=q4_lite`, `STRATA_ENABLE_HIP=ON`, `CMAKE_HIP_ARCHITECTURES=gfx1030`, Release).
+Silnik ma kształt modelu wkompilowany (`build-hip` to `flash_next`). Dla Qwen4:
 
 ```sh
-cmake --build build-q4lite --target strata -j 10
+cmake -S engine -B build-q4lite-X -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=ON \
+    -DCMAKE_HIP_ARCHITECTURES=gfx1030 -DSTRATA_GEOMETRY=q4_lite -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=ON
+cmake --build build-q4lite-X --target strata -j 10
 ```
 
-## Stan serwera
-
-- Profil `launch-gsq-rco-iq3_xxs-128k`, `http://127.0.0.1:8080`.
-- Konfiguracja: `~/.local/state/strata/launch/gsq-rco-iq3_xxs-128k.json`. Zmienione:
-  `exe` na `build-q4lite-8738/strata` (przebudowany z `main`, zawiera #8738 i #8397), w `env`
-  `STRATA_ROCBLAS_TUNING` i `STRATA_PATTN_SM60=1`. Przebudowa: `cmake --build build-q4lite-8738 --target strata`.
-  Wyłączenie #8397: usunąć `STRATA_PATTN_SM60` i uruchomić ponownie.
-- Oryginał: ten sam plik z końcówką `.before-fresh-build`.
-- Ponowne `strata launch` może nadpisać te zmiany (niesprawdzone).
-- Po edycji konfiguracji działający serwer restartuje się tak:
-  `strata runtime restart --profile … --plan --allow-source-migration`, potem to samo bez `--plan`
-  z `--if-source-sha256` z planu. Zatrzymany wystarczy `strata runtime start --profile …`.
+Testy kerneli (serwer zatrzymany): `native_i8_parity`, `STRATA_PATTN_SM60=1 qsa_pattn_parity`, `hip_gdn_rec_head`.
 
 ## Tabela rocBLAS (zrobiona, włączona)
 
@@ -82,7 +104,7 @@ Które rozmiary woła silnik, pokazuje `STRATA_ROCBLAS_VERBOSE=1` przy ustawiony
 | Hyper-connections | ok. 12% | |
 | Reszta | ok. 3–5% | PLE 0,5% |
 
-## Otwarte: pauzy GPU
+## Pauzy GPU: pierwsze obserwacje (badanie niżej)
 
 Log: `the graphics driver paused the GPU for N ms ... while Linux moved memory the GPU uses`.
 
@@ -90,7 +112,6 @@ Log: `the graphics driver paused the GPU for N ms ... while Linux moved memory t
 - Prompt 16K w profilu, dwa razy: ok. 2,4 s (ok. 1170 zamiast ok. 1430 tok/s).
 - 32K i drugie 4K: 0,2–0,3 s.
 
-Przyczyna nieznana. Do sprawdzenia: swap, kompaktowanie pamięci, THP (`enabled=always`, `defrag=madvise`).
 
 ## Wyjaśnione: wolne krótkie odpowiedzi
 
@@ -105,8 +126,8 @@ mechanizmu jest hipotezą; sam wpływ zapisu jest zmierzony).
 | Bez cache na dysku, sztuczny zapis na `/home` | 23 tok/s |
 | Bez cache na dysku, taki sam zapis do tmpfs | 90 tok/s |
 
-Nic w profilu nie zostało zmienione. Opcje: wyłączyć zapis cache (rozmowy wypchnięte z RAM czyta się od nowa) albo
-przenieść cache i PLE na NVMe (niezmierzone).
+Zapis cache jest teraz **wyłączony** (rozmowy wypchnięte z RAM czyta się od nowa). Przeniesienie cache i PLE na NVMe:
+niezmierzone, na razie brak dostępu do NVMe.
 
 Swap nie był przyczyną tego spowolnienia (prawie nie pracował w próbce, wariant B z tym samym swapem był szybki).
 
@@ -124,11 +145,11 @@ Skrócony test: jeden start serwera na wariant, 2 powtórzenia, zapis cache na d
 16384 daje ok. +9-10% względem najlepszego czystego przebiegu 4096. Wszyscy eksperci zostają w VRAM, test hasła
 przeszedł we wszystkich wariantach. Mała próbka: przed zmianą na stałe warto powtórzyć, dostroić tabelę dla 16384
 (kalibracja tych rozmiarów trwa wyraźnie dłużej) i sprawdzić turę agenta (pożyczone sloty trzeba potem uzupełnić).
-**Profil nadal ma 4096.**
+**Profil ma 4096** (z #8738 zysk z 16384 spadł do ok. 1%).
 
 ## Przegląd forków i PR-ów upstream (2026-12-08)
 
-Czytane były opisy i częściowo diffy. **Nic nie zostało nałożone ani zmierzone u nas.** Przejrzane: otwarte PR-y
+Stan z chwili przeglądu (przed nakładaniem łatek; wyniki u nas są w kolejnych sekcjach). Czytane były opisy i częściowo diffy. Przejrzane: otwarte PR-y
 `Niko1221/Strata` przefiltrowane po słowach w tytule, jeden raport z `docs/bench-results` i lista ostatnio aktywnych
 forków (bez przeglądania ich gałęzi). Liczby niżej są autorów, nie nasze.
 
@@ -189,8 +210,7 @@ Prompt 16K bez łatki w tym przebiegu był niżej niż w teście kontrolowanym (
 z tamtego testu, nie z tego. Głębokości 128K 50% i 90% oraz 128K poza 10% nie były mierzone z łatką.
 
 **Włączone w profilu:** `exe` = `build-q4lite-8738/strata`. Kopia sprzed zmiany: konfiguracja z końcówką
-`.before-8738`. Łatka jest zacommitowana na gałęzi `q4-i8-iq-down`; po przebudowie z innej gałęzi w tym katalogu zniknie
-z binarki.
+`.before-8738`. Scalone z `main`.
 
 ## #8397 przeniesione, zmierzone i włączone (2026-12-08)
 
@@ -211,6 +231,74 @@ Hasło i 6 prób kontrolnych: identyczne. `qsa attn` na 32K: 4961 -> 1994 ms.
 Profil 32K po #8738 i #8397 (16,4 s GPU): GDN ok. 29%, eksperci ok. 25%, QSA ok. 25% (z tego attn 12%),
 hyper-connections ok. 16%, router i shared ok. 4%. Następne cele: GDN i gęste mnożenia (`STRATA_GDN_PAIR`, #7519).
 
+## Rekurencja GDN: własne przełączniki silnika (2026-12-08, włączone)
+
+Nie trzeba przenosić `STRATA_GDN_PAIR` z PolyStrata: silnik ma `STRATA_GDN_HEAD=1` i `STRATA_GDN_PP`.
+`hip_gdn_rec_head` (po przestawieniu wymiarów w teście na te z kompilacji) na q4_lite: 32/32 identyczne.
+
+| Ustawienie | 16K | 32K | Rekurencja GDN na 32K |
+|---|---|---|---|
+| bez | 1977 | 1921 | 1740 ms |
+| `HEAD=1` | 1992 | 1940 | 1295 ms |
+| `HEAD=1 PP=1` (włączone) | 2016 | 1971 | 972 ms |
+| `HEAD=1 PP=2` | 2013 | 1971 | 996 ms |
+
+W profilu `env`: `STRATA_GDN_HEAD=1`, `STRATA_GDN_PP=1`. Kopia sprzed zmiany: `.before-gdn`.
+
+## #7519: gęste mnożenia w int8 (2026-12-08, włączone)
+
+Gałąź `q4-dense-i8` (kopia `~/repos/Strata-dense`, build `build-q4lite-dense`), konflikty rozwiązane ręcznie.
+Przełączniki: `STRATA_DENSE_I8=1` + `_ROT`, `_QV2`, `_ROT64`, `_F32O`, `_UPMIX`. Ta sama binarka, mediany z 3:
+4K 1961 -> 2206, 16K 2029 -> 2268, 32K 1976 -> 2209 tok/s (+12%), dekodowanie bez zmian. 6 prób kontrolnych
+identycznych.
+
+Test jakości (`~/strata-quality-7519/`, int8 wył. / wł.): `needle_bench.py` 32K i 128K na 10/50/90: 6/6 / 6/6;
+`strata bench run`: kontrole 10/12 / 11/12 (I2 w obu: format JSON), narzędzia 4/4 w obu; prompt 4K 2001 / 2244,
+16K 1941 / 2157 tok/s; dekodowanie bez zmian. To mały test; długich zadań z kodem nie sprawdzano.
+
+**Włączone w profilu:** `exe` = `~/repos/Strata-dense/build-q4lite-dense/strata` (kod na `main`; nie usuwać
+tej kopii roboczej, dopóki `exe` na nią wskazuje) i sześć zmiennych `STRATA_DENSE_I8*`.
+W `args` dodane `--conversation-spill-mib 0` (zapis cache rozmów na dysk USB spowalniał krótkie odpowiedzi).
+Kopia sprzed obu zmian: `.before-7519`.
+
+## Pauzy GPU: badanie (2026-12-08)
+
+**Mechanizm.** Sterownik (KFD) wstrzymuje kolejki GPU procesu, gdy Linux rusza strony pamięci hosta, które karta
+mapuje. Czas widać w `/sys/class/kfd/kfd/proc/<pid>/stats_*/evicted_ms`; silnik zgłasza go w logu
+(`the graphics driver paused the GPU for N ms`). Zwykłe logi jądra nic o tym nie mówią (brak resetów, OOM, błędów).
+
+**Warunki.** 31 GiB RAM, swap 2 GiB na dysku USB zapełniony w 100%, THP `always`, `compaction_proactiveness=20`.
+Silnik ma ok. 16 GiB RSS, w tym ok. 11,3 GiB kopii ekspertów zarejestrowanej w sterowniku, choć wszystkie 10240
+ekspertów jest w VRAM.
+
+**Kto wywołuje** (kprobe na `kfd_process_evict_queues`, 235 zdarzeń; to liczba, nie czas):
+
+| Źródło | Udział |
+|---|---|
+| kompaktowanie pamięci (`kcompactd0`, `khugepaged`) | ok. 63% |
+| `munmap` przez sam silnik (ścieżka SVM) | ok. 31% |
+| odzyskiwanie pamięci / swap (`kswapd0`) | ok. 3% |
+| zamykanie procesu i inne | ok. 3% |
+
+**`STRATA_ARENA_PIN_GIB=none`** (nie rejestruje kopii ekspertów w sterowniku), łączny czas pauz na przebieg:
+
+| Przebieg | obecnie | bez rejestracji |
+|---|---|---|
+| 1 | 723 ms | 269 ms |
+| 2 | 1555 ms | 5432 ms |
+
+Rozrzut większy niż różnica: **brak wykazanego efektu, nie włączone.** Prompt 32K bez zmian (1966-1988 tok/s).
+
+**Czego nie wiadomo.** Długich pauz 7-40 s (pierwsze zapytanie po starcie) nie odtworzono. Nie zmierzono czasu
+poszczególnych źródeł. Nie ustalono, które `munmap` w silniku wywołują wstrzymania.
+
+**Do sprawdzenia (zmiany systemowe, za zgodą):** `vm.compaction_proactiveness=0`, THP `madvise`. Po kilka
+przebiegów na wariant. Priorytet niski.
+
+**Pliki:** `~/strata-pauses-2026-12-08/` (`trace.sh` uruchamiany przez sudo: `sh trace.sh wynik.txt plik-stop`;
+`abpin.sh`, `abpin.out`, `evmon.py`, `evmon.out`, `trace.out.gz`, `ptrace.py` czyta `./trace.out`).
+`abpin.sh` odwołuje się do katalogu tymczasowego (`pf.py`, `t.py`), więc po restarcie trzeba je podmienić.
+
 ## PolyStrata i RedStrata (sprawdzone 2026-12-08)
 
 Czytane README i wybrane dokumenty, nie kod. Nic nie przeniesione, nic nie zmierzone u nas.
@@ -227,6 +315,15 @@ Czytane README i wybrane dokumenty, nie kod. Nic nie przeniesione, nic nie zmier
 - Upstream issue #8206 (RDNA2 prefill, Radeon 660M): na pakietach `.strata` ścieżka int8 jest na gfx1030 pusta.
   Dotyczy innego formatu niż nasz GGUF.
 
+## Dekodowanie (rozpoczęte 2026-12-08)
+
+- #8346 w wersji z PR już nie pasuje: `main` ma te ścieżki pod `STRATA_Q4_OPT`, ale na AMD włącza je tylko
+  `STRATA_RDNA23` (silnik przyjmuje wyłącznie RX 7900 XT i RX 6700 XT; część wymaga AVX-512, którego 3700X nie ma).
+- Gałąź `q4-decode-opt` (kopia `~/repos/Strata-decode`, build `build-q4lite-decode`, na bazie `q4-dense-i8`):
+  połączone kernele router+plan kompilowane na HIP wave32 (emulacja `__match_any_sync` z #8346), części PDL/MTP-pick
+  zostają tylko dla CUDA, nowy opt-in `STRATA_Q4_OPT=1` w `q4_opt.hpp`. **Jeszcze niezmierzone.**
+- Autor #8346 na RX 7900 XTX: ok. +5% bez MTP, 1,6-4% z MTP.
+
 ## Co zostało sprawdzone (dziennik)
 
 | Sprawdzone | Wynik |
@@ -235,24 +332,25 @@ Czytane README i wybrane dokumenty, nie kod. Nic nie przeniesione, nic nie zmier
 | `strata_bench --long` na świeżym buildzie | prompt ok. 1240 tok/s, dekodowanie 83-90 tok/s |
 | Domyślne rozmiary `tune_rocblas` | nie pasują do Qwen4 |
 | Własna tabela rocBLAS | +14% prompta, włączona |
-| Profil prompta | bez jednego dominującego bloku |
-| Wolne krótkie odpowiedzi | zapis na dysk USB |
+| Wolne krótkie odpowiedzi | zapis na dysk USB; zapis cache wyłączony |
 | Swap jako przyczyna powyższego | nie |
-| `--prefill` 8192 / 16384 | 16384 obiecujące, ok. +10% |
-| Pauzy GPU | zmierzone, przyczyna niezbadana (odłożone) |
-| Forki i PR-y | trzy tropy na prompt (wyżej) |
+| `--prefill` 8192 / 16384 | bez #8738 ok. +10%, z nim ok. 1%; zostaje 4096 |
+| #8738 | +15%, włączone |
+| #8397 | +17%, bit w bit, włączone |
+| `STRATA_GDN_HEAD` / `PP` | +2-3%, bit w bit, włączone |
+| `STRATA_GDN_PAIR` (PolyStrata) | niepotrzebny, mamy odpowiednik |
+| #7519 | +12%, test jakości bez pogorszenia, włączone |
+| Pauzy GPU | głównie kompaktowanie i `munmap`; brak naprawy |
+| `STRATA_ARENA_PIN_GIB=none` | brak wykazanego efektu |
 
-## Następne kroki (kolejność)
+## Następne kroki
 
-1. ~~#8738~~ zrobione i włączone.
-2. `--prefill 16384`: z int8 prawie nic nie daje, odłożone.
-3. ~~#8397~~ zmierzone, +17%.
-4. `STRATA_PF_FUSED=1`, `STRATA_SELECT_SIMT` 0/1/2 (domyślnie 2 na RDNA2), `STRATA_RDNA23` (czy dotyczy tej karty).
-5. #7519 (dense int8).
-6. Taktowanie: `power_dpm_force_performance_level=high` (`sudo`).
-7. Poprawność: długi kontekst blisko 128K (dotąd mierzone najwyżej 32K), szerszy test jakości, `python tools/check`.
-
-Odłożone: pauzy GPU, dekodowanie (`STRATA_HC_PERSIST=1`, MTP, drafting), przeniesienie cache i PLE na NVMe.
+1. Przebudować silnik z `main`, przestawić `exe` i usunąć zbędne kopie robocze.
+2. Dekodowanie: zmierzyć `q4-decode-opt` (`STRATA_Q4_OPT=1` vs `0`, ta sama binarka).
+3. Strojenie MTP (`--spec`, `--spec-min-p`), bez przebudowy.
+4. Później: `STRATA_HC_PERSIST=1`, `STRATA_PF_FUSED=1`, `STRATA_SELECT_SIMT`, taktowanie (`sudo`).
+5. Poprawność: długi kontekst blisko 128K w zadaniach z kodem, pełne `python tools/check`.
+6. Z niskim priorytetem: pauzy GPU (`compaction_proactiveness`, THP), cache i PLE na NVMe.
 
 ## Jak mierzyć
 
