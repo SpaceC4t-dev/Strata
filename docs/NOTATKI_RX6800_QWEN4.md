@@ -456,6 +456,14 @@ wąskiego gardła: 20% szybszy największy blok to ok. 7% całości i wymaga pis
 maksymalny (`power1_cap_max`); zostaje overclocking, raczej kilka procent. Dekodowanie: najwyżej kilka procent.
 W pracy z agentem więcej da cache rozmów (ponowne czytanie 114K to ok. 52 s), czyli dysk NVMe.
 
+### Gdzie został największy zysk: NVMe (wniosek, niezmierzone)
+
+Tylko dla długich rozmów, które wypadają z cache (np. więcej niż 4 długie naraz): dziś są czytane od nowa (114K to
+ok. 52 s). Na NVMe można by znów włączyć zapis cache na dysk (usunąć `--conversation-spill-mib 0`). Nie przyspieszy
+to czytania nowego prompta, a przy jednej rozmowie nic nie da. Czas odczytu rozmowy z NVMe i wpływ zapisu na
+dekodowanie trzeba zmierzyć. Zmierzone jest tylko to, że zapis na dysk USB spowalnia (87 -> 33 tok/s), a zapis do
+tmpfs nie. Na razie brak dostępu do NVMe.
+
 ## Następne kroki
 
 1. Używać i obserwować (log: błędy, `paused the GPU`).
@@ -463,7 +471,7 @@ W pracy z agentem więcej da cache rozmów (ponowne czytanie 114K to ok. 52 s), 
 3. ~~MTP~~ sprawdzone, ustawienie domyślne jest najlepsze z mierzonych.
 4. Strojenie prompta uważać za w zasadzie skończone (patrz „Realny sufit”). Niezmierzone: `STRATA_HC_PERSIST=1`
    (tylko dekodowanie), overclocking (`sudo`).
-5. Z niskim priorytetem: pauzy GPU, cache i PLE na NVMe.
+5. Gdy będzie NVMe: cache i PLE tam, zmierzyć (patrz wyżej). Z niskim priorytetem: pauzy GPU.
 
 ## Jak mierzyć
 
