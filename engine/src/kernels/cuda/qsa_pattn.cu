@@ -22,8 +22,8 @@
 #include <cstdlib>
 #include <cstring>
 
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-#define STRATA_PATTN_BUILT 1   // the CUDA build with STRATA_EXPERIMENTAL_SM60 only (not HIP, not Metal)
+#if (!defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)) || (defined(__HIPCC__) && !defined(STRATA_HIP_GFX906))
+#define STRATA_PATTN_BUILT 1   // the CUDA build with STRATA_EXPERIMENTAL_SM60, and wave32 HIP (opt-in, STRATA_PATTN_SM60=1)
 #include <cuda_fp16.h>
 #else
 #define STRATA_PATTN_BUILT 0
@@ -398,6 +398,18 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
 }
 
 bool sm6x_device() {
+#if defined(__HIPCC__)
+    // HIP: the kernels need a 32-lane warp only (gfx103x reports compute capability major 10)
+    static int ws[64] = {};
+    int hdev = 0;
+    if (cudaGetDevice(&hdev) != cudaSuccess || hdev < 0 || hdev >= 64) { cudaGetLastError(); return false; }
+    if (ws[hdev] == 0) {
+        int w = 0;
+        if (cudaDeviceGetAttribute(&w, hipDeviceAttributeWarpSize, hdev) != cudaSuccess) { cudaGetLastError(); return false; }
+        ws[hdev] = w;
+    }
+    return ws[hdev] == 32;
+#endif
     static int cc[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
