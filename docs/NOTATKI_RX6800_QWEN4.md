@@ -879,6 +879,46 @@ Kod cofnięty. Łatki i test są w `~/strata-gdn-2026-12-13/`:
 - `gdn_r2_v4_4x16.patch`: v3, razem z tymczasowym przełącznikiem `R2DBG` do pomiarów.
 - `gdn_r2.cpp`: test i bench (`--bench T`).
 
+## Kanały pamięci: przegląd kerneli (2026-12-13)
+
+**Mikrotest** (`~/strata-gdn-2026-12-13/camp.hip`). Bloki czytają po 32 wiersze, z każdego pasmo SEG bajtów. W trybie
+„razem” bloki uruchamiane jednocześnie czytają to samo pasmo kolumn (głowica na wolnej osi siatki). W trybie
+„rozłożone” sąsiednie bloki czytają różne pasma. Łącznie czytają tyle samo bajtów.
+
+| Wiersz | Pasmo 256 B | Pasmo 512 B | Pasmo 1 KB | Rozłożone (każdy wariant) |
+|---|---|---|---|---|
+| 2 KB | 65 GB/s | 130 GB/s | 254 GB/s | ok. 500 GB/s |
+| 4 KB | 34 | 68 | 136 | ok. 500 |
+| 8 KB | 36 | 72 | 138 | ok. 500 |
+| 32 KB | 71 | 139 | 264 | ok. 500 |
+| 64 KB | 116 | 235 | 395 | ok. 500 |
+
+Problem dotyczy więc każdego wiersza, nie tylko 32 KB. Gdy bloki uruchamiane razem czytają wąskie pasmo kolumn,
+przepustowość spada 2–15 razy. Bezpieczna zasada: bloki uruchamiane razem powinny czytać cały wiersz, czyli głowica
+albo pasmo kolumn powinno być na szybkiej osi siatki.
+
+**Które kernele naprawdę działają przy prompcie.** Serwer uruchomiłem na chwilę z `AMD_LOG_LEVEL=3`, prompt 4070
+tokenów. Adresy kerneli przetłumaczyłem przez `nm` z binarki `build-q4lite-hc2`. Skrypt to `kern_list.sh`, lista
+kerneli z siatkami to `kl_names.txt`, oba w `~/strata-gdn-2026-12-13/`. Konfiguracja profilu została przywrócona.
+
+Przegląd kerneli z listy:
+
+- **Bez wąskiego pasma:**
+  - `gdn_conv_tiled` (64 bloki kanałów na szybkiej osi), `gdn_l2` (głowice na szybkiej osi).
+  - `gdn_rec_quad_pp` (128 bloków, wszystkie naraz), `gdn_out_norm_loop`.
+  - `ps_score_x` (porcje na szybkiej osi, rzędy z wyboru), `ps_value_d4`, `block_scores` (bloki kluczy na szybkiej osi).
+  - `gr_*`, `widen_rows`, `quant_rows`, `i8_splitk_reduce` (całe wiersze).
+  - `i8_gemm_f16o` i `i8_kernel`/`i8b_kernel` (eksperci): cała siatka mieści się na karcie w 1–2 rundach, wagi są
+    ciągłe, aktywacje czytane całymi wierszami.
+- **Jedyne trafienie: `kv_append_kernel`** (siatka T × 2 × 8, token na szybkiej osi). Czyta pasmo 256 B z wierszy
+  2 KB, czyli według tabeli ok. 65 zamiast ok. 500 GB/s. To jednak tylko K i V warstw QSA, ok. 17 MB na warstwę na
+  4K tokenów. Szacunek: ok. 10 ms zamiast ok. 1 ms na prompt 16K, czyli ok. 9 ms z 6306 ms GPU (ok. 0,14%). Zysk jest
+  marginalny i nie ma z czym go zestackować, więc nic nie zmieniałem. Poprawka to sama zmiana kolejności bloków, ze
+  stałymi bitami, gdyby kiedyś się przydała.
+- **Prep porcjowanego GDN** (wyżej) był jedynym dużym przypadkiem, a ten kernel nie wszedł do kodu.
+
+Wniosek: w obecnej ścieżce prompta nie ma do wzięcia nic wartego zmiany.
+
 ## Następne kroki
 
 0. **(2026-12-13)** PLE (`--ple-io mmap`, PLE Q8_0) czeka razem z tematem dysku.
