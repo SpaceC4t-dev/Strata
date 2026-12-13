@@ -810,6 +810,33 @@ ograniczeniem wygląda na opóźnienie odczytów LDS i wymian w pętli par komó
 Dalszy krok wymagałby przebudowy kernela (więcej komórek na blok, zapytanie w rejestrach na kilka porcji), z
 niepewnym wynikiem.
 
+## GDN: pomiar, 2026-12-13 (bez zmian w kodzie)
+
+Profil fazy prompta (`STRATA_PREFILL_TIMING=1`, `build-q4lite-hc2`, 15 659 tokenów tekstem `strata_bench`, 2422 tok/s,
+GPU 6306 ms; plik `~/strata-hc-2026-12-13/pf_full.txt`): eksperci 1700 ms (27%), qsa attn 927, **gdn (projekcje
+wejściowe) 629, rekurencja 466, projekcja wyjściowa 262, conv+bramki 116 (GDN razem 1473 ms, 23%)**, hc down 435,
+qsa proj 377, router+shared 254, qsa select 232, hc up 220, hc write 206, combine 141, inject 120.
+
+Projekcje GDN (warstwa 0): `attn_qkv` IQ4_XS 2048 -> 8192, `attn_gate` IQ4_XS 2048 -> 4096, `ssm_alpha` / `ssm_beta`
+BF16 2048 -> 32, `ssm_out` IQ4_XS 4096 -> 2048. Program `~/strata-hc-2026-12-13/gdn_bench.hip` (ścieżka int8
+`strata_dense_i8_f16o` z przełącznikami profilu, porcja 3915 tokenów):
+
+| Kształt | Całe wywołanie | Kwant. wag / aktywacji | GEMM |
+|---|---|---|---|
+| qkv, N=8192 K=2048 | 2,94 ms | 0,14 / 0,08 ms | 2,86 ms = 46 TOPS |
+| gate, N=4096 K=2048 | 1,50 ms | 0,09 / 0,08 ms | 1,30 ms = 51 TOPS |
+| out, N=2048 K=4096 | 1,72 ms | 0,09 / 0,14 ms | 1,42 ms = 46 TOPS |
+
+To 69-76% szczytu int8 (67 TOPS): niewiele do wzięcia. Suma z programu (ok. 533 ms dla qkv+gate i 206 ms dla out na
+16K) zgadza się z profilem; resztę (ok. 96 i 56 ms) robi dekwantyzacja IQ4_XS i alpha/beta. alpha/beta (rocBLAS,
+`~/strata-hc-2026-12-13/nb_bench.hip`): 0,13 ms za N=32, razem ok. 31 ms na 16K; połączenie w jedno N=64 jest
+wolniejsze (0,46 ms).
+
+Rekurencja: `gdn_rec_quad_pp_kernel` (`STRATA_GDN_HEAD=1`, `PP=1`; `PP=2` zmierzone 2026-12-08, bez zysku) liczy
+token po tokenie, ok. 3,7 TFLOPS efektywnie (22% FP32). Wersja porcjowana (chunked, mnożenia macierzy) jest tylko
+dla kart z WMMA (gfx11/gfx12). Przeniesienie jej na RDNA2 (FP32 lub `v_dot2_f32_f16`) to duży projekt; szacunek:
+rekurencja 466 -> ok. 200 ms, ok. +4% prompta, inne bity (FP16 jak na RDNA3/4).
+
 ## Następne kroki
 
 0. **(2026-12-13)** PLE (`--ple-io mmap`, PLE Q8_0) czeka razem z tematem dysku.
