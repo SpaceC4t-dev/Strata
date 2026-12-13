@@ -778,6 +778,38 @@ Szum programu: ±0,5% (trzy przebiegi tej samej wersji: 10,40-10,46 ms).
 Nie próbowane: łączenie skali wiersza z wagą w float (ok. -5% kernela, nie bit w bit: zgodnie z zasadą zysku
 marginalnego pominięte).
 
+**Włączone w profilu Swift (2026-12-13):** commit `91a316538`, `exe` = `build-q4lite-hc2/strata` (HC i ta poprawka;
+nie usuwać katalogu). Kopia konfiguracji sprzed: `.before-hc2-on`.
+
+## Kernele: QSA attention, 2026-12-13 (bez zmian w kodzie)
+
+Faza `qsa attn` (0,93 s na 15 664 tokenach, 14% GPU) to ścieżka `STRATA_PATTN_SM60` (`qsa_pattn.cu`):
+`ps_score_x_kernel` (blok = zapytanie x głowica KV x porcja 64 komórek, FP32 po dekwantyzacji int8 K) i
+`ps_value_d4_kernel`. Kafelkowa `qsa_prompt_attn_batch` na HIP działa tylko na RDNA3/4 (WMMA); jej wariant
+`qsa_prompt_attn_rx6700_batch` to kod RDNA23, już odrzucony (-7%).
+
+Program `~/strata-qsa-2026-12-13/qsa_bench.hip` (włącza `qsa_pattn.cu`, czasy obu kerneli osobno, `SEL=` czyta
+prawdziwe wybory zrzucone przez `STRATA_QSA_DUMP` + `_LAYER=5` + `_LAST=4096` + `_STEPS=1`, `sel.bin`: warstwa 5,
+porcja od 13 912, 3477 zapytań, cap 2051, 33 porcje):
+
+| Wariant | score | value | Wynik |
+|---|---|---|---|
+| obecny | 9,06 ms (6,4 TF) | 7,30 ms (8,0 TF) | |
+| score bez obliczeń ocen (tylko ładowanie K, softmax) | 1,65 ms | | obliczenia ocen to ok. 80% |
+| siatka zapytanie po zapytaniu (`ORD`, sąsiednie zapytania razem w L2) | 9,22 ms | | bez zysku, te same bity |
+| oceny int8 (`dp4a`, q zaokrąglone do int8 na wątek) | 9,82 ms | | wolniej, błąd wyjścia RMS 0,65% |
+| wymiany między wątkami przez DPP `row_xmask` / `v_permlanex16` zamiast `ds_bpermute` | **8,60 ms (-5%)** | | te same bity |
+| int8 + DPP | 9,61 ms | | wolniej |
+
+Wspólne komórki 16 sąsiednich zapytań (`STRATA_SEL_OVERLAP=1`, tekst DETAILS.md): kafelek czytałby 7-30% komórek, ale
+przy 12K tokenów liczyłby ok. 5x więcej par (zapytanie, komórka): kafelkowy kernel w FP32 się nie opłaca.
+
+DPP daje ok. 0,5 ms na warstwę i porcję, ok. +0,4% prompta: **marginalne, cofnięte** (kopia:
+`~/strata-qsa-2026-12-13/qsa_pattn_dpp.cu`). Ani mniej instrukcji (int8), ani lepsze trafienia w cache nie pomagają:
+ograniczeniem wygląda na opóźnienie odczytów LDS i wymian w pętli par komórek przy małej pracy na blok (64 komórki).
+Dalszy krok wymagałby przebudowy kernela (więcej komórek na blok, zapytanie w rejestrach na kilka porcji), z
+niepewnym wynikiem.
+
 ## Następne kroki
 
 0. **(2026-12-13)** PLE (`--ple-io mmap`, PLE Q8_0) czeka razem z tematem dysku.
