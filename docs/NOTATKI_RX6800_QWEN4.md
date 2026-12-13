@@ -837,6 +837,48 @@ token po tokenie, ok. 3,7 TFLOPS efektywnie (22% FP32). Wersja porcjowana (chunk
 dla kart z WMMA (gfx11/gfx12). Przeniesienie jej na RDNA2 (FP32 lub `v_dot2_f32_f16`) to duży projekt; szacunek:
 rekurencja 466 -> ok. 200 ms, ok. +4% prompta, inne bity (FP16 jak na RDNA3/4).
 
+## GDN porcjowany na RDNA2: przeniesiony, wolniejszy, cofnięty (2026-12-13)
+
+Przeniosłem porcjowaną rekurencję (forma WY, FP32, porcje po 32 tokeny) jako `STRATA_GDN_R2=1`. Są dwa kernele:
+
+- `gdn_r2_prep_kernel`: kopia CUDA-owego `gdn_chunk_prep_kernel`, liczy T, P i sumę bramki dla każdej porcji.
+- `gdn_r2_scan_kernel`: nowy, stan w rejestrach, iloczyny kafelkowane z LDS.
+
+Test `hip_gdn_r2` porównywał go z kernelem token po tokenie na wymiarach q4_lite. Sprawdzał ogony, granice superbloku
+2048, podział wywołania, wolny i szybki zanik bramki oraz krótkie wywołanie. Wszystkie przypadki przeszły: wyjście FP16
+RMS ok. 1e-5 (najwyżej 1 krok FP16), stan RMS ok. 2e-7. Liczy więc poprawnie, ale wolniej.
+
+Czas jednej warstwy (rekurencja + norma) dla porcji 3915 tokenów, na tym samym buildzie:
+
+| Wersja | Czas | Uwagi |
+|---|---|---|
+| Obecny kernel (`quad_pp`) | 3,49 ms | punkt odniesienia |
+| R2 v1: 2 kolumny × 32 wiersze na wątek, 128 wątków | 5,03 ms | prep 0,85+0,58, scan 1,76+1,61 ms |
+| R2 v1 + siatka prep z głowicami na szybkiej osi | ok. 4,4 ms | prep 0,33+0,30 ms |
+| R2 v2: 1 kolumna × 32 wiersze, 256 wątków | 6,52 ms | scan 2,89+2,68 ms |
+| R2 v3: 4 kolumny × 16 wierszy, 128 wątków | 8,10 ms | scan 3,72+3,39 ms, spill 1164 B |
+
+Wnioski:
+
+- **Prep: 2,5× szybciej po zmianie kolejności bloków.** Wcześniej bloki uruchamiane razem czytały tę samą głowicę
+  z wierszy co 32 KB, czyli ten sam kanał pamięci. Same odczyty trwały 0,47 ms (ok. 70 GB/s). Gdy głowica jest na
+  szybkiej osi siatki, trwają 0,14 ms. Tę samą pułapkę warto sprawdzić w innych kernelach, które czytają jedną
+  głowicę z wielu tokenów.
+- **Scan nie wygra w FP32 na tej karcie.** Forma porcjowana ma w FP32 tyle samo mnożeń co token po tokenie: ok. 3
+  na element stanu na token. Zysk na RDNA3/4 bierze się z WMMA, a RDNA2 nie ma WMMA. Równoległość to 32 głowice ×
+  128 kolumn, czyli ok. 1 fala na SIMD, więc opóźnienia LDS nie da się ukryć. Najlepszy scan (v1) liczy ok. 4,3
+  TFLOPS, tyle co obecny kernel, a do tego dochodzi prep. Więcej kolumn na wątek daje spill, mniej kolumn daje więcej
+  odczytów LDS na mnożenie. Oba warianty są wolniejsze.
+- Szacunek „466 -> 200 ms” był błędny. Zakładał wyższą wydajność FP32, niż ta liczba fal pozwala.
+- Jedyna niesprawdzona droga to `v_dot2_f32_f16` (iloczyny w FP16, 2× przepustowość). Przy 1 fali na SIMD i tak
+  ograniczają opóźnienia, a wynik miałby inne bity. To projekt na kilka dni z niepewnym zyskiem: odłożony.
+
+Kod cofnięty. Łatki i test są w `~/strata-gdn-2026-12-13/`:
+
+- `gdn_r2_v3_2x32.patch`: v1 z poprawioną siatką prep.
+- `gdn_r2_v4_4x16.patch`: v3, razem z tymczasowym przełącznikiem `R2DBG` do pomiarów.
+- `gdn_r2.cpp`: test i bench (`--bench T`).
+
 ## Następne kroki
 
 0. **(2026-12-13)** PLE (`--ple-io mmap`, PLE Q8_0) czeka razem z tematem dysku.
