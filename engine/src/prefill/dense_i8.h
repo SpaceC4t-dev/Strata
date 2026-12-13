@@ -12,6 +12,8 @@ struct StrataDenseI8Buf {
     int64_t sx_n = 0, sw_n = 0;
     float* ref = nullptr;   // STRATA_DENSE_I8_CHECK: the FP16 reference rows (as half)
     int64_t ref_bytes = 0;
+    int32_t* acc = nullptr;   // STRATA_DENSE_I8_SPLITK: the splits' int32 sums
+    int64_t acc_bytes = 0;
     int dev = -1;
 };
 

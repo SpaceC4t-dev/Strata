@@ -15,6 +15,9 @@ buildem, nie z oficjalnym wydaniem.
 
 ## Stan na teraz (2026-12-08)
 
+**Od 2026-12-12 w użyciu jest Swift IQ3_S, nie IQ3_XXS:** patrz sekcja „Swift IQ3_S” niżej. Tabela poniżej opisuje
+profil IQ3_XXS; te same przełączniki są w profilu Swift.
+
 Profil `launch-gsq-rco-iq3_xxs-128k`, port 8080, **dostępny w sieci lokalnej** (patrz niżej), konfiguracja
 `~/.local/state/strata/launch/gsq-rco-iq3_xxs-128k.json`.
 
@@ -464,8 +467,257 @@ to czytania nowego prompta, a przy jednej rozmowie nic nie da. Czas odczytu rozm
 dekodowanie trzeba zmierzyć. Zmierzone jest tylko to, że zapis na dysk USB spowalnia (87 -> 33 tok/s), a zapis do
 tmpfs nie. Na razie brak dostępu do NVMe.
 
+## Swift IQ3_S (od 2026-12-12)
+
+**Model w użyciu od 2026-12-12:** Swift-Qwen4-35B-A3B GSQ-RCO-IQ3_S (UkisAI). Profil `launch-swift-iq3_s-128k`,
+konfiguracja `~/.local/state/strata/launch/swift-iq3_s-128k.json`, start/stop: `./serwer.sh [start|stop|status]` w repo.
+Słucha tylko na `127.0.0.1:8080`, bez klucza API.
+
+- Te same przełączniki `env` co w profilu IQ3_XXS (tabela rocBLAS, `PATTN_SM60`, `GDN_HEAD/PP`, 6 x `DENSE_I8*`, `Q4_OPT`),
+  binarka `build-q4lite-main/strata`. W logu: `40 of 40 layers on the int8 kernels`, tabela rocBLAS wczytana.
+- **Nie wszyscy eksperci w VRAM:** 9525 z 10240 (ok. 93%), wolne ok. 680 MiB. IQ3_XXS mieścił wszystkich.
+- Warstwa MTP i profil ekspertów są **pożyczone** z katalogu IQ3_XXS (`mtp-rt-blk40`, `expert-profile-40x256.bin`).
+- Profil IQ3_XXS już nie wystartuje: brak `~/gguf/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf` (PLE), w jego
+  konfiguracji nie ma też `api_key`. Porównania obu modeli tego samego dnia przez to nie ma.
+
+### Pomiar (2026-12-13)
+
+`strata_bench.py --long`, mediany z 3 przebiegów, po rozgrzewce, w czasie pomiaru 0 pauz GPU
+(`~/strata-bench-swift-2026-12-13/`):
+
+| Pomiar | Swift IQ3_S | IQ3_XXS z 2026-12-08 (inne skrypty) |
+|---|---|---|
+| Prompt 4K | 2247 tok/s (pierwszy przebieg 1722) | ok. 2090-2290 |
+| Prompt 16K | 2267 tok/s | ok. 2160-2270 |
+| Prompt 32K | 2196 tok/s | ok. 2190-2200 |
+| Dekodowanie czat | 86 tok/s (78-111) | ok. 97 (krótka odpowiedź, `Q4_OPT`) |
+| Agent: cache / do 1. tokenu / dekodowanie | 71% / 1,64 s / 89 tok/s | |
+
+Prompt na tym samym poziomie. Dekodowanie wygląda na ok. 10% niższe (brakujący eksperci w VRAM, pożyczone MTP?),
+ale to inne skrypty i inny dzień, więc niepewne.
+
+### Przegląd PR-ów i forków pod RDNA2 (2026-12-13)
+
+PR-y upstream od 2026-12-07 i commity forków AMD od 2026-12-08 (pancake-strata, RedStrata, GCNStrata, Strata-Red, unixyo,
+PolyStrata, Lokza, schmittcn). Liczby są autorów, nie nasze.
+
+| PR | Co | Dla nas |
+|---|---|---|
+| #9544 | `STRATA_RDNA23` przyjmuje RX 6800 XT (gfx1030). Autor (6800 XT, Windows, IQ3_XXS, bez AVX-512): `RDNA23=1` prompt +10%; z `RDNA23_EXACT=1` dekodowanie +9%, prompt -4% | **najlepszy trop**; RX 6800 (60 CU) PR celowo odrzuca, trzeba dopisać |
+| `STRATA_SPEC_COST=1` | w `qwen4_family.py` wpisane dla wierszy IQ3_S i IQ2_S (MTP z kosztem) | w konfiguracji Swift brak (robiona ręcznie) |
+| #9580 | EXPDEC: wiersze down IQ3_S/IQ3_XXS dla q4_lite, dekodowanie | działa tylko z `RDNA23`; autor nie mierzył |
+| #9516 | `STRATA_GR_DOWN_PF=2`, dekodowanie +3-6% na 7900 XT | słabe, na granicy szumu |
+| #9510 | kernele IQ2/IQ3 wave32 | tylko kompilowane, nieuruchomione |
+| #9204 | GDN commit bez martwych obliczeń | bit w bit, zysk w szumie |
+| #9674 | +27% prompta na RX 6900 XT | silnik Qwen3.6 (`q36`), nie q4_lite |
+| #9561 | tabela rocBLAS 5.8.0 | mamy 5.2.0 |
+| #9492, #9531, #9518, #9506, #9509 | RDNA3 (gfx11, WMMA) | nie dla RDNA2 |
+
+Forki: od 2026-12-08 nic nowego pod gfx1030. Nasz `main` jest 181 commitów za `upstream/main` (0.2.30, silnik 0.1.79);
+nic konkretnego pod RDNA2 tam nie widać (poprawka wyścigu `--kv-grow` na HIP, której nie używamy).
+
+### `STRATA_SPEC_COST=1` (2026-12-13): brak zysku, nie włączone
+
+`strata_bench.py --long`, mediany z 3 (`~/strata-bench-speccost-2026-12-13/B-speccost`). Bez: poranny pomiar wyżej
+(przebieg kontrolny `A-bez` przerwany, żeby nie tracić czasu).
+
+| | bez (rano) | `SPEC_COST=1` |
+|---|---|---|
+| Prompt 4K / 16K / 32K | 2247 / 2267 / 2196 | 2151 (jeden przebieg 1106) / 2265 / 2195 |
+| Dekodowanie czat | 86,1 (78-111) | 82,9 (75-110) |
+| Agent: dekodowanie / do 1. tokenu | 89,1 / 1,64 s | 88,5 / 1,67 s |
+
+W szumie. Zmienna przekazywana do silnika (sprawdzone w `/proc/<pid>/environ` dla innych zmiennych), silnik jej nie loguje.
+Konfiguracja przywrócona z `.before-speccost`. Wrócić tylko, jeśli coś innego (np. `RDNA23`) zmieni zachowanie MTP.
+
+**Zasada od teraz:** zmiany z zyskiem w granicach szumu nie są włączane, chyba że razem z innymi dają wyraźny zysk.
+
+### Szybki test (od 2026-12-13)
+
+`~/strata-rdna23-2026-12-13/quick.py ETYKIETA`: rozgrzewka (krótka + prompt 2K), 3 świeże prompty ok. 8K (tekst
+`strata_bench`: mało różnych tokenów, więc wynik nie zależy od czytania PLE z dysku; pierwsza wersja z tekstami `docs/` zależała), 4 pytania x 256 tokenów x 2 rundy, `temperature 0`, bez myślenia; prędkości z `timings` silnika; wynik w
+`ETYKIETA.json` (z odpowiedziami do porównania). Ok. 1 min na wariant zamiast ok. 12 min `strata_bench --long`.
+`ab.sh` w tym samym katalogu przełącza warianty (`exe`, `env`), restartuje serwer i sprawdza `env` silnika w `/proc`.
+
+### `STRATA_RDNA23` na RX 6800 (2026-12-13, w toku)
+
+Gałąź `q4-rdna23-rx6800`: diff #9544 nałożony czysto, do tego blok dla RX 6800 w `engine/include/strata/core/rdna23_opt.hpp`
+(gfx1030, 30 lub 60 CU, 14-18 GiB, nazwa `RX 6800` bez ` XT` albo nazwa ogólna z PCI 0x73BF) i 4 przypadki w
+`rdna23_match_test.cpp`. Karta przedstawia się jako `AMD Radeon RX 6800`, gfx1030, 60 CU (`rocminfo`). Na RX 6800 trafia na
+ścieżkę RX 6700 XT, strojoną pod 40 CU. Build: `build-q4lite-rdna23` (działająca binarka `build-q4lite-main` bez zmian).
+Build i `rdna23_match_test`: ok. Silnik przyjmuje kartę (`armed CPU share on AMD Radeon RX 6700 XT (gfx1031)`, nazwa
+z kodu, bo karta idzie ścieżką 6700 XT), bez `refused`.
+
+Szybki test (`~/strata-rdna23-2026-12-13/ab.sh`, `ab.out`, `*.json`), ta sama binarka, kolejność jak w tabeli:
+
+| Wariant | Dekodowanie (mediana z 8) | Prompt ok. 8K | Eksperci w VRAM |
+|---|---|---|---|
+| bez (1.) | 82,8 | 969 (zimny) | 9526 |
+| `RDNA23=1` | **87,9** | 1416 | 9741 |
+| `RDNA23=1 EXACT=1` | 83,0 | 1216 | 9524 |
+| bez (2.) | 81,2 | 1471 | 9526 |
+
+- Dekodowanie z `RDNA23=1` szybsze w każdym z 8 pytań (+4 do +10%, ok. +6-8%); między dwoma „bez” ok. 2%.
+- `EXACT` nic nie daje (u autora PR na 6800 XT +9%).
+- Prompt: z `RDNA23` raczej wolniej. **Liczby prompta z tego testu są niewiarygodne:** teksty z `docs/` mają wiele
+  różnych tokenów i czas zależy od czytania PLE z dysku (patrz „Sufit wydajności”), nie od wariantu.
+- Odpowiedzi przy `temperature 0` różnią się nawet między dwoma startami bez zmian (1/8 identycznych), więc z odpowiedzi
+  nie da się ocenić, czy ścieżka coś zmienia.
+- Powtórka (`ab2.sh`, `ab2.out`, `v2-*.json`): `quick.py` z tekstem `strata_bench` (36 różnych słów, PLE bez
+  znaczenia) i rozgrzewką promptem 2K, warianty na przemian:
+
+  | Wariant | Prompt 8K (mediana z 3) | Dekodowanie (mediana z 8) |
+  |---|---|---|
+  | bez (1.) | 2282 | 81,7 |
+  | `RDNA23=1` (1.) | 2101 | 80,3 |
+  | bez (2.) | 2277 | 80,2 |
+  | `RDNA23=1` (2.) | 2115 | 83,6 |
+
+  Prompt **-7%** w obu parach. Dekodowanie: średnio ok. +1%, w szumie (pierwszy test +6-8% się nie powtórzył).
+- **Wniosek: `RDNA23` na RX 6800 odrzucone, nie włączone.** Ścieżka jest strojona pod RX 6700 XT (40 CU). Odpada też #9580
+  (działa tylko z `RDNA23`). Zmiany kodu odłożone w `git stash` („proba RDNA23 na RX 6800 …”; gałąź `q4-rdna23-rx6800` nie ma commita), build `build-q4lite-rdna23` zostaje jako zapis próby.
+  Serwer wrócił na `build-q4lite-main`, konfiguracja z `.before-rdna23`.
+
+## Sufit wydajności: sesja badawcza (2026-12-13)
+
+Pliki: `~/strata-ceiling-2026-12-13/` (`prof.sh`, `prof.py`, `prof.out`, `engine-prof.log`). Przebieg: Swift IQ3_S,
+binarka `build-q4lite-main`, `STRATA_PREFILL_TIMING=1` i `STRATA_VERIFY_PROFILE=1`, jeden świeży prompt 29 751 tokenów
+z tekstów `docs/*.md`, potem 4 pytania x 256 tokenów; zegar i moc z `hwmon` co 0,2 s. Profilu dekodowania silnik nie
+wypisał (raport pojawia się prawdopodobnie przy zatrzymaniu, a log był zebrany wcześniej): część o dekodowaniu to
+**rachunek**, nie pomiar sekcji.
+
+### Najważniejsze: PLE z dysku USB to 42% czasu prompta (zmierzone)
+
+Prompt 29 751 tokenów: **1221 tok/s, 24,4 s, z czego PLE 10,1 s (41,8%)**. Bez PLE GPU liczy 14,1 s (ok. 2110 tok/s,
+zgodnie z `strata_bench`).
+
+- Tabela PLE (`per_layer_token_embd`) to plik `~/gguf/Swift-…-00002-of-00002.gguf`: 38,15 GiB, BF16, 20,5 mld wartości,
+  ok. 160 KiB na każdy token słownika (wszystkie 40 warstw). Leży na dysku USB TOSHIBA TR200.
+- Silnik ostrzega przy starcie: `--ple-io direct measures slow here (14936 rows/s, about 61 MB/s of random 4 KiB reads)`.
+  Tryb `direct` omija page cache.
+- `strata_bench` używa tekstu z małą liczbą różnych tokenów, więc PLE prawie nie widać (dlatego 8.12 w profilu było
+  0,5%). W prawdziwej pracy (kod, różnorodny tekst) PLE jest największym pojedynczym kosztem prompta.
+- Możliwości (niezmierzone): `--ple-io mmap` (page cache, ok. 13 GiB wolnego RAM; silnik pisze, że na SATA SSD bywa
+  7x wolniejsze, więc trzeba zmierzyć); PLE skwantowane do Q8_0 lub mniejszego (#9410: porównanie PLE Q8_0 z Q4_K_XL; mniej
+  bajtów do przeczytania, Q4 mogłoby się zmieścić w RAM jako `--ple-io ram`; wpływ na jakość do sprawdzenia); plik na NVMe
+  (970 EVO; dziś partycje systemu Windows, brak dostępu). **Bez pisania kerneli: do ok. 1,7x na różnorodnych promptach.**
+
+### Karta pod obciążeniem (zmierzone)
+
+- Prompt: zegar mediana **2181 MHz** przy **202 W** (limit 203 W), czyli karta jest ograniczona mocą. Undervolting
+  mógłby dać wyższy zegar przy tej samej mocy (kilka procent, niezmierzone, wymaga `sudo`).
+- Dekodowanie: 2325 MHz, 166 W: nie jest ograniczone mocą ani zegarem.
+- Teoretyczne maksima przy 2181 MHz (60 CU x 64 linie): FP32 16,7 TFLOPS, FP16 33,5 TFLOPS, int8 (`v_dot4_i32_i8`)
+  67 TOPS; pamięć 512 GB/s (GDDR6 16 Gb/s, 256 bit), Infinity Cache 128 MiB. Brak rdzeni macierzowych.
+
+### Rachunek prompta: ile każdy blok wykorzystuje kartę
+
+Ilość mnożeń z kształtu modelu (`engine/include/strata/core/geometries/q4_lite.hpp`) i rozmiarów tensorów w GGUF.
+Mnożenia-dodawania (MAC) na token: eksperci (8 z 256) 1007 mln, GDN projekcje 1010 mln, QSA projekcje 286 mln, HC 339 mln,
+wspólny ekspert 126 mln, router 21 mln, PLE klucze 21 mln; razem ok. 2,8 mld MAC = **5,6 GFLOP na token**, do tego
+attention i rekurencja GDN ok. 0,5 GFLOP przy 32K. Teraz (bez PLE) ok. 13 TOPS, czyli ok. 20% int8.
+
+| Blok (29 751 tokenów) | Czas | Wykorzystanie | Co by pomogło | Możliwa oszczędność (szacunek) |
+|---|---|---|---|---|
+| Eksperci gate/up (+down, dequant, combine) | 4,4 s | ok. 15 TOPS, 22% int8 | lepszy kernel int8 dla IQ (kodowniki, kafelki pod wave32) | ok. 2 s |
+| QSA attention | 1,8 s | ok. 5,5 TOPS (kernele dekodowania użyte do prompta, `PATTN_SM60`) | prawdziwy kafelkowy kernel prompta dla rzadkiej uwagi | ok. 0,9 s |
+| HC down+silu, up, write, inject | 2,6 s | ok. 10 TOPS, 15% int8 (niewygodne kształty 8192->256->8192) | fuzja całego HC w jeden kernel | ok. 1-1,3 s |
+| QSA select | 0,9 s | wybór top-k, nie mnożenia | szybszy top-k | ok. 0,4 s |
+| Rekurencja GDN | 0,9 s | ok. 26% FP32 | forma chunkowa na mnożeniach macierzy | ok. 0,5 s |
+| GDN projekcje (in/out) | 1,7 s | 45-57% int8 | już dobrze | mało |
+| QSA proj, router+shared | 1,3 s | 21-36% | drobne | ok. 0,3 s |
+| Reszta | 0,5 s | | | |
+
+- Suma oszczędności przy przepisaniu wszystkiego: ok. 5,5 s z 14,1 s, czyli **ok. 3400 tok/s** (dziś ok. 2100-2250).
+  To górna granica przy dużej pracy (tygodnie, nowe kernele dla wave32), nie obietnica.
+- **Realnie przy umiarkowanej pracy: ok. 2600-2900 tok/s (+25-35%)**, głównie eksperci i HC.
+- Dla porównania (z tabeli kart wyżej): RX 7900 XTX z rdzeniami WMMA 3400-3770, R9700 ok. 3200. 3000+ na RX 6800 byłoby
+  na poziomie tych kart, więc 3400 to raczej sufit niż cel.
+- Absolutna granica teoretyczna (100% int8): ok. 11 000 tok/s, nieosiągalna.
+- Ta ocena zastępuje wcześniejszy szacunek 2400-2500 tok/s (był bez rozbicia na wykorzystanie bloków).
+
+### Rachunek dekodowania (bez pomiaru sekcji)
+
+- Krok weryfikacji MTP (okno ok. 4 tokenów) czyta ok. 3 GB: eksperci ok. 1,1 GB (ok. 22 różnych na warstwę), gęste wagi
+  ok. 1,5 GB, głowica wyjściowa 0,4 GB. Przy 512 GB/s to **ok. 6-7 ms**.
+- Zmierzone: 256 tokenów, 108 draftów przyjętych, czyli 148 kroków w 3,5 s, **ok. 24 ms na krok**. Pamięć wykorzystana
+  w ok. 25-30%.
+- 7% ekspertów spoza VRAM czyta procesor z RAM: ok. 75 MB na krok, ok. 3 ms przy DDR4 (równolegle z GPU).
+- Reszta czasu to opóźnienia: ok. 40 warstw x kilkadziesiąt małych kerneli, synchronizacje. Pomogłyby fuzje i
+  megakernele (upstream ma wersję dla CUDA: PR 3.4 „Mirage-style megakernels”). **Realny sufit ok. 1,5-2x
+  (ok. 130-170 tok/s)**, przy bardzo dużej pracy. Inne karty też są daleko od granicy pamięci (RTX 3090 144 tok/s przy
+  936 GB/s), więc to ograniczenie silnika, nie RX 6800.
+
+### Wnioski
+
+1. **Najpierw PLE** (bez kerneli): `--ple-io mmap`, PLE Q8_0/Q4, ewentualnie NVMe. Na różnorodnym tekście do ok. 1,7x.
+2. Kernele: największy zysk z ekspertów (int8 IQ) i fuzji HC. Razem realnie +25-35% prompta, tygodnie pracy.
+3. Dekodowanie: fuzje/megakernele, do ok. 1,5-2x, najtrudniejsze.
+4. Undervolting: prompt jest ograniczony limitem mocy (202 W), kilka procent.
+
+## Kernele: HC (hyper-connections), 2026-12-13
+
+Gałąź `q4-hc-kernels`, plik `engine/src/prefill/dense_i8.cu` (+2 linie w `dense_i8.h`). Program pomiarowy:
+`~/strata-hc-2026-12-13/hc_bench.hip` (dołącza `dense_i8.cu`, kształty Qwen4 q4_lite, flagi jak w profilu, zapisuje wyniki
+do `down_*.bin` / `up_*.bin` do porównania bit w bit; kompilacja: polecenie `clang++ -x hip …` jak w notatce niżej).
+Serwer zatrzymany na czas pomiarów kerneli.
+
+**Co liczy HC w prompcie** (każda połówka warstwy, 80 na token): norma R (T x 8192 FP32) -> `xn16`; **down** 8192 -> 256
+(int8, `i8_gemm_f16o` MODE 1) + SiLU; **up** 256 -> 8192 (int8, MODE 2, epilog `gr_mix_r` czyta R i pisze `mixed`);
+**inject** 8192 -> 4 (rocBLAS FP16, N=4); zapis R po warstwie.
+
+**Pomiar kerneli przed zmianą (T=4096, jedna porcja):**
+
+| | Czas | Uwagi |
+|---|---|---|
+| down: całość | 1,19 ms | kwant. aktywacji 0,33 ms, GEMM 0,80 ms (21 TOPS, 32% int8) |
+| up + mix: całość | 1,72 ms | sam GEMM 0,54 ms, epilog z mieszaniem ok. 1,1 ms; minimum pamięci 0,39 ms |
+
+Przyczyny:
+- **down:** plasterki po 2048 wierszy x kafelki 128x128 = **32 grupy robocze na 60 CU**, każda przez całe K=8192.
+- **up:** przy T=4096 R ma 134 MB, **więcej niż Infinity Cache (128 MB)**; kolejność kafelków (`GROUP_M=8`) sprawia, że
+  karta czyta R rozrzuconymi kawałkami po 64-128 B z wierszy co 32 KB: ok. 120 GB/s. Przy T=2635 (R 86 MB, w IC) ten
+  sam kernel był ok. 3x szybszy na token.
+
+**Zmiany (opt-in, obie bit w bit):**
+- `STRATA_DENSE_I8_SPLITK=1`: iloczyn z siatką < 120 kafelków dzielony wzdłuż K (do 8 części, tu 8 x 1024), sumy int32
+  (dokładne w każdej kolejności: 8192 x 127 x 127 < 2^31) do bufora, potem `i8_splitk_reduce` z tym samym zaokrągleniem
+  co MODE 0/1. Bufor `buf.acc` do 16 MiB VRAM.
+- `STRATA_DENSE_I8_UPMIX_ROWS=1`: kernel up (MODE 2) z `GM=1` (kafelki wiersz po wierszu), nowy parametr szablonu.
+- Sprawdzone i **odrzucone**: epilog mieszania przez LDS z odczytem `float4` (MODE 4): bit w bit, ale bez zysku
+  (0,76 ms z kolejnością, sama kolejność 0,65 ms). Usunięty z kodu.
+
+| T | down przed -> po | up + mix przed -> po | Wynik |
+|---|---|---|---|
+| 4096 | 1,19 -> 0,86 ms | 1,73 -> 0,65 ms (2,7x) | identyczny bit w bit (`cmp`) |
+| 2635 | 0,90 -> 0,60 ms | 0,50 -> 0,38 ms | identyczny |
+| 1000 | 0,37 -> 0,27 ms | 0,21 -> 0,17 ms | identyczny |
+
+Szacunek w silniku: ok. 1,4 ms na połówkę warstwy przy porcji 4096, ok. 110 ms na porcję, **ok. +6% prompta**.
+**Pomiar w serwerze (2026-12-13).** Szybki test `ab_hc.sh` (bez / HC / bez / HC): zaburzony pauzami GPU (1-4 na
+wariant, jeden prompt 910 tok/s); czyste przebiegi ok. 2280-2290 -> 2330-2390 tok/s. Rozstrzyga profil
+`~/strata-hc-2026-12-13/pf_hc.sh` (`pf_hc.out`): `STRATA_PREFILL_TIMING=1`, binarka `build-q4lite-hc`, prompt 15 664
+tokenów tekstem `strata_bench`, drugi przebieg każdego wariantu:
+
+| Faza | bez | HC (`SPLITK=1`, `UPMIX_ROWS=1`) |
+|---|---|---|
+| `hc read: up` | 506 ms | **219 ms** |
+| `hc read: down+silu` | 506 ms | 434 ms |
+| `hc read: inject` | 116 ms | 120 ms |
+| eksperci `gemm gate/up`, `qsa attn` | 1844 / 929 ms | 1871 / 929 ms |
+| GPU razem | 6780 ms | **6473 ms (-4,5%)** |
+| Prompt | 2255 tok/s | **2360 tok/s (+4,7%)** |
+
+Down zyskał mniej niż w programie pomiarowym (71 zamiast ok. 100 ms): reszta to kwantyzacja aktywacji, SiLU i
+dekwantyzacja wag HC z Q8_0 przy każdej połówce. **Nie włączone w profilu** (czeka na decyzję i commit gałęzi).
+Następne w HC: inject (8192 -> 4 przez rocBLAS, 120 ms na 16K) i kwantyzacja aktywacji down.
+
 ## Następne kroki
 
+0. **(2026-12-13)** PLE (`--ple-io mmap`, PLE Q8_0) czeka razem z tematem dysku.
+   `RDNA23` sprawdzone i odrzucone (prompt -7%). Dysk USB / NVMe odłożone (brak możliwości instalacji na NVMe).
+   Dalej: nowe kernele, zaczynając od fuzji HC (patrz „Sufit wydajności”). Punkt 4 niżej jest nieaktualny: nowy szacunek
+   sufitu w „Sufit wydajności”.
 1. Używać i obserwować (log: błędy, `paused the GPU`).
 2. Obserwować `Q4_OPT` w pracy z agentem.
 3. ~~MTP~~ sprawdzone, ustawienie domyślne jest najlepsze z mierzonych.

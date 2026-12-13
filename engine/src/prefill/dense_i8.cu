@@ -41,7 +41,13 @@ __device__ __forceinline__ uint16_t um_hf_sat(float f) { return um_hf(isnan(f) ?
 // holding the FP16-rounded value widened - what widen_rows_f16 would leave, without the FP16 pass over Y.
 // MODE 2 (STRATA_DENSE_I8_UPMIX=1): the hyper-connection up projection; tile column j is stream j % 4 of model dim
 // 32 bn + j / 4 (weight row (j % 4) n_embd + 32 bn + j / 4), and the epilogue is gr_mix_r (StrataUpmixArgs); C unused.
-template <int BK, int MODE = 0>
+// MODE 3 (STRATA_DENSE_I8_SPLITK=1): split-K; blockIdx.y is the split, K is one split's length, and the int32 sums go to
+// Cv as int32 [split][M][ldc] (no scaling); i8_splitk_reduce adds the splits (int32: exact in any order) and rounds as
+// MODE 0 / 1 do, so the result is bit for bit that of one launch over the whole K.
+// GM: tiles per column group of the launch order.  8 keeps a B tile in L2 for 8 row blocks; 1 (STRATA_DENSE_I8_UPMIX_ROWS=1,
+// MODE 2) runs a row block's tiles together, so the gr_mix_r epilogue reads R along whole rows: 2.7x faster on an RX 6800
+// at T=4096 when R (134 MB) is past the Infinity Cache.  The order of the tiles does not change any output bit.
+template <int BK, int MODE = 0, int GM = 8>
 __attribute__((amdgpu_waves_per_eu(6, 8))) __launch_bounds__(256) __global__
 void i8_gemm_f16o(const int8_t* __restrict__ A, int64_t lda16, const int8_t* __restrict__ B, int64_t ldb16,
                   void* __restrict__ Cv, int64_t ldc, const float* __restrict__ scale_a,
@@ -49,7 +55,7 @@ void i8_gemm_f16o(const int8_t* __restrict__ A, int64_t lda16, const int8_t* __r
     const int ne = (int) um.n_embd;
     constexpr int BM = 128, BN = 128, BK4 = BK / 4, K_CHUNKS = BK / 16;
     constexpr int STRIDE_A = BM + kLdsPad, STRIDE_B = BN + kLdsPad;
-    constexpr int GROUP_M = 8;
+    constexpr int GROUP_M = GM;
     const int num_m = (M + BM - 1) / BM;
     const int num_n = (N + BN - 1) / BN;
     const int pid = blockIdx.x;
@@ -63,8 +69,8 @@ void i8_gemm_f16o(const int8_t* __restrict__ A, int64_t lda16, const int8_t* __r
     const int block_m = bm * BM, block_n = bn * BN;
     const int tid = threadIdx.x, ty = tid >> 4, tx = tid & 15;
     const int K16 = K >> 4;
-    const int4* A4 = reinterpret_cast<const int4*>(A);
-    const int4* B4 = reinterpret_cast<const int4*>(B);
+    const int4* A4 = reinterpret_cast<const int4*>(A) + (MODE == 3 ? (int64_t) blockIdx.y * K16 : 0);
+    const int4* B4 = reinterpret_cast<const int4*>(B) + (MODE == 3 ? (int64_t) blockIdx.y * K16 : 0);
 
     __shared__ int32_t As[2][BK4][STRIDE_A];
     __shared__ int32_t Bs[2][BK4][STRIDE_B];
@@ -144,6 +150,26 @@ void i8_gemm_f16o(const int8_t* __restrict__ A, int64_t lda16, const int8_t* __r
                          block_m + a_off1 + 0, block_m + a_off1 + 1, block_m + a_off1 + 2, block_m + a_off1 + 3};
     const int cols[8] = {block_n + b_off0 + 0, block_n + b_off0 + 1, block_n + b_off0 + 2, block_n + b_off0 + 3,
                          block_n + b_off1 + 0, block_n + b_off1 + 1, block_n + b_off1 + 2, block_n + b_off1 + 3};
+    if constexpr (MODE == 3) {
+        int32_t* C32 = static_cast<int32_t*>(Cv) + (int64_t) blockIdx.y * M * ldc;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (rows[i] >= M) continue;
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const int c0 = cols[g * 4];
+                if (c0 + 3 < N) {
+                    *reinterpret_cast<int4*>(&C32[(int64_t) rows[i] * ldc + c0]) =
+                        make_int4(acc[i][g * 4], acc[i][g * 4 + 1], acc[i][g * 4 + 2], acc[i][g * 4 + 3]);
+                } else {
+#pragma unroll
+                    for (int jj = 0; jj < 4; ++jj)
+                        if (c0 + jj < N) C32[(int64_t) rows[i] * ldc + c0 + jj] = acc[i][g * 4 + jj];
+                }
+            }
+        }
+        return;
+    }
     float sb[8];
     if constexpr (MODE == 2) {
 #pragma unroll
@@ -192,6 +218,21 @@ void i8_gemm_f16o(const int8_t* __restrict__ A, int64_t lda16, const int8_t* __r
             }
         }
     }
+}
+
+// STRATA_DENSE_I8_SPLITK: the splits' int32 sums added, then MODE 0 / 1's rounding: half((float) acc * (sa * sb)).
+template <int F32O>
+__global__ __launch_bounds__(256) void i8_splitk_reduce(const int32_t* __restrict__ C32, int splits, int M, int N,
+                                                         const float* __restrict__ scale_a, const float* __restrict__ scale_b,
+                                                         void* __restrict__ Cv, int64_t ldc) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (i >= (int64_t) M * N) return;
+    const int r = (int) (i / N), c = (int) (i % N);
+    int32_t acc = 0;
+    for (int k = 0; k < splits; ++k) acc += C32[(int64_t) k * M * N + i];
+    const __half h = __float2half((float) acc * (scale_a[r] * scale_b[c]));
+    if constexpr (F32O) static_cast<float*>(Cv)[(int64_t) r * ldc + c] = __half2float(h);
+    else static_cast<__half*>(Cv)[(int64_t) r * ldc + c] = h;
 }
 
 __device__ __forceinline__ float block_max256(float m, float* red) {
@@ -467,6 +508,28 @@ static bool dense_i8_rot64() {   // STRATA_DENSE_I8_ROT64=1: K % 128 != 0 but K 
     static const bool b = [] { const char* v = std::getenv("STRATA_DENSE_I8_ROT64"); return v && v[0] == '1'; }();
     return b;
 }
+// STRATA_DENSE_I8_SPLITK=1 (opt-in): a product whose tile grid would leave the card half empty (the hyper-connection down
+// projection: N=256, K=8192, 32 tiles per 2048-row slice on 60 CUs) is split along K into up to 8 launches' worth of
+// tiles; the int32 sums are exact, so the output is bit for bit that of the unsplit kernel.
+static bool dense_i8_splitk() {
+    static const bool b = [] {
+        const char* v = std::getenv("STRATA_DENSE_I8_SPLITK");
+        const bool on = v && v[0] == '1';
+        if (on) std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_SPLITK=1: narrow int8 products split along K (exact int32 sums)\n");
+        return on;
+    }();
+    return b;
+}
+// STRATA_DENSE_I8_UPMIX_ROWS=1 (opt-in, with STRATA_DENSE_I8_UPMIX=1): the up projection's tiles in row order (GM=1)
+static bool dense_i8_upmix_rows() {
+    static const bool b = [] {
+        const char* v = std::getenv("STRATA_DENSE_I8_UPMIX_ROWS");
+        const bool on = v && v[0] == '1';
+        if (on) std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_UPMIX_ROWS=1: the int8 up projection's tiles run row block by row block\n");
+        return on;
+    }();
+    return b;
+}
 static bool dense_i8_rot() {
     static const bool r = [] { const char* v = std::getenv("STRATA_DENSE_I8_ROT"); return v && v[0] == '1'; }();
     return r;
@@ -655,7 +718,22 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
             if (ua.mixed_h) ua.mixed_h += t0 * ua.n_embd;
         }
         const int mode = upmix ? 2 : f32o ? 1 : 0;
-        const auto kern = K % 64 == 0 ? (mode == 2 ? i8_gemm_f16o<64, 2> : mode == 1 ? i8_gemm_f16o<64, 1> : i8_gemm_f16o<64, 0>)
+        if (mode != 2 && dense_i8_splitk() && grid < 120) {
+            const int bk = K % 64 == 0 ? 64 : 32;
+            int S = (int) std::min<int64_t>(8, (240 + grid - 1) / grid);
+            while (S > 1 && (K % ((int64_t) S * bk) != 0 || K / S < 4 * bk)) --S;
+            if (S > 1 && grow((void**) &buf.acc, buf.acc_bytes, (int64_t) S * m * N * 4, st)) {
+                const int64_t Ks = K / S;
+                const auto ks = bk == 64 ? i8_gemm_f16o<64, 3> : i8_gemm_f16o<32, 3>;
+                hipLaunchKernelGGL(ks, dim3(grid, S), dim3(256), 0, st, buf.xq, K / 16, (const int8_t*) W,
+                                   2 * K / 16, (void*) buf.acc, N, buf.sx, buf.sw, (int) m, (int) N, (int) Ks, StrataUpmixArgs{});
+                const unsigned rg = (unsigned) ((m * N + 255) / 256);
+                if (f32o) hipLaunchKernelGGL(i8_splitk_reduce<1>, dim3(rg), dim3(256), 0, st, buf.acc, S, (int) m, (int) N, buf.sx, buf.sw, C, ldc);
+                else hipLaunchKernelGGL(i8_splitk_reduce<0>, dim3(rg), dim3(256), 0, st, buf.acc, S, (int) m, (int) N, buf.sx, buf.sw, C, ldc);
+                continue;
+            }
+        }
+        const auto kern = (mode == 2 && dense_i8_upmix_rows()) ? (K % 64 == 0 ? i8_gemm_f16o<64, 2, 1> : i8_gemm_f16o<32, 2, 1>) : K % 64 == 0 ? (mode == 2 ? i8_gemm_f16o<64, 2> : mode == 1 ? i8_gemm_f16o<64, 1> : i8_gemm_f16o<64, 0>)
                                       : (mode == 2 ? i8_gemm_f16o<32, 2> : mode == 1 ? i8_gemm_f16o<32, 1> : i8_gemm_f16o<32, 0>);
         hipLaunchKernelGGL(kern, dim3(grid), dim3(256), 0, st, buf.xq, K / 16, (const int8_t*) W,
                            2 * K / 16, C, ldc, buf.sx, buf.sw, (int) m, (int) N, (int) K, ua);
@@ -723,5 +801,6 @@ void strata_dense_i8_free(StrataDenseI8Buf& buf) {
     if (buf.sx) (void) hipFree(buf.sx);
     if (buf.sw) (void) hipFree(buf.sw);
     if (buf.ref) (void) hipFree(buf.ref);
+    if (buf.acc) (void) hipFree(buf.acc);
     buf = StrataDenseI8Buf{};
 }
