@@ -919,6 +919,82 @@ Przegląd kerneli z listy:
 
 Wniosek: w obecnej ścieżce prompta nie ma do wzięcia nic wartego zmiany.
 
+## Kernele: QSA attention przebudowana (2026-12-13)
+
+Zmiany, wszystkie z tymi samymi bitami wyniku:
+
+1. **q ładowane raz na zapytanie** (`qsa_pattn.cu`, HIP). Wcześniej był blok na porcję 64 komórek i każdy blok
+   ładował q od nowa. Teraz jeden blok liczy wszystkie porcje zapytania (`cpb = n_chunks`). CUDA ma `cpb = 1`, czyli
+   siatkę jak dawniej.
+2. **Wymiany przez DPP / `v_permlanex16`** zamiast `ds_bpermute` (`qsa_pattn.cu`, HIP).
+3. **Większe porcje zapytań** (`prefill.cpp`, HIP z `STRATA_PATTN_SM60`). Wcześniej serwer liczył uwagę porcjami po
+   ok. 100 zapytań: bufor był liczony dla 32 zapytań w układzie kernela dekodowania. Siatka oceny miała więc 200
+   bloków, a siatka wartości 200 bloków po 64 wątki, czyli za mało na kartę.
+   - Region wspólny dla połowy uwagi i połowy MoE ma rozmiar największego zestawu buforów (GDN / MoE). Wolne miejsce,
+     które zostawia w nim zestaw QSA, idzie teraz na bufor pattn.
+   - Przy prompcie 15 664 tokenów daje to 1340 zapytań na porcję przy porcji 4096 tokenów (+205 MiB z wolnego
+     miejsca) i 666 przy 2304 tokenach.
+   - Silnik nie zajmuje więcej pamięci. W logu: `pattn scratch for N queries a batch`.
+   - Wyłącznik: `STRATA_PATTN_ROOM=0`.
+   - **Pułapka (znaleziona i poprawiona):** przy `STRATA_PF_HC_REGION` bufor `xn16` leży na końcu regionu i żyje
+     w czasie uwagi. Pierwsza wersja zajmowała miejsce aż do końca regionu i nadpisywała `xn16`. Skutek: odpowiedzi
+     tej samej binarki różniły się między uruchomieniami. Teraz bufor kończy się przed `xn16`.
+
+Bench `~/strata-qsa-2026-12-13/qsa_bench4.hip` (kernele z silnika, prawdziwe wybory z warstwy 5: 3477 zapytań, cap
+2051, RX 6800, wszystkie zapytania w jednej porcji). `mk.sh` buduje go z flagami builda:
+
+| Wariant | score | value | Razem |
+|---|---|---|---|
+| przed zmianami | 9,07 ms | 7,34 ms | 16,41 ms |
+| zmiana 1 bez DPP | 8,76 ms | | |
+| zmiany 1+2 | 7,82 ms | 7,10 ms | 14,92 ms (-9%), te same bity |
+
+Ile porcji dzieliło q (bez DPP): 1: 9,33, 2: 10,62, 4: 8,97, 8: 8,83, 33: 8,76 ms.
+
+Sprawdzenie bitów:
+
+- `qsa_pattn_parity` (zbudowany ręcznie na HIP, `~/strata-qsa-2026-12-13/pattn_parity`): 468 przypadków, 0 różnic.
+- Bench: wyjście identyczne z wyjściem sprzed zmian.
+- Serwer (`lp.sh`): logprob pierwszego tokenu (top 20) po 6 długich promptach 3K–24K. Nowa binarka daje to samo co
+  stara, co do bitu; każda z binarek daje to samo w dwóch uruchomieniach.
+
+Profil prompta (`STRATA_PREFILL_TIMING=1`, 15 664 tokenów, druga z dwóch prób, `pf_qsa.sh`):
+
+| Wariant | qsa attn | GPU | Prompt |
+|---|---|---|---|
+| binarka sprzed zmian (`strata.live-91a3`) | 926 ms | 6434 ms | 2373 tok/s |
+| zmiany 1+2, porcje ok. 100 zapytań | 915 ms | 6404 ms | 2357 tok/s |
+| zmiany 1+2+3 (pierwsza wersja, z nadpisywaniem `xn16`) | 686 ms | 6093 ms | 2503 tok/s |
+| zmiany 1+2+3 (ostateczne, `pf_qsa3.out`) | 687 ms | 6094 ms | **2503 tok/s (+5,5%)** |
+
+Pierwsza próba po starcie jest zawsze wolniejsza (rozgrzewanie), więc do tabeli idzie druga.
+
+**W profilu:** `exe` = `build-q4lite-hc2/strata`, przebudowany z tymi zmianami (bity jak przedtem, więc bez nowej
+zmiennej). Binarka sprzed zmian: `build-q4lite-hc2/strata.live-91a3`.
+
+**FP16: sprawdzone i odrzucone.** `STRATA_PATTN_F16` liczył iloczyny przez `v_dot2_f32_f16` (sumy w FP32, kody int8
+w FP16 dokładne). Łatka: `~/strata-qsa-2026-12-13/qsa_pattn_f16.patch`.
+
+- Uzasadnienie: w pętli ocen tylko 112 z 247 instrukcji to FMA. Po zmianie pętla miała 168 instrukcji, w tym 64
+  `dot2`.
+- Bench: razem 11,39 ms (-31%), na losowych K/V błąd RMS wyjścia tylko 4e-4.
+- Serwer: 539 ms `qsa attn`, 2560 tok/s (z nadpisywaniem `xn16`).
+- Na prawdziwym modelu wynik zmienia się wyraźnie, a needle 32K i 128K przechodzi 6/6:
+
+| Wariant | Najbardziej prawdopodobny pierwszy token (6 promptów) | Maks. zmiana logprob w top 20 |
+|---|---|---|
+| ocena i wartości w FP16 | inny w 3 z 6 | do 3,7 |
+| tylko wartości w FP16 | ten sam | do 4,3 |
+
+Prawdziwe oceny uwagi są duże i mocno się znoszą, więc zaokrąglenie q do FP16 je przekłamuje. Bench na losowych danych
+tego nie pokazał.
+
+Wnioski na przyszłość:
+
+- Porównanie odpowiedzi greedy z 400 tokenów nie wystarcza jako test: sama stara binarka dawała różne odpowiedzi na
+  krótkie prompty między uruchomieniami (dekodowanie).
+- Dobra miara zmian w prefillu to logprob pierwszego tokenu po długim prompcie (`lp.py`).
+
 ## Następne kroki
 
 0. **(2026-12-13)** PLE (`--ple-io mmap`, PLE Q8_0) czeka razem z tematem dysku.
