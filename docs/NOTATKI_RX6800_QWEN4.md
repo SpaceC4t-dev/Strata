@@ -723,6 +723,61 @@ binarka `build-q4lite-hc2`, HC włączone w obu): `hc read: inject` 120 -> 93 ms
 (w szumie). Zysk ok. 0,4% i nie bit w bit: **odrzucone**, zmiana w `gemm.cu` cofnięta. Większość z 93 ms to nie samo
 mnożenie (w tym odcinku pomiaru jest też konwersja wag BF16 -> FP16 i inne kroki).
 
+## Kernele: eksperci (int8, kafelek 8), 2026-12-13
+
+Eksperci to największy blok prompta (`gemm gate/up` 1,86 s z 6,45 s GPU na 15 664 tokenach). Swift IQ3_S ma pary
+gate/up / down: 25 warstw IQ3_S / IQ3_S, 7 IQ3_XXS / IQ3_S, reszta pojedyncze (IQ2_S, IQ2_XXS, IQ1_M, IQ2_XS; `ggsum`
+po tensorach `ffn_*_exps`). Obie główne pary dopisane do `hip_prefill_expert_paths_bench` (`--i8` włącza kolumnę
+int8; bez tej flagi program pisze „no path covers this pair”).
+
+**Pomiar wyjściowy** (program, kształt 2048 x 512, 256 ekspertów, top 8, routing równomierny, `i8b_kernel` = kafelek 8,
+który silnik sam wybiera od ok. 3072 tokenów):
+
+| Porcja | Czas | Na 4096 tok. | TOPS |
+|---|---|---|---|
+| 1024 | 5,33 ms | 21,3 ms | 9,7 |
+| 2048 (kafelek 4) | 8,11 ms | 16,2 ms | 12,7 |
+| 3072 | 8,40 ms | 11,2 ms | 18,4 |
+| 4096 | 11,36 ms | 11,4 ms | 18,2 |
+| 8192 | 24,30 ms | 12,2 ms | 17,0 |
+
+Szczyt int8 karty ok. 67 TOPS; sufit tej konstrukcji (8 dp4a + 4 instrukcje skal na 32 wartości) ok. 4,6 ms przy 4096.
+Kafelki 2-4 (`--i8-tm`) są wolniejsze (15-19 ms). 177 VGPR, 55,8 KB LDS: 2 bloki na WGP. Brak profilera z licznikami,
+więc **ablacje** (każda to przebudowa programu, 4096 tokenów, IQ3_S / IQ3_S):
+
+| Wariant | Czas | Wniosek |
+|---|---|---|
+| pełny kernel | 11,35 ms | |
+| bez mnożeń (sam odczyt, dekodowanie, bariery) | 5,57 ms | nie sumuje się z resztą (bez obliczeń nic nie ukrywa opóźnień) |
+| bez dekodowania wag | 10,38 ms | dekodowanie IQ3_S to tylko ok. 1 ms |
+| (po poprawce niżej) bez odczytów aktywacji z LDS | 8,62 ms (z 10,44) | odczyty aktywacji ok. 17% |
+| (po poprawce) bez instrukcji skal | 9,73 ms (z 10,44) | skale ok. 7%: pętla nie jest ograniczona obliczeniami |
+
+**Przyczyna znaleziona w asemblerze:** test `if (ebase + j < nv)` przy każdym z 16 wpisów robił z każdego wpisu osobny
+blok podstawowy, więc kompilator nie mógł czytać aktywacji następnego wpisu z LDS w trakcie liczenia bieżącego (jedno
+odsłonięte `s_waitcnt lgkmcnt` na wpis). **Poprawka `I8B_WAVE_GUARD`** (`engine/src/kernels/cuda/i8_expert.cuh`): jeden
+jednolity test na falę (fala bez wpisów pomija pętlę), wpisy za końcem kafelka liczą na wierszu wpisu 0 i odpadają w
+epilogu, który już je odrzuca. Sumy zachowanych wpisów: te same składniki w tej samej kolejności. Po poprawce
+kompilator ładuje ok. 20 odczytów naprzód.
+
+| | przed | po |
+|---|---|---|
+| program, 4096 | 11,36 ms | **10,41 ms (-8%)**, skróty wyników identyczne (`064e09f6e07979cc`, `f3e3278a56ebeb5d`) |
+| program, 8192 | 24,30 ms | 22,8 ms |
+| `native_i8_parity` (wszystkie formaty, rozmiary grup, kafelki) | | all ok |
+| serwer, `pf_exp.sh` / `pf_exp.out`, 15 664 tok., HC włączone w obu | `gemm gate/up` 1863 ms, GPU 6523 ms, 2343 tok/s | **1699 ms, 6365 ms, 2390 tok/s (+2,0%)** |
+
+Szum programu: ±0,5% (trzy przebiegi tej samej wersji: 10,40-10,46 ms).
+
+**Sprawdzone i odrzucone** (wszystkie dawały te same bity):
+- jeden bufor LDS zamiast dwóch (30 KB, druga bariera na etap): 10,95 ms, gorzej;
+- to samo i `amdgpu_waves_per_eu(6)`: 11,7 ms; sam limit rejestrów: 13,4 ms (rozlewanie). Zajętość nie jest ograniczeniem;
+- aktywacje przez pamięć skalarną (`s_load_dwordx8` z przestrzeni stałej, adres jednolity na falę) zamiast LDS:
+  11,6 ms, gorzej: opóźnienie pamięci skalarnej jest odsłonięte.
+
+Nie próbowane: łączenie skali wiersza z wagą w float (ok. -5% kernela, nie bit w bit: zgodnie z zasadą zysku
+marginalnego pominięte).
+
 ## Następne kroki
 
 0. **(2026-12-13)** PLE (`--ple-io mmap`, PLE Q8_0) czeka razem z tematem dysku.

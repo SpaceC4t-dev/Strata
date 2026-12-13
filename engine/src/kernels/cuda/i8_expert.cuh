@@ -35,6 +35,13 @@
 //     4-byte store, no branch (the old mapping branched per dword); the weight pieces are read with a uniform base plus a per-thread
 //     32-bit offset (global SADDR form) instead of 64-bit address arithmetic per piece;
 //   * a tile whose last entries are empty skips the 16-entry slices that hold no entry (uniform branch; bit-identical for the others).
+// I8B_WAVE_GUARD (tile-8 kernel): the dot loop skips a wave with no entry once, instead of testing every one of its 16 entries.  The
+// per-entry test made each entry its own basic block, so the compiler could not read the next entry's activations from shared memory
+// while the current one computed (one exposed LDS wait per entry).  Entries past the tile's end now compute on the staged rows of
+// entry 0's token and are dropped by the epilogue's test: every kept sum is the same terms in the same order (bit-identical).
+#ifndef I8B_WAVE_GUARD
+#define I8B_WAVE_GUARD 1
+#endif
 #ifndef I8_BLK_UNROLL
 #define I8_BLK_UNROLL 1     // unroll factor of the 32-value sub-block loop of one stage (the full unroll hoisted every LDS read: 256 VGPRs and 55-200 spilled on gfx1031)
 #endif
@@ -1072,7 +1079,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         const float* const Db = s_ad + b * SM::SZ_D;
         const float* const Sb = s_as + b * SM::SZ_D;
 #pragma unroll 1
-        for (int blk = 0; blk < 2; ++blk) {
+        for (int blk = 0; blk < (I8B_WAVE_GUARD && ebase >= nv ? 0 : 2); ++blk) {   // I8B_WAVE_GUARD: one uniform test per wave
             uint4 rc[4], wv[4][2];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -1083,7 +1090,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
             }
 #pragma unroll
             for (int j = 0; j < 16; ++j) {
-                if (ebase + j < nv) {   // uniform per wave: no entry of this tile from here on otherwise
+                if (I8B_WAVE_GUARD || ebase + j < nv) {   // uniform per wave: no entry of this tile from here on otherwise
                 const int e = ebase + j;
                 const float ax = Db[blk * 128 + e];
                 const uint4 a0 = *(const uint4*) (Ab + e * I8B_LD + blk * 8);
