@@ -710,7 +710,18 @@ tokenów tekstem `strata_bench`, drugi przebieg każdego wariantu:
 
 Down zyskał mniej niż w programie pomiarowym (71 zamiast ok. 100 ms): reszta to kwantyzacja aktywacji, SiLU i
 dekwantyzacja wag HC z Q8_0 przy każdej połówce. **Nie włączone w profilu** (czeka na decyzję i commit gałęzi).
-Następne w HC: inject (8192 -> 4 przez rocBLAS, 120 ms na 16K) i kwantyzacja aktywacji down.
+**Włączone w profilu Swift (2026-12-13):** commit `ac20bb146` (gałąź `q4-hc-kernels`), `exe` =
+`build-q4lite-hc/strata` (nie usuwać tego katalogu, dopóki `exe` na niego wskazuje), `env`
+`STRATA_DENSE_I8_SPLITK=1`, `STRATA_DENSE_I8_UPMIX_ROWS=1`. Kopia konfiguracji sprzed: `.before-hc-on`.
+
+### Inject (8192 -> 4): sprawdzone, odrzucone
+
+Własny kernel `small_n_f16` (`STRATA_DENSE_SMALLN=1`, jedna fala na token, sumy FP32, wynik zaokrąglony do FP16 jak
+rocBLAS + `widen_rows_f16`). Program `~/strata-hc-2026-12-13/inj_bench.hip`: 3,8x (T=4096) do 10x (T=512) szybszy od
+rocBLAS + widen; **nie bit w bit**: 0,66% wyników inne, zwykle o 1 ULP FP16. W silniku (`pf_inj.sh`, `pf_inj.out`,
+binarka `build-q4lite-hc2`, HC włączone w obu): `hc read: inject` 120 -> 93 ms na 15 664 tokenów, GPU 6450 vs 6487 ms
+(w szumie). Zysk ok. 0,4% i nie bit w bit: **odrzucone**, zmiana w `gemm.cu` cofnięta. Większość z 93 ms to nie samo
+mnożenie (w tym odcinku pomiaru jest też konwersja wag BF16 -> FP16 i inne kroki).
 
 ## Następne kroki
 
