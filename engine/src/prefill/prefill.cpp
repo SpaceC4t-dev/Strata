@@ -1666,6 +1666,7 @@ struct Prefill::Impl {
     int64_t sel_batch = 256, max_blocks = 0;
     float* attn_scratch = nullptr;
     int64_t attn_batch = 32, cap = 0;
+    uint64_t attn_extra = 0;   // HIP + STRATA_PATTN_SM60: the region's room past the QSA set, more queries a pattn batch
     // MoE
     float *logits = nullptr, *w = nullptr, *GU = nullptr, *Dm = nullptr, *sgate = nullptr, *sup = nullptr,
           *shared = nullptr, *sg = nullptr;
@@ -2005,14 +2006,14 @@ uint64_t gdn_set_bytes(size_t T) {
     return a.used;
 }
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
-                       const strata::kernels::QsaShapes& s) {
+                       const strata::kernels::QsaShapes& s, uint64_t attn_extra = 0) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * kKvW, ok); a.take<float>(T * kKvW, ok); a.take<float>(T * kQFull, ok); a.take<float>(T * kQW, ok);
     a.take<float>(T * kIdxK, ok); a.take<float>(T * kIdxQW, ok); a.take<float>(T * kQW, ok);
     a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
-    a.take<float>((size_t) attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
+    a.take<float>((size_t) attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, s) + attn_extra, ok);
     return a.used;
 }
 // Step 2b: which layers' experts go through MMQ (both weight types covered; the Strata Q2_0 pack always - its blob
@@ -2997,6 +2998,36 @@ bool Prefill::carve(size_t T, void* alloc) {
         const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
                                                                            m.attn_batch, s), moe_set_bytes(T, m.g->n_expert, fz, m.tail_req),
                                            hcr ? hc_set_bytes(T, m.f16_io) : (uint64_t) 0});
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+        // HIP, STRATA_PATTN_SM60: the region is sized by the largest half; the QSA set's share of the room it leaves
+        // becomes pattn scratch, so a batch holds several hundred queries instead of ~100 (no more memory, the same
+        // bits: every query's attention is computed alone).  RX 6800, 3477 queries: 1 batch vs 35, see the notes.
+        m.attn_extra = 0;
+        static const bool room = [] { const char* v = std::getenv("STRATA_PATTN_ROOM"); return !(v && v[0] == '0'); }();
+        if (strata::kernels::pattn_mode() != 0 && room) {
+            // STRATA_PF_HC_REGION keeps xn16 (live across the attention) at the region's end: stop before it
+            uint64_t lim = region;
+            if (hcr) {
+                const uint64_t xb = ((uint64_t) T * (D + (hc_pad() ? XN_PAD : 0)) * sizeof(uint16_t) + 255) & ~(uint64_t) 255;
+                const uint64_t end_al = region & ~(uint64_t) 255;
+                lim = end_al > xb + 4096 ? end_al - xb - 4096 : 0;
+            }
+            const uint64_t qb = qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s);
+            if (lim > qb + (1u << 20)) {
+                uint64_t extra = (lim - qb - (1u << 20)) / sizeof(float);
+                while (extra > 0 && qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s, extra) > lim) extra -= 1024 < extra ? 1024 : extra;
+                m.attn_extra = extra;
+            }
+            static int64_t told_t = -1;
+            if (told_t != (int64_t) T) {
+                told_t = (int64_t) T;
+                const uint64_t per_q = (uint64_t) s.n_head_kv * (uint64_t) ((m.cap + 63) / 64) * (uint64_t) (s.n_head / s.n_head_kv * 64 + 2 * 64 + 2 * (s.n_head / s.n_head_kv));
+                std::fprintf(stderr, "strata prefill: pattn scratch for %llu queries a batch (%lld tokens a chunk, +%.0f MiB of the region's room)\n",
+                             (unsigned long long) (((uint64_t) m.attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s) + m.attn_extra) / per_q),
+                             (long long) T, m.attn_extra * 4.0 / 1048576.0);
+            }
+        }
+#endif
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         // No region: the sub-allocators below would each cudaMalloc their share (hundreds of MiB) on a card that has just
         // shown it has no room, and leave those buffers in `owned`. The failure is reported by the caller.
@@ -3015,7 +3046,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
         m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
         m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
-        m.attn_scratch = b.take<float>((size_t) m.attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
+        m.attn_scratch = b.take<float>((size_t) m.attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s) + m.attn_extra, ok);
         Alloc c;
         c.base = base; c.cap = region; c.owned = &m.owned;
         m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
@@ -6063,7 +6094,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (!(strata::kernels::pattn_mode() != 0 &&
                               strata::kernels::qsa_pattn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch,
                                                                (uint64_t) m.attn_batch *
-                                                                   strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s),
+                                                                   strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s) + m.attn_extra,
                                                                m.attn, T, m.cs)))
 #endif
                         for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
