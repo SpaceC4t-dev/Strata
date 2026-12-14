@@ -25,7 +25,7 @@ ours unless a row says they are an author's.
   `--kv int8 --kv-resident 32768 --prefill 4096`, MTP `--spec 3`.
 - Profile `launch-swift-iq3_s-128k`, config `~/.local/state/strata/launch/swift-iq3_s-128k.json`. Listens only on
   `127.0.0.1:8080`, no API key.
-- Start / stop / status: `./server.sh [start|stop|status]` in the repository (a local script, not tracked by git; it runs
+- Start / stop / status: `./server.sh [start|stop|status]` in the repository (a helper script for this machine; it runs
   `strata runtime … --profile launch-swift-iq3_s-128k` and uses `sg render` in sessions opened before the user joined the
   `render` group).
 - Engine log: `~/.local/state/strata/launch/swift-iq3_s-128k.engine.log`.
