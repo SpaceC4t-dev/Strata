@@ -1089,11 +1089,45 @@ więc wyższa zajętość nie odrabia straty. Zysku z mikrotestu nie udało się
 naprzód) jej nie poprawiają: kompilator już dobrze układa obecną wersję. Dalej zostaje tylko ręczne pisanie pętli
 (asembler / sterowanie kolejnością instrukcji), czyli duża praca z niepewnym wynikiem. Bez zmian w profilu.
 
+## PLE na NVMe (2026-12-14): prompt +9% na różnorodnym tekście, włączone
+
+Użytkownik udostępnił partycję `/dev/nvme0n1p5` (ext4, 128 GiB) na Samsungu 970 EVO, zamontowaną w `/mnt/nvme`
+(`noatime`). Reszta tego dysku (p1–p4) to Windows 10: nie ruszać. Partycja nie ma wpisu w `/etc/fstab`, więc po
+restarcie trzeba ją zamontować ręcznie, inaczej serwer nie wystartuje (brak pliku PLE).
+
+- Kopia pliku PLE `Swift-…-00002-of-00002.gguf` (41,0 GB) z USB do `/mnt/nvme/gguf/`: 1 min 40 s (ok. 410 MB/s).
+- Pomiar: `~/strata-nvme-2026-12-14/` (`run.sh`, `ple.py`, `*.out`, `*.engine.log`). Build `build-q4lite-hc2`,
+  profil `swift-iq3_s-128k` z `STRATA_PREFILL_TIMING=1`. Po starcie rozgrzewka, potem 2 świeże prompty z tekstów
+  `docs/*.md` (te same fragmenty w każdym wariancie), potem 1 pytanie x 256 tokenów. Jedna seria na wariant.
+
+| Wariant | Próba odczytu przy starcie | Prompt 34 241 tok | Prompt 28 772 tok | PLE w profilu | Dekodowanie |
+|---|---|---|---|---|---|
+| USB `direct` | 25 063 wierszy/s | 2140 tok/s (16,00 s) | 2104 tok/s (13,68 s) | 1365 / 1339 ms | 83,3 tok/s |
+| NVMe `direct` | 108 984 wierszy/s | **2339 tok/s (14,64 s)** | **2282 tok/s (12,61 s)** | 104 / 230 ms | 84,5 tok/s |
+| NVMe `mmap` | (brak próby) | 2316 tok/s (14,78 s) | 2243 tok/s (12,83 s) | 220 / 207 ms | 84,3 tok/s |
+
+- NVMe `direct`: prompt **+9%** i +8% względem USB w tych samych warunkach. PLE spada z ok. 9% do 1–2% czasu prompta.
+- `mmap` na NVMe nie jest lepsze od `direct` (o 1–2% wolniej, w szumie). Zostaje `direct`.
+- Dekodowanie bez zmian (jedno pytanie, w szumie).
+- **Rozbieżność z 2026-12-13:** wczoraj PLE z USB zajmowało 10,1 s (42%), dziś 1,3 s (9%). Próba odczytu przy
+  starcie: wczoraj 14 936 wierszy/s, dziś 25 063. Inny tekst (`docs/` się zmieniły), inny build (`main` → `hc2`), a
+  wczoraj swap na tym samym dysku USB był pełny w 100%. Dziś swap był prawie pusty, a pomiar USB szedł zaraz po
+  przeczytaniu całego pliku przy kopiowaniu. Przyczyny nie sprawdziłem. Możliwe, że w gorszych warunkach USB zysk
+  z NVMe jest znacznie większy niż 9%.
+- **Włączone:** w profilu `--ple-gguf` wskazuje teraz `/mnt/nvme/gguf/Swift-…-00002-of-00002.gguf` (`args`,
+  `args_written`, `args_derived`). Konfiguracja sprzed zmiany: `swift-iq3_s-128k.json.before-nvme`. Serwer wstał,
+  `generation checked`.
+- Kopia na USB (`~/gguf/…-00002-of-00002.gguf`) zostaje jako zapas.
+
 ## Następne kroki
 
 Stan (2026-12-14): prompt ok. 2500 tok/s na 16K tekstu `strata_bench` (wcześniej 2255), dzięki HC, poprawce ekspertów
-i przebudowanej uwadze QSA. Dysk USB / NVMe i PLE odłożone (użytkownik: na razie tylko kernele). `RDNA23` odrzucone (-7%).
+i przebudowanej uwadze QSA. PLE przeniesione na NVMe: +9% prompta na różnorodnym tekście (patrz wyżej). `RDNA23`
+odrzucone (-7%).
 
+0. NVMe: wpis do `/etc/fstab` (robi użytkownik, `sudo`). Do zmierzenia: zapis cache rozmów na NVMe (usunąć
+   `--conversation-spill-mib 0`, ustawić katalog cache na `/mnt/nvme`): czy nie spowalnia dekodowania jak USB
+   (87 -> 33 tok/s) i ile trwa ponowne czytanie długiej rozmowy (teraz 114K liczy się od nowa w ok. 52 s).
 1. Eksperci: druga runda (2026-12-14) bez zysku, patrz wyżej. Został tylko ręczny asembler pętli (duża praca).
 2. HC down (435 ms), projekcje GDN (629 ms).
 3. Undervolting (prompt ograniczony mocą 202 W; wymaga `sudo`, robi użytkownik).
