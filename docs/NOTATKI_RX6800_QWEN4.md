@@ -1325,8 +1325,8 @@ Stałe:
   Wpis: `UUID=98881492-b123-4055-9e5f-45e29e70399b /mnt/nvme ext4 noatime,nofail 0 2`. Pozostałe partycje tego dysku
   (p1–p4) to Windows 10: nie ruszać.
 - Używać i obserwować (log: błędy, `paused the GPU`, `Q4_OPT`, `spilled` w pracy z agentem).
-- Binarka `build-q4lite-hc2/strata` jest zbudowana z gałęzi `q4-hc-kernels`: nie usuwać katalogu, dopóki `exe`
-  w profilu na niego wskazuje.
+- Binarka `build-q4lite-hc2/strata` jest zbudowana z `main` na commicie `b15faf9de` (dawna gałąź `q4-hc-kernels`,
+  przeniesiona do `main` i usunięta 2026-12-14): nie usuwać katalogu, dopóki `exe` w profilu na niego wskazuje.
 
 ## Jak mierzyć
 
