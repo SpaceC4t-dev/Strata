@@ -25,7 +25,7 @@ ours unless a row says they are an author's.
   `--kv int8 --kv-resident 32768 --prefill 4096`, MTP `--spec 3`.
 - Profile `launch-swift-iq3_s-128k`, config `~/.local/state/strata/launch/swift-iq3_s-128k.json`. Listens only on
   `127.0.0.1:8080`, no API key.
-- Start / stop / status: `./serwer.sh [start|stop|status]` in the repository (a local script, not tracked by git; it runs
+- Start / stop / status: `./server.sh [start|stop|status]` in the repository (a local script, not tracked by git; it runs
   `strata runtime … --profile launch-swift-iq3_s-128k` and uses `sg render` in sessions opened before the user joined the
   `render` group).
 - Engine log: `~/.local/state/strata/launch/swift-iq3_s-128k.engine.log`.
@@ -1225,3 +1225,10 @@ The `q4-hc-kernels` branch was fast-forwarded into `main` and deleted, together 
 already contained in `main` (`q4-decode-opt`, `q4-decode-opt2`, `q4-dense-i8`, `q4-i8-iq-down`, `q4-pattn-hip`,
 `q4-rdna23-rx6800`). The fork now has only `main`. These notes were rewritten in English (they were in Polish, as
 `docs/NOTATKI_RX6800_QWEN4.md`), with the current state moved to the top.
+
+The 15 settings this fork added had no status in `terminal/data/settings-register.json`, so
+`tools/test_settings_register.py` failed. They now have one: `opt-in` for `STRATA_DENSE_I8` and the sub-switches the
+profile uses (`_ROT`, `_ROT64`, `_F32O`, `_UPMIX`, `_QV2`, `_SPLITK`, `_UPMIX_ROWS`) and for
+`STRATA_SCORES_THREAD_MIN`; `research` for the tuning and diagnosis switches (`_ROT_BLOCK`, `_CLIP`, `_CHECK`,
+`_SKIP_K`, `_MIN_N`); `rollback` for `STRATA_PATTN_ROOM` (on whenever pattn runs, `=0` turns it off). `docs/SETTINGS.md`
+was regenerated from the register.
