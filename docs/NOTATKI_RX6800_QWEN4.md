@@ -1036,13 +1036,65 @@ jest identyczny co do bitu.
 `~/strata-sel-2026-12-13/qsa_select_thread_gfx1030.patch` (`git apply`, żeby wrócić). Może się przydać przy dłuższych
 kontekstach, gdzie oceny rosną z długością (niezmierzone).
 
+## Kernele: eksperci, druga runda (2026-12-14): bez zmian w kodzie
+
+Pliki: `~/strata-exp-2026-12-14/` (`b.sh` pomiar, `dp4a.hip` i `loop.hip` mikrotesty, `i8b_w16_pf_ablacje.patch` łatka z
+ablacjami i wariantami). Osobny katalog budowania `build-q4lite-exp` (przebudowa programu ok. 2,5 min).
+Program `hip_prefill_expert_paths_bench`, IQ3_S / IQ3_S, 4096 tokenów, mediana z 7: **10,54-10,57 ms**, skrót `064e09f6e07979cc`.
+
+**Szczyt karty (mikrotest `dp4a.hip`).** `v_dot4c_i32_i8` idzie z pełną szybkością: 8,8 bln operacji na linię na
+sekundę (ok. 70 TOPS int8). Zależny łańcuch: 1 łańcuch przy 4 falach na SIMD 42% szczytu, 4 łańcuchy 82%.
+Cała praca ekspertów przy 4096 tokenach to 25,8 mld `v_dot4` na linię: **ok. 2,9 ms** samych mnożeń, ok. 4,4 ms z
+instrukcjami skal (pętla ma 8 `v_dot4` + 4 instrukcje skal na 32 wartości).
+
+**Ablacje kernela** (tymczasowe punkty `STRATA_I8_BISECT` w `i8b_kernel`):
+
+| Wariant | Czas | Sama arytmetyka (szacunek) |
+|---|---|---|
+| całość | 10,57 ms | 4,4 ms |
+| tylko gate/up | 6,79 ms | 2,9 ms |
+| tylko down | 4,14 ms | 1,5 ms |
+| same mnożenia (bez przygotowania kolejnych etapów) | 9,24 ms | |
+
+Przygotowanie etapu (odczyt i dekodowanie wag, aktywacje) kosztuje tylko ok. 1,3 ms. **Wolna jest sama pętla mnożeń:**
+ok. 2-2,8x dłużej, niż wynika z liczby instrukcji. Asembler pętli jest czysty (512 `v_dot4`, 256 instrukcji skal,
+51 odczytów LDS na pół etapu). Kernel ma 177 rejestrów i 55,8 KB LDS, czyli 2 bloki na WGP i **4 fale na SIMD**.
+
+**Mikrotest pętli (`loop.hip`**, sama pętla z LDS jak w kernelu, procent szczytu `v_dot4`):
+
+| Wariant | Wynik |
+|---|---|
+| jak w kernelu | 35% |
+| bez odczytów aktywacji z LDS | 46% |
+| bez epilogu float (`cvt`, `mul`, `fma`) | 46% |
+| oba naraz | 59% |
+| aktywacje czytane 1 / 2 / 4 wpisy naprzód | 38 / 35 / 36% |
+| kafelek 8 wpisów x 8 wierszy | 41% |
+| **16 fal po 8 wpisów (512 wątków, 109 rejestrów, 8 fal na SIMD)** | **44% (-20% czasu pętli)** |
+
+**Przeniesione do kernela i odrzucone** (wszystkie warianty dawały ten sam skrót, czyli te same bity):
+
+| Wariant w `i8b_kernel` | Rejestry | Czas |
+|---|---|---|
+| obecny | 177 | 10,57 ms |
+| 16 fal po 8 wpisów (fale 0-7 ładują wagi, 8-15 aktywacje) | 165 (1 blok na WGP) | 13,10 ms |
+| to samo z `amdgpu_waves_per_eu(8)` | 126, bez rozlewania | 11,84 ms (same mnożenia 10,48 zamiast 9,24) |
+| to samo i aktywacje 1 wpis naprzód | | 13,54 ms |
+| tylko aktywacje 1 wpis naprzód (stary układ) | 203 | 11,71 ms |
+
+Przy limicie 128 rejestrów kompilator czyta aktywacje każdego wpisu do tych samych rejestrów i od razu czeka na LDS,
+więc wyższa zajętość nie odrabia straty. Zysku z mikrotestu nie udało się przenieść. Kod cofnięty (łatka w katalogu).
+
+**Wniosek:** pętla ma ok. 43% sprawności wydawania instrukcji, ale proste przeróbki (zajętość, kafelek, pobieranie
+naprzód) jej nie poprawiają: kompilator już dobrze układa obecną wersję. Dalej zostaje tylko ręczne pisanie pętli
+(asembler / sterowanie kolejnością instrukcji), czyli duża praca z niepewnym wynikiem. Bez zmian w profilu.
+
 ## Następne kroki
 
 Stan (2026-12-14): prompt ok. 2500 tok/s na 16K tekstu `strata_bench` (wcześniej 2255), dzięki HC, poprawce ekspertów
-i przebudowanej uwadze QSA. Dysk USB / NVMe i PLE (`--ple-io mmap`, PLE Q8_0) odłożone. `RDNA23` odrzucone (-7%).
+i przebudowanej uwadze QSA. Dysk USB / NVMe i PLE odłożone (użytkownik: na razie tylko kernele). `RDNA23` odrzucone (-7%).
 
-1. **Eksperci (w toku):** 1700 ms, 27% GPU. Kernel 10,4 ms przy 4096 tokenach, sufit konstrukcji ok. 4,6 ms.
-   Pomysł: więcej tokenów na wątek w rejestrach, żeby jeden odczyt wagi i aktywacji zasilał więcej `dp4a`.
+1. Eksperci: druga runda (2026-12-14) bez zysku, patrz wyżej. Został tylko ręczny asembler pętli (duża praca).
 2. HC down (435 ms), projekcje GDN (629 ms).
 3. Undervolting (prompt ograniczony mocą 202 W; wymaga `sudo`, robi użytkownik).
 4. Używać i obserwować (log: błędy, `paused the GPU`, `Q4_OPT` w pracy z agentem).
