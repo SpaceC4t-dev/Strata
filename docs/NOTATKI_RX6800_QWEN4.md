@@ -1119,15 +1119,34 @@ restarcie trzeba ją zamontować ręcznie, inaczej serwer nie wystartuje (brak p
   `generation checked`.
 - Kopia na USB (`~/gguf/…-00002-of-00002.gguf`) zostaje jako zapas.
 
+## Cache rozmów na NVMe (2026-12-14): powrót do rozmowy 0,8 s zamiast 11–13 s, włączone
+
+Pliki: `~/strata-spill-2026-12-14/` (`run.sh`, `spill.py`, `*.out`, `*.engine.log`). Build `build-q4lite-hc2`, PLE z
+NVMe. Test: 6 długich rozmów (26–30K tokenów z `docs/*.md`); RAM mieści 4 (ok. 4,9–5,1 GiB, ok. 550 MB na rozmowę 30K).
+Po każdej długiej rozmowie krótkie pytanie x 200 tokenów (dekodowanie w czasie zapisu w tle). Na końcu drugie pytanie
+w rozmowach 0 i 1, które wypadły z RAM. Jedna seria na wariant.
+
+| Wariant | Dekodowanie krótkich (mediana z 6) | Powrót do rozmowy 0 (26K) | Powrót do rozmowy 1 (29K) |
+|---|---|---|---|
+| `--conversation-spill-mib 0` (bez dysku) | 78,7 tok/s | 11,26 s (liczona od nowa) | 12,71 s (od nowa) |
+| `--conversation-spill-dir /mnt/nvme/conversation-spill` | 78,0 tok/s | **0,82 s** | **0,85 s** |
+
+- Zapis rozmowy (ok. 510–550 MiB) na NVMe w tle: 0,95–1,08 s; odczyt: 0,41–0,43 s. Silnik dał warstwie dysku limit
+  20 597 MiB (z wolnego miejsca).
+- Dekodowanie bez zmian (różnica 0,7 tok/s w szumie; na USB zapis spowalniał 87 -> 33 tok/s).
+- Powrót do wypchniętej rozmowy ok. **14x szybciej**. Dla 114K (wcześniej ok. 52 s od nowa) niezmierzone; z rozmiaru
+  ok. 2 GiB odczyt powinien trwać ok. 2 s.
+- **Włączone:** w `args` usunięte `--conversation-spill-mib 0`, dodane `--conversation-spill-dir
+  /mnt/nvme/conversation-spill`. Konfiguracja sprzed zmiany: `swift-iq3_s-128k.json.before-spill-on`. Bez
+  `--conversation-spill-persist` (rozmowy na dysku nie przeżywają restartu silnika).
+
 ## Następne kroki
 
 Stan (2026-12-14): prompt ok. 2500 tok/s na 16K tekstu `strata_bench` (wcześniej 2255), dzięki HC, poprawce ekspertów
-i przebudowanej uwadze QSA. PLE przeniesione na NVMe: +9% prompta na różnorodnym tekście (patrz wyżej). `RDNA23`
-odrzucone (-7%).
+i przebudowanej uwadze QSA. Na różnorodnym tekście 30K ok. 2300 tok/s, odkąd PLE jest na NVMe (+9%). Cache rozmów na
+NVMe: powrót do wypchniętej rozmowy ok. 0,8 s. `RDNA23` odrzucone (-7%).
 
-0. NVMe: wpis do `/etc/fstab` (robi użytkownik, `sudo`). Do zmierzenia: zapis cache rozmów na NVMe (usunąć
-   `--conversation-spill-mib 0`, ustawić katalog cache na `/mnt/nvme`): czy nie spowalnia dekodowania jak USB
-   (87 -> 33 tok/s) i ile trwa ponowne czytanie długiej rozmowy (teraz 114K liczy się od nowa w ok. 52 s).
+0. NVMe: wpis do `/etc/fstab` (robi użytkownik, `sudo`); bez niego po restarcie serwer nie wstanie.
 1. Eksperci: druga runda (2026-12-14) bez zysku, patrz wyżej. Został tylko ręczny asembler pętli (duża praca).
 2. HC down (435 ms), projekcje GDN (629 ms).
 3. Undervolting (prompt ograniczony mocą 202 W; wymaga `sudo`, robi użytkownik).
