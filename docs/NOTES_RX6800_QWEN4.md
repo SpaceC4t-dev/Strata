@@ -71,6 +71,8 @@ sections.
 - Prompt of 29–34K tokens of varied text: about 2390–2420 tok/s (2100–2140 the same morning with PLE on USB). A fresh
   build of `main` from 2026-12-08 did about 1240 tok/s on `strata_bench` text.
 - Decoding: 78–85 tok/s.
+- Gain of 2026-12-14 on the binary in use: prompt about +13% on varied text, decoding unchanged, return to an
+  evicted conversation about 14x faster (see [Gain of the day](#gain-of-the-day-2026-12-14)).
 - Prompt profile at 34K (about 14 s of GPU time): experts gate/up about 4.3 s, GDN about 3.1 s, HC about 1.9 s,
   QSA attention about 1.5 s, QSA projections 0.8 s, QSA select 0.6 s, PLE 0.1–0.3 s (1–3 s on the first long prompt
   after a start, see below).
@@ -1273,3 +1275,22 @@ reads from `/proc/diskstats` and the disk temperature. Binary `build-q4lite-hc2`
   always paid it (about 1.2 s), and later prompts did not (about 0.35 s).
 - What the engine does differently on the first prompt (for example filling the row cache or starting its read
   threads) was not checked. It costs 1–3 s once per server start, so it is not worth more work; no change.
+
+## Gain of the day (2026-12-14)
+
+Same binary (`build-q4lite-hc2`, rebuilt during the day with `quant_rows_v3`), varied `docs/*.md` text. "Morning" is
+the USB run of the PLE on NVMe section; "now" is the old-binary runs of the post-sync A/B and the later prompts of the
+PLE variance test, after the server was warm.
+
+| | Morning | Now | Change |
+|---|---|---|---|
+| Prompt 29–34K | 2104–2140 tok/s | 2309–2517 tok/s (usually about 2400) | **about +13%** (+10–15%) |
+| Decoding | 83.3 tok/s | 76–83 tok/s | unchanged (in noise) |
+| Back to an evicted conversation (26–29K) | 11–13 s | 0.8 s | **about 14x faster** |
+
+- The prompt gain is the sum of three changes measured one by one: PLE on NVMe +8–9%, `quant_rows_v3` about +3%, QSA
+  select +3–5% (grows with the prompt length).
+- Not one same-day A/B: the morning value is one run, and today's runs spread by a few percent, hence the range.
+- The first long prompt after a server start is 1–3 s slower (see the PLE section); the table uses warm prompts.
+- On text with few distinct tokens (`strata_bench`) PLE reads almost nothing, so the NVMe gain barely shows; there
+  the day's gain is about the 6–8% of `quant_rows_v3` and QSA select (not measured as one number).
