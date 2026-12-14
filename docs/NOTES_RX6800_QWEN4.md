@@ -1232,3 +1232,28 @@ profile uses (`_ROT`, `_ROT64`, `_F32O`, `_UPMIX`, `_QV2`, `_SPLITK`, `_UPMIX_RO
 `STRATA_SCORES_THREAD_MIN`; `research` for the tuning and diagnosis switches (`_ROT_BLOCK`, `_CLIP`, `_CHECK`,
 `_SKIP_K`, `_MIN_N`); `rollback` for `STRATA_PATTN_ROOM` (on whenever pattn runs, `=0` turns it off). `docs/SETTINGS.md`
 was regenerated from the register.
+
+## Engine rebuilt after the upstream sync (2026-12-14): same bits, no prompt change, decoding maybe 2–4% slower
+
+`main` was merged with `upstream/main` (227 commits, merge `aaeceb246`). New build `build-q4lite-sync` from
+`aaeceb246`, the same CMake options as `build-q4lite-hc2` (build took 310 s at `-j 8`). Kernel tests on the RX 6800:
+`native_i8_parity` all ok, `qsa_pattn_parity` 468 cases 0 differ, `hip_gdn_rec_head` 0 failures.
+
+A/B: `~/strata-sync-2026-12-14/ab.sh` (`ab.out`, `*.out`, `q_*.out`, `lp_*.json`, `*.engine.log`). The same profile and
+`env` with `STRATA_PREFILL_TIMING=1`, only `exe` changes; order old, new, old, new. Each run: first-token logprobs after
+6 long prompts (`lp.py`), 2 prompts of varied `docs/*.md` text with a 256-token answer (`ple.py`), then `quick.py` (3
+prompts of about 8K, 8 answers of 256 tokens).
+
+| Variant | Prompt 33,650 tok | Prompt 28,862 tok | Prompt 8K (median of 3) | Decoding (median of 8) | GPU pauses |
+|---|---|---|---|---|---|
+| old `hc2` (1st) | 2309 tok/s | 2400 tok/s | 2596 tok/s | 83.5 tok/s | 6 |
+| new `sync` (1st) | 2404 tok/s | 2395 tok/s | 2579 tok/s | 79.8 tok/s | 4 |
+| old `hc2` (2nd) | 2360 tok/s | 2379 tok/s | 2545 tok/s | 83.4 tok/s | 8 |
+| new `sync` (2nd) | 2270 tok/s | 2395 tok/s | 2597 tok/s | 81.3 tok/s | 5 |
+
+- First-token logprobs: identical in all four runs, so the prompt path gives the same bits.
+- Prompt: no change. The 34K prompt moves ±4% in both directions (the first long prompt after a start); 29K and 8K
+  are within 1%.
+- Decoding: the new engine is lower in both pairs (79.8 and 81.3 against 83.5 and 83.4, about -3%), but the single
+  answers spread 73–97 tok/s in every run. A possible small decoding loss, not proven.
+- Not switched: the profile stays on `build-q4lite-hc2`. `build-q4lite-sync` is kept for a longer decoding test.
