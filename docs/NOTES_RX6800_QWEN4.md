@@ -72,7 +72,8 @@ sections.
   build of `main` from 2026-12-08 did about 1240 tok/s on `strata_bench` text.
 - Decoding: 78–85 tok/s.
 - Prompt profile at 34K (about 14 s of GPU time): experts gate/up about 4.3 s, GDN about 3.1 s, HC about 1.9 s,
-  QSA attention about 1.5 s, QSA projections 0.8 s, QSA select 0.6 s, PLE 0.1–1.2 s (see the open question below).
+  QSA attention about 1.5 s, QSA projections 0.8 s, QSA select 0.6 s, PLE 0.1–0.3 s (1–3 s on the first long prompt
+  after a start, see below).
 
 ## Decision and rules
 
@@ -81,30 +82,19 @@ sections.
 - Undervolting is a last resort only.
 - A change whose gain is within noise is not switched on, unless it stacks with others into a clear gain.
 
-## Open question: PLE read time varies
+## PLE read time: only the first long prompt after a start is slow (resolved 2026-12-14)
 
-The same 34K prompt reads PLE from NVMe sometimes fast, sometimes slow (PLE time in the GPU profile, all runs of
-2026-12-14): 104 ms (first NVMe run), about 340–360 ms (5 runs), about 1170–1280 ms (10 runs), once 3014 ms. On the
-host side: about 600 ms or about 3500 ms. That is about 0.8–2.9 s of a prompt of about 14 s.
-
-- It does not depend on the conversation cache writes (hypothesis rejected): the 3014 ms run had 0 writes; runs with
-  4 writes had both 340 and 1200 ms; writes end before the next prompt.
-- It does not depend on the read probe at start (80–109 thousand rows/s in both groups).
-- The engine reads with `O_DIRECT` (`DirectFile`), so the page cache plays no part. It has its own row cache
-  (`--ple-row-cache`, 1,048,576 rows by default) and a disk keep-alive (`STRATA_SSD_KEEPALIVE`, 100 ms).
-- The disk idles at 44–56 °C, APST is on (`default_ps_max_latency_us` 100000).
-- A test is ready, not run: `~/strata-ple-2026-12-14/run.sh NAME [ENV=…]` with `ple2.py`. It sends 5 different 30K
-  prompts on one start and records NVMe reads from `/proc/diskstats` (count, MB, ms) and the temperature for each. It
-  tells whether slow runs read more (row cache) or read slower (disk). Then try a larger `--ple-row-cache`,
-  `STRATA_SSD_KEEPALIVE` and `--ple-inflight`.
+The same prompts on two server starts (`~/strata-ple-2026-12-14/`, see the log section): the first long prompt after a
+start waits 1.1 s and 3.3 s for PLE; every later prompt 0.08–0.28 s, the same in both runs to within 1 ms. The disk
+reads the same amount at the same speed in all prompts. It costs 1–3 s once per server start; nothing to change.
 
 ## Next steps
 
 In order of expected value:
 
-1. PLE read time variance (above): the test is ready, possibly 0.8–2.9 s on a long prompt.
-2. Experts: hand-written loop in assembly (about +3–6%, weeks of work). GDN: about +2–3%.
-3. Decoding: megakernels / fusions (ceiling about 1.5–2x), the largest piece of work.
+1. Experts: hand-written loop in assembly (about +3–6%, weeks of work). GDN: about +2–3%.
+2. Decoding: megakernels / fusions (ceiling about 1.5–2x), the largest piece of work.
+3. Before moving the profile to `build-q4lite-sync`: a longer decoding test (the A/B hinted at -3%, not proven).
 
 Ongoing: use the server and watch the log for errors, `paused the GPU`, `Q4_OPT` and `spilled` during agent work.
 
@@ -1257,3 +1247,29 @@ prompts of about 8K, 8 answers of 256 tokens).
 - Decoding: the new engine is lower in both pairs (79.8 and 81.3 against 83.5 and 83.4, about -3%), but the single
   answers spread 73–97 tok/s in every run. A possible small decoding loss, not proven.
 - Not switched: the profile stays on `build-q4lite-hc2`. `build-q4lite-sync` is kept for a longer decoding test.
+
+## PLE read time variance: explained (2026-12-14)
+
+Test `~/strata-ple-2026-12-14/run.sh NAME` with `ple2.py` (`run.sh` now calls `server.sh` and starts the server again at
+the end): one server start, a short warm-up, then 5 fresh prompts of 26–33K tokens from `docs/*.md`; for each, the NVMe
+reads from `/proc/diskstats` and the disk temperature. Binary `build-q4lite-hc2`, `STRATA_PREFILL_TIMING=1`. Two runs
+(`base1`, `base2`), the same prompts. Files: `base1.out`, `base2.out`, `*.engine.log`.
+
+| Prompt | Tokens | NVMe reads | MB | us a read | PLE (GPU timeline) run 1 / run 2 | Prompt run 1 / run 2 |
+|---|---|---|---|---|---|---|
+| p0 (first after the start) | 32,730 | 253,268 | 1102 | 103 / 94 | **1131 / 3260 ms** | 2343 / 2022 tok/s |
+| p1 | 28,205 | 237,726 | 1035 | 107 / 107 | 200 / 201 ms | 2465 / 2479 tok/s |
+| p2 | 31,647 | 196,460 | 855 | 106 / 106 | 277 / 278 ms | 2455 / 2482 tok/s |
+| p3 | 31,665 | 115,024 | 500 | 106 / 106 | 77 / 78 ms | 2499 / 2517 tok/s |
+| p4 | 25,986 | 200,099 | 871 | 106 / 106 | 239 / 239 ms | 2416 / 2432 tok/s |
+
+- Only the first long prompt after a start is slow, and by a different amount each start (1.1 s and 3.3 s). Every
+  later prompt matches the other run to within 1 ms.
+- The disk is not the cause: the same number of reads and bytes in both runs, 94–107 us a read, 40–45 °C.
+- GPU pauses are not the cause: run 2 had none during p0 and was the slower one.
+- The host-side `PLE … ms` in the log is a running total since the start (it grows by 150–200 ms a prompt); its first
+  value is the first prompt's cost.
+- This explains the earlier spread: the A/B scripts restart the server for each variant, so their first long prompt
+  always paid it (about 1.2 s), and later prompts did not (about 0.35 s).
+- What the engine does differently on the first prompt (for example filling the row cache or starting its read
+  threads) was not checked. It costs 1–3 s once per server start, so it is not worth more work; no change.
