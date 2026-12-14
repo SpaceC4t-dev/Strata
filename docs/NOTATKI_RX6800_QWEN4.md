@@ -1215,6 +1215,38 @@ wiersz zerowy, w miejscu): **30/30 identycznie co do bitu** (int8 i skale). Czas
 - Dalej w HC down: GEMM split-K 319 ms i kwantyzacja wag przy każdym wywołaniu (38 ms). Fuzja kwantyzacji z normą
   (`gr_norm_rs`) zaoszczędziłaby jeszcze jeden odczyt `xn16` (szacunek ok. 100–150 ms, niezmierzone).
 
+## HC: fuzja kwantyzacji z normą (2026-12-14): te same bity, bez zysku, cofnięta
+
+Pomysł: zapis HC (`gr_write_norm_rs`), który liczy normę dla następnej połówki, od razu zapisuje też wiersze int8 i
+skale `xn16`, a HC down ich używa zamiast własnej kwantyzacji.
+
+- Zapis normy działa wierszami strumieni (2048), a skala int8 jest jedna na token (4 x 2048 = 8192). Nowy kernel
+  `gr_write_norm_rs_q8` ma więc jeden blok na token: 4 wiersze po kolei ścieżką wektorową starego kernela (to samo
+  przypisanie wątków i `block_sum`), potem obrót H128 i kwantyzacja z LDS jak `quant_rows_v3`.
+- Przełącznik `STRATA_HC_QFUSE=1`, kontrola `STRATA_HC_QFUSE_CHECK=N` (obie drogi, porównanie bajt po bajcie).
+- Kontrola w serwerze (12 zapisów, T=3207): R, rs, `xn16`, wiersze int8 i skale **identyczne**. Gotowe wiersze były
+  przyjmowane przez HC down (sprawdzone wydrukiem: ten sam wskaźnik, T i K).
+
+A/B (`ab2.sh`, `ab2.out`; `QV2=3` w obu, na przemian, dwa razy):
+
+| Wariant | `hc write` (34K / 29K) | `hc read: down+silu` | GPU przy 29K | Prompt 29K |
+|---|---|---|---|---|
+| bez fuzji (1.) | 467 / 382 ms | 690 / 591 ms | 12 263 ms | 2309 tok/s |
+| fuzja (1.) | 588 / 487 ms | 708 / 582 ms | 12 409 ms | 2260 tok/s |
+| bez fuzji (2.) | 467 / 382 ms | 691 / 593 ms | 12 336 ms | 2296 tok/s |
+| fuzja (2.) | 588 / 486 ms | 702 / 585 ms | 12 389 ms | 2286 tok/s |
+
+- Zapis z fuzją jest o ok. 105–120 ms wolniejszy: 4x mniej bloków i 24 KB LDS na blok.
+- HC down zyskał tylko ok. 10 ms, choć znaczniki z poprzedniej sekcji pokazywały 224 ms kwantyzacji. Sam kernel v3
+  w programie ma ok. 0,13 ms na 4096 tokenów, czyli ok. 100 ms na 29K. Reszta odcinka „x quant” to najpewniej
+  oczekiwanie GPU, które po usunięciu kwantyzacji przechodzi na następny kernel (niesprawdzone).
+- Logprob: identyczny (`f0` = `f1` = `QV2=3` z poprzedniej sekcji).
+- **Wniosek:** netto ok. -100 ms (wolniej). Nawet idealna fuzja dałaby najwyżej ok. 100 ms (ok. 0,8%): **cofnięte**.
+  Łatka: `~/strata-hcdown-2026-12-14/hc_qfuse.patch` (`git apply`). Binarka przebudowana z `HEAD` (`QV2=3` jak
+  wcześniej), serwer na niej.
+- Lekcja: odcinki `STRATA_PREFILL_TIMING` mierzą czas między zdarzeniami na strumieniu, nie czas kernela. Przed
+  szacowaniem zysku z usunięcia kernela trzeba porównać odcinek z czasem tego kernela w programie pomiarowym.
+
 ## Następne kroki
 
 Stan (2026-12-14): prompt ok. 2500 tok/s na 16K tekstu `strata_bench` (wcześniej 2255), dzięki HC, poprawce ekspertów
