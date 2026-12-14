@@ -1140,6 +1140,32 @@ w rozmowach 0 i 1, które wypadły z RAM. Jedna seria na wariant.
   /mnt/nvme/conversation-spill`. Konfiguracja sprzed zmiany: `swift-iq3_s-128k.json.before-spill-on`. Bez
   `--conversation-spill-persist` (rozmowy na dysku nie przeżywają restartu silnika).
 
+## QSA attention: analiza sufitu (2026-12-14), bez zmian w kodzie
+
+Cel: sprawdzić, ile jeszcze da się zyskać na `qsa attn` (1557 ms z 14 512 ms GPU przy prompcie 34K, PLE z NVMe).
+Bez nowych kerneli: ISA obecnych kerneli (`qsa_bench4.hip` z `-S`, licznik `isa.py` z `~/strata-qsa-2026-12-13/`)
+i wybory z `sel.bin` (warstwa 5, 3477 zapytań, cap 2051, 13 912 komórek wcześniej). Skrypt nakładania:
+`ov.py` (katalog tymczasowy sesji, nie zachowany; logika opisana niżej).
+
+**Pętle kernela są ograniczone wydawaniem instrukcji FP32, nie pamięcią** (rachunek z liczby instrukcji i czasu z
+bencha: 7,82 ms ocen, 7,10 ms wartości; 120 SIMD, ok. 2,2 GHz):
+
+| Kernel | Instrukcji w pętli | Z tego FMA/mnożenia iloczynów | Wykorzystanie wydawania VALU |
+|---|---|---|---|
+| ocena (`ps_score_x`), para komórek | 219 | 128 (58%); reszta: kwantyzacja 32, redukcja 32 | ok. 75% |
+| wartość (`ps_value_d4`), 4 komórki | 260 | 128 (49%); reszta: kwantyzacja 32, adresy ok. 30, LDS 10 | ok. 99% |
+
+- Wcześniejszy szacunek z „Sufitu wydajności” (5,5 TOPS, „mało wykorzystana”, ok. 0,9 s oszczędności) był **błędny**:
+  liczył tylko mnożenia, a kernele w tych samych bitach FP32 muszą też zamieniać kody int8 i sumować między liniami.
+- **Kafelkowy kernel dla wielu zapytań się nie opłaca.** Sąsiednie zapytania mają mało wspólnych komórek: unia
+  wyborów 4 kolejnych zapytań to 1,72x komórek jednego, 8 zapytań 2,23x, 16 zapytań 2,87x. Okno lokalne (ciągły ogon
+  wyboru) ma medianę tylko 70 z 2051 komórek. Kafelek liczyłby więc 1,7–2,9x więcej iloczynów.
+- Co zostaje w tych samych bitach: adresy w kernelu wartości (32-bitowe przesunięcia wierszy zamiast 64-bitowych
+  adresów przez `readfirstlane`, ok. -8% kernela) i łączenie DPP z dodawaniem w ocenach (ok. -4%). Razem ok. 5–6%
+  `qsa attn`, czyli ok. 90 ms z 14,5 s (**ok. 0,6% prompta**): marginalne, nie robione.
+- Większy zysk wymaga mniejszej precyzji (FP16 / int8 q), a ta została już odrzucona (logprob do 3,7–4,3).
+- **Wniosek:** QSA attention jest blisko swojego sufitu na RX 6800 bez rdzeni macierzowych. Odpada z listy.
+
 ## Następne kroki
 
 Stan (2026-12-14): prompt ok. 2500 tok/s na 16K tekstu `strata_bench` (wcześniej 2255), dzięki HC, poprawce ekspertów
