@@ -1247,17 +1247,86 @@ A/B (`ab2.sh`, `ab2.out`; `QV2=3` w obu, na przemian, dwa razy):
 - Lekcja: odcinki `STRATA_PREFILL_TIMING` mierzą czas między zdarzeniami na strumieniu, nie czas kernela. Przed
   szacowaniem zysku z usunięcia kernela trzeba porównać odcinek z czasem tego kernela w programie pomiarowym.
 
+## QSA select przy długim prompcie (2026-12-14): -40% fazy, prompt ok. +3–5%, włączone
+
+Łatka z 2026-12-13 (`qsa_select_thread_gfx1030.patch`: `block_scores_thread_kernel` na gfx1030 na żądanie, 64 bloki
+kluczy na CTA) była cofnięta, bo przy 16K dawała tylko ok. 100 ms. Faza rośnie jednak szybciej niż prompt: przy 34K
+`qsa select` to ok. 955 ms (6,4% GPU). Pliki: `~/strata-sel-2026-12-14/` (`ab.sh`, `ab.out`, `ab_t.sh`, `ab_t.out`).
+
+- Pierwsza próba (`ab.out`) z samym `STRATA_SCORES_THREAD=1` nic nie zmieniła (956 / 957 ms): domyślny próg
+  `STRATA_SCORES_THREAD_MIN` (16 385 aktywnych bloków) wyłącza nową ścieżkę. 13.12 mierzone było z `MIN=1`.
+- Druga próba (`ab_t.out`): ta sama binarka, `STRATA_SCORES_THREAD=1` + `STRATA_SCORES_THREAD_MIN=1` na przemian:
+
+| Wariant | `qsa select` 34K / 29K | GPU 34K / 29K | Prompt 34K / 29K |
+|---|---|---|---|
+| bez (1.) | 953 / 875 ms | 15 004 / 12 505 ms | 2256 / 2264 tok/s |
+| thread (1.) | 580 / 503 ms | 14 562 / 11 844 ms | 2324 / 2388 tok/s |
+| bez (2.) | 957 / 874 ms | 14 143 / 12 216 ms | 2393 / 2317 tok/s |
+| thread (2.) | 580 / 503 ms | 13 962 / 11 820 ms | 2424 / 2390 tok/s |
+
+- Faza **-39% / -43%** (ok. -370 ms), stabilnie. GPU przy 29K -5,3% i -3,2%; prompt 29K **+5,5% i +3,2%**.
+- Logprob pierwszego tokenu: identyczny w obu parach (to samo wyrażenie i drzewo sum, notatka z 13.12).
+- **Włączone:** kod w `qsa_select.cu` (opt-in, domyślnie bez zmian), `env` `STRATA_SCORES_THREAD=1` i
+  `STRATA_SCORES_THREAD_MIN=1`, binarka `build-q4lite-hc2/strata`. Kopia konfiguracji sprzed: `.before-sel-on`.
+
+## Otwarte: wahania czasu PLE (2026-12-14, niezbadane)
+
+Ten sam prompt 34K czyta PLE z NVMe raz krótko, raz długo (czas PLE w profilu GPU, wszystkie przebiegi dnia):
+104 ms (pierwszy pomiar NVMe), ok. 340–360 ms (5 przebiegów), ok. 1170–1280 ms (10 przebiegów), raz 3014 ms. Po
+stronie hosta: ok. 600 ms albo ok. 3500 ms. To ok. 0,8–2,9 s z ok. 14 s prompta.
+
+- **Nie zależy od zapisu cache rozmów** (hipoteza odrzucona): przebieg z 3014 ms miał 0 zapisów, przebiegi z 4
+  zapisami miały i 340, i 1200 ms; zapisy kończą się przed następnym promptem.
+- Nie zależy od próby odczytu przy starcie (80–109 tys. wierszy/s w obu grupach).
+- Silnik czyta przez `O_DIRECT` (`DirectFile`), więc page cache nie gra roli; ma własną pamięć wierszy
+  (`--ple-row-cache`, domyślnie 1 048 576 wierszy) i podtrzymanie dysku (`STRATA_SSD_KEEPALIVE`, 100 ms).
+- Dysk w spoczynku 44–56 °C, APST włączone (`default_ps_max_latency_us` 100 000).
+- Gotowy test (nieuruchomiony): `~/strata-ple-2026-12-14/run.sh NAZWA [ENV=…]` + `ple2.py`: 5 różnych promptów 30K na
+  jednym starcie, przy każdym odczyty NVMe z `/proc/diskstats` (liczba, MB, ms) i temperatura. Rozstrzyga, czy wolne
+  przebiegi czytają więcej (pamięć wierszy) czy wolniej (dysk). Potem warianty: większe `--ple-row-cache`,
+  `STRATA_SSD_KEEPALIVE`, `--ple-inflight`.
+
+## Podsumowanie dnia (2026-12-14)
+
+Włączone (wszystko w tych samych bitach wyniku albo bez wpływu na wynik):
+
+| Zmiana | Zysk (zmierzony) |
+|---|---|
+| PLE z NVMe (`/mnt/nvme/gguf/`) | prompt +8–9% na różnorodnym tekście (przy tym samym dniu, USB vs NVMe) |
+| Cache rozmów na NVMe (`--conversation-spill-dir`) | powrót do wypchniętej rozmowy 26–29K: 0,8 s zamiast 11–13 s; dekodowanie bez zmian |
+| `quant_rows_v3` (`STRATA_DENSE_I8_QV2=3`) | kwantyzacja aktywacji 2x szybsza; prompt 29K ok. +3% |
+| QSA select thread (`STRATA_SCORES_THREAD=1`, `_MIN=1`) | faza -40%; prompt 29K ok. +3–5% |
+
+Sprawdzone i odrzucone: `--ple-io mmap` na NVMe (bez zysku), QSA attention (blisko sufitu: wydawanie instrukcji FP32
+75–99%, kafelek nie pasuje do wyborów), fuzja kwantyzacji z normą HC (te same bity, ok. 100 ms wolniej).
+
+Stan: prompt 29–34K różnorodnego tekstu ok. 2390–2420 tok/s (rano przy PLE z USB 2100–2140), dekodowanie 78–85 tok/s.
+Profil 34K (GPU ok. 14 s): eksperci gate/up ok. 4,3 s, GDN ok. 3,1 s, QSA attn ok. 1,5 s, PLE 0,1–1,2 s (patrz wyżej),
+QSA proj 0,8 s, HC ok. 1,9 s, QSA select 0,6 s.
+
+Decyzja (użytkownik, 2026-12-14): kończymy pracę nad kernelami, gdy dalsze zyski są marginalne. Wracamy tylko przy
+konkretnym problemie z codziennego użycia. Undervolting: ostateczność.
+
 ## Następne kroki
 
-Stan (2026-12-14): prompt ok. 2500 tok/s na 16K tekstu `strata_bench` (wcześniej 2255), dzięki HC, poprawce ekspertów
-i przebudowanej uwadze QSA. Na różnorodnym tekście 30K ok. 2300 tok/s, odkąd PLE jest na NVMe (+9%). Cache rozmów na
-NVMe: powrót do wypchniętej rozmowy ok. 0,8 s. `RDNA23` odrzucone (-7%).
+Stan (2026-12-14): na różnorodnym tekście 29–34K ok. 2400 tok/s (PLE na NVMe, `quant_rows_v3`, QSA select thread).
+Cache rozmów na NVMe: powrót do wypchniętej rozmowy ok. 0,8 s. `RDNA23` odrzucone (-7%). Patrz „Podsumowanie dnia”.
 
-0. NVMe: wpis do `/etc/fstab` (robi użytkownik, `sudo`); bez niego po restarcie serwer nie wstanie.
-1. Eksperci: druga runda (2026-12-14) bez zysku, patrz wyżej. Został tylko ręczny asembler pętli (duża praca).
-2. HC down (435 ms), projekcje GDN (629 ms).
-3. Undervolting (prompt ograniczony mocą 202 W; wymaga `sudo`, robi użytkownik).
-4. Używać i obserwować (log: błędy, `paused the GPU`, `Q4_OPT` w pracy z agentem).
+Przy powrocie do pracy, w kolejności opłacalności:
+
+- Wahania PLE (sekcja „Otwarte”): test gotowy, możliwe 0,8–2,9 s na długim prompcie.
+- Eksperci: ręczny asembler pętli (ok. +3–6%, tygodnie). GDN: ok. +2–3%.
+- Dekodowanie: megakernele / fuzje (sufit ok. 1,5–2x), największa praca.
+- Undervolting tylko w ostateczności (decyzja użytkownika).
+
+Stałe:
+
+- NVMe: wpis do `/etc/fstab` (robi użytkownik, `sudo`); bez niego po restarcie serwer nie wstanie (brak pliku PLE).
+  Wpis: `UUID=98881492-b123-4055-9e5f-45e29e70399b /mnt/nvme ext4 noatime,nofail 0 2`. Pozostałe partycje tego dysku
+  (p1–p4) to Windows 10: nie ruszać.
+- Używać i obserwować (log: błędy, `paused the GPU`, `Q4_OPT`, `spilled` w pracy z agentem).
+- Binarka `build-q4lite-hc2/strata` jest zbudowana z gałęzi `q4-hc-kernels`: nie usuwać katalogu, dopóki `exe`
+  w profilu na niego wskazuje.
 
 ## Jak mierzyć
 

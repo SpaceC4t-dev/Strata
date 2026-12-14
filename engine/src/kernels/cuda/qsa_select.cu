@@ -2237,12 +2237,13 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_mul
 // Decode and the original top-k stay unchanged. No additional persistent weight/state allocation.
 constexpr int TS_Q = 64;     // queries per CTA (8 per wave, four lanes per query)
 constexpr int TS_KB = 32;    // key blocks per shared-memory tile
-constexpr int TS_BR = 512;   // key blocks per CTA
+constexpr int TS_BR = 512;   // key blocks per CTA (gfx1030: 64, see block_scores' dispatch)
 
 __device__ __forceinline__ float ts_part(const float4 k4, const float4 q4) {
     return k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;   // block_scores_kernel's per-lane expression
 }
 
+template <int BR = TS_BR>
 __global__ void __launch_bounds__(256, 1) block_scores_thread_kernel(const float* __restrict__ pooled,
                                                                     const float* __restrict__ q_idx,
                                                                     const int32_t* __restrict__ steps, int64_t nq,
@@ -2271,8 +2272,8 @@ __global__ void __launch_bounds__(256, 1) block_scores_thread_kernel(const float
     __syncthreads();
     int64_t top = -1;   // the largest n_bid of the CTA's queries: blocks at or past it are never written here
     for (int i = 0; i < TS_Q; ++i) top = s_nbid[i] > top ? s_nbid[i] : top;
-    const int64_t b_lo = (int64_t) blockIdx.x * TS_BR;
-    int64_t b_hi = b_lo + TS_BR;
+    const int64_t b_lo = (int64_t) blockIdx.x * BR;
+    int64_t b_hi = b_lo + BR;
     if (b_hi > reach) b_hi = reach;
     if (b_hi > top) b_hi = top;
     if (b_hi > max_blocks) b_hi = max_blocks;
@@ -2314,7 +2315,9 @@ __global__ void __launch_bounds__(256, 1) block_scores_thread_kernel(const float
 // The exact scorer runs on gfx1100 (the PR's own card) when STRATA_SCORES_THREAD=1, and on gfx12 (RDNA4) unless STRATA_SCORES_THREAD=0:
 // there it is bitwise equal to the warp scorer on an R9700 (qsa_scores_gfx1100_parity --full, 35 cases; exact_pp residual dumps at 70K and
 // 131K tokens) and 3.6-4.4x faster in the scorer stage, +8% (131K) to +15% (230K) on a prompt read.  Other wave32 parts have no measurement.
-// Returns 0 (not offered), 1 (gfx1100: only on request), 2 (gfx12: the default).
+// Returns 0 (not offered), 1 (gfx1100: only on request), 2 (gfx12: the default), 3 (gfx1030, RX 6800: only on request;
+// the same bits, first-token logprobs identical on six 3K-24K prompts; 16K prompt: select 232 -> 129 ms with
+// STRATA_SCORES_THREAD_MIN=1 and 64 key blocks a CTA, docs/NOTATKI_RX6800_QWEN4.md).
 int scores_thread_arch() {
     int device = -1;
     if (cudaGetDevice(&device) != cudaSuccess) { cudaGetLastError(); return 0; }
@@ -2324,7 +2327,8 @@ int scores_thread_arch() {
         cudaDeviceProp properties{};
         arch = 0;
         if (cudaGetDeviceProperties(&properties, device) == cudaSuccess)
-            arch = gfx_arch_is_gfx12(properties.gcnArchName) ? 2 : gfx_arch_is_discrete_rdna3(properties.gcnArchName) ? 1 : 0;
+            arch = gfx_arch_is_gfx12(properties.gcnArchName) ? 2 : gfx_arch_is_discrete_rdna3(properties.gcnArchName) ? 1
+                 : gfx_arch_is(properties.gcnArchName, "gfx1030") ? 3 : 0;
         cached_device = device;
         cudaGetLastError();
     }
@@ -3318,8 +3322,14 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     // STRATA_HALO_Q4 (exact and fast form): the same kernel on the Strix Halo (gfx1151) from qsa_halo_scores_min() blocks;
     // with the switch off (or another card) halo is false and the condition is the old one.
     const bool halo = thread_env != 0 && qsa_halo_mode() != 0;
-    if (thread_env != 0 && active_blocks >= (halo ? qsa_halo_scores_min() : 16385) && active_blocks <= max_blocks && nq >= 64 &&
-        (halo || scores_thread_arch() == 2 || (thread_env == 1 && scores_thread_arch() == 1))) {
+    // STRATA_SCORES_THREAD_MIN=N: the active-block floor of an explicit STRATA_SCORES_THREAD=1 (default 16385)
+    static const int64_t thread_min = [] {
+        const char* v = std::getenv("STRATA_SCORES_THREAD_MIN");
+        return v != nullptr && std::atoll(v) > 0 ? (int64_t) std::atoll(v) : (int64_t) 16385;
+    }();
+    if (thread_env != 0 && active_blocks >= (halo ? qsa_halo_scores_min() : thread_env == 1 ? thread_min : 16385) &&
+        active_blocks <= max_blocks && nq >= 64 &&
+        (halo || scores_thread_arch() == 2 || (thread_env == 1 && (scores_thread_arch() == 1 || scores_thread_arch() == 3)))) {
         static thread_local bool logged = false;
         if (!logged && (thread_env == -1 || std::getenv("STRATA_SCORES_THREAD_TRACE"))) {
             std::fprintf(stderr, "qsa exact thread: the prompt's block scorer runs as the four-lanes-per-query kernel (nq=%lld active_blocks=%lld "
@@ -3327,9 +3337,16 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
                          (long long)nq, (long long)active_blocks, (long long)max_blocks);
             logged = true;
         }
-        const dim3 tgrid((unsigned)((reach + TS_BR - 1) / TS_BR), (unsigned)((nq + TS_Q - 1) / TS_Q));
-        block_scores_thread_kernel<<<tgrid, 256, 0, (cudaStream_t)stream>>>(pooled, q_idx, steps, nq,
-                                                                         max_blocks, reach, scores);
+        // gfx1030: 64 key blocks a CTA (the prompt path's 256-query batches make few CTAs at 512); elsewhere 512
+        if (!halo && scores_thread_arch() == 3) {
+            const dim3 tgrid((unsigned)((reach + 63) / 64), (unsigned)((nq + TS_Q - 1) / TS_Q));
+            block_scores_thread_kernel<64><<<tgrid, 256, 0, (cudaStream_t)stream>>>(pooled, q_idx, steps, nq,
+                                                                                 max_blocks, reach, scores);
+        } else {
+            const dim3 tgrid((unsigned)((reach + TS_BR - 1) / TS_BR), (unsigned)((nq + TS_Q - 1) / TS_Q));
+            block_scores_thread_kernel<<<tgrid, 256, 0, (cudaStream_t)stream>>>(pooled, q_idx, steps, nq,
+                                                                             max_blocks, reach, scores);
+        }
         block_scores_tail_kernel<<<(unsigned)nq, 32, 0, (cudaStream_t)stream>>>(dead, q_idx, steps,
                                                                             max_blocks, scores);
         const cudaError_t error = cudaGetLastError();
