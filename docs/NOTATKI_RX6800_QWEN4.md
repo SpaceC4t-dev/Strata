@@ -995,18 +995,57 @@ Wnioski na przyszłość:
   krótkie prompty między uruchomieniami (dekodowanie).
 - Dobra miara zmian w prefillu to logprob pierwszego tokenu po długim prompcie (`lp.py`).
 
+## Kernele: wybór bloków QSA (2026-12-13)
+
+Faza `qsa select` (232 ms na 15 664 tokenach) to oceny bloków indeksera (`qsa_block_scores`) i top-k
+(`qsa_block_topk`), porcjami po 256 zapytań (`sel_batch`). Pomiar z tymczasowymi przełącznikami (`pf_sel.sh`, wyniki
+`pf_sel.out` w `~/strata-sel-2026-12-13/`):
+
+- bez ocen: 73 ms, czyli oceny to ok. 160 ms, a top-k ok. 73 ms;
+- bez top-k: serwer pada (śmieciowe indeksy; to tylko wariant pomiarowy);
+- porcja 1024 (`sel_batch`): serwer pada (błąd dostępu do pamięci GPU), nie badane dalej.
+
+**Oceny.** Na RX 6800 działał `block_scores_kernel`: warp na parę (zapytanie, blok kluczy), klucz czytany od nowa dla
+każdej pary i 20 wymian przez LDS. W kodzie jest `block_scores_thread_kernel` (port PR1825: 4 wątki na zapytanie,
+klucze w LDS dla 64 zapytań naraz). Ma to samo wyrażenie i to samo drzewo sum, czyli te same bity. Był jednak
+włączany tylko na gfx1100 (na żądanie) i gfx12 (domyślnie), od 16 385 aktywnych bloków.
+
+Zmiana (`qsa_select.cu`):
+
+- gfx1030 może go użyć na żądanie: `STRATA_SCORES_THREAD=1`;
+- nowy próg `STRATA_SCORES_THREAD_MIN` (domyślnie 16 385 jak dawniej);
+- na gfx1030 64 bloki kluczy na CTA zamiast 512. Przy porcjach po 256 zapytań i kontekście 16K, 512 daje tylko ok.
+  32 CTA na całą kartę.
+
+Profil (15 664 tokenów, druga z dwóch prób, `pf_sel2.out`):
+
+| Wariant | qsa select | GPU | Prompt |
+|---|---|---|---|
+| bez zmian | 232 ms | 6079 ms | 2510 tok/s |
+| `thread`, 512 bloków na CTA | 188 ms | 6012 ms | 2536 tok/s |
+| `thread`, 128 | 135 ms | 6025 ms | 2529 tok/s |
+| `thread`, 64 | 129 ms | 6007 ms | 2537 tok/s |
+| ostatecznie (64 tylko na gfx1030, `pf_sel3.out`) | 129 ms | 6073 ms | 2511 tok/s |
+
+Faza wyboru stale spada o ok. 100 ms (232 -> 129 ms), ale czas GPU i prompt zmieniają się o 0–1% (6079 -> 6007 / 6073
+ms, 2510 -> 2537 / 2511 tok/s). Zysk ginie w szumie innych faz (`qsa attn` waha się o ±20 ms) i w oczekiwaniu na
+kopie ekspertów, które oś czasu GPU też liczy. Logprob pierwszego tokenu po 6 długich promptach (`lp4.sh`, `lp5.sh`)
+jest identyczny co do bitu.
+
+**Ocena:** marginalne, **cofnięte** (2026-12-14). Łatka zapisana w
+`~/strata-sel-2026-12-13/qsa_select_thread_gfx1030.patch` (`git apply`, żeby wrócić). Może się przydać przy dłuższych
+kontekstach, gdzie oceny rosną z długością (niezmierzone).
+
 ## Następne kroki
 
-0. **(2026-12-13)** PLE (`--ple-io mmap`, PLE Q8_0) czeka razem z tematem dysku.
-   `RDNA23` sprawdzone i odrzucone (prompt -7%). Dysk USB / NVMe odłożone (brak możliwości instalacji na NVMe).
-   Dalej: nowe kernele, zaczynając od fuzji HC (patrz „Sufit wydajności”). Punkt 4 niżej jest nieaktualny: nowy szacunek
-   sufitu w „Sufit wydajności”.
-1. Używać i obserwować (log: błędy, `paused the GPU`).
-2. Obserwować `Q4_OPT` w pracy z agentem.
-3. ~~MTP~~ sprawdzone, ustawienie domyślne jest najlepsze z mierzonych.
-4. Strojenie prompta uważać za w zasadzie skończone (patrz „Realny sufit”). Niezmierzone: `STRATA_HC_PERSIST=1`
-   (tylko dekodowanie), overclocking (`sudo`).
-5. Gdy będzie NVMe: cache i PLE tam, zmierzyć (patrz wyżej). Z niskim priorytetem: pauzy GPU.
+Stan (2026-12-14): prompt ok. 2500 tok/s na 16K tekstu `strata_bench` (wcześniej 2255), dzięki HC, poprawce ekspertów
+i przebudowanej uwadze QSA. Dysk USB / NVMe i PLE (`--ple-io mmap`, PLE Q8_0) odłożone. `RDNA23` odrzucone (-7%).
+
+1. **Eksperci (w toku):** 1700 ms, 27% GPU. Kernel 10,4 ms przy 4096 tokenach, sufit konstrukcji ok. 4,6 ms.
+   Pomysł: więcej tokenów na wątek w rejestrach, żeby jeden odczyt wagi i aktywacji zasilał więcej `dp4a`.
+2. HC down (435 ms), projekcje GDN (629 ms).
+3. Undervolting (prompt ograniczony mocą 202 W; wymaga `sudo`, robi użytkownik).
+4. Używać i obserwować (log: błędy, `paused the GPU`, `Q4_OPT` w pracy z agentem).
 
 ## Jak mierzyć
 
