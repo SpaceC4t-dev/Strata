@@ -2317,7 +2317,7 @@ __global__ void __launch_bounds__(256, 1) block_scores_thread_kernel(const float
 // 131K tokens) and 3.6-4.4x faster in the scorer stage, +8% (131K) to +15% (230K) on a prompt read.  Other wave32 parts have no measurement.
 // Returns 0 (not offered), 1 (gfx1100: only on request), 2 (gfx12: the default), 3 (gfx1030, RX 6800: only on request;
 // the same bits, first-token logprobs identical on six 3K-24K prompts; 16K prompt: select 232 -> 129 ms with
-// STRATA_SCORES_THREAD_MIN=1 and 64 key blocks a CTA, docs/NOTATKI_RX6800_QWEN4.md).
+// STRATA_SCORES_THREAD_MIN=1 and 64 key blocks a CTA, docs/NOTES_RX6800_QWEN4.md).
 int scores_thread_arch() {
     int device = -1;
     if (cudaGetDevice(&device) != cudaSuccess) { cudaGetLastError(); return 0; }

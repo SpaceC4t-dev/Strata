@@ -820,7 +820,6 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:609",
     "docs/DETAILS.md:1281",
     "docs/DETAILS.md:1283",
     "docs/DETAILS.md:1509",
@@ -829,6 +828,7 @@
     "docs/NVIDIA_V100.md:57",
     "docs/OLDER_GPUS.md:260",
     "docs/SECOND_GPU.md:118",
+    "docs/AMD_HIP.md:609",
     "docs/bench-results/2026-12-05-community-rx-9070-xt-linux-hip/README.md:82"
    ],
    "first_commit": "4058aa782b",
@@ -1369,7 +1369,6 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:506",
     "docs/BATCHING.md:393",
     "docs/DETAILS.md:295",
     "docs/DETAILS.md:298",
@@ -1378,6 +1377,8 @@
     "docs/SECOND_GPU.md:24",
     "docs/STRIX_HALO.md:42",
     "docs/STRIX_HALO.md:179",
+    "docs/AMD_HIP.md:506",
+    "docs/NOTES_RX6800_QWEN4.md:402",
     "docs/bench-results/2026-10-11-community-rtx3090-5600x-arena-pin-by-need/README.md:8"
    ],
    "first_commit": "4058aa782b",
@@ -4579,7 +4580,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 4189,
+     "line": 4220,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5529,7 +5530,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8424,
+     "line": 8455,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -5568,7 +5569,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6540,
+     "line": 6571,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5634,13 +5635,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6102,
+     "line": 6133,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9046,
+     "line": 9077,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5673,7 +5674,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6108,
+     "line": 6139,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5707,7 +5708,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6246,
+     "line": 6277,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -5807,19 +5808,19 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 7194,
+     "line": 7225,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8290,
+     "line": 8321,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8747,
+     "line": 8778,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -5875,8 +5876,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:544",
     "docs/INTEL.md:468",
+    "docs/AMD_HIP.md:544",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:3",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:93",
     "docs/bench-results/2026-10-05-community-arc-b65/README.md:58",
@@ -5886,8 +5887,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "189e5109f7",
-   "last_date": "2026-12-07",
+   "last_commit": "8d7450c979",
+   "last_date": "2026-12-08",
    "status": "research",
    "owner": "core",
    "note": "[reviewed] Debug log switch asked of reporters to find first non-finite value. [_issues_dump/3638.md:165]",
@@ -5902,19 +5903,19 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6103,
+     "line": 6134,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6118,
+     "line": 6149,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9046,
+     "line": 9077,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6001,11 +6002,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:297",
     "docs/DETAILS.md:372",
     "docs/MULTI_GPU.md:258",
     "docs/OLDER_GPUS.md:271",
     "docs/QUANTS.md:106",
+    "docs/AMD_HIP.md:297",
     "docs/bench-results/2026-10-04-rdna2-helper-pcie-share/README.md:8",
     "docs/bench-results/2026-10-04-rdna2-pre75-attention/README.md:96",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:95",
@@ -6108,7 +6109,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3229,
+     "line": 3233,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -6135,7 +6136,6 @@
     }
    ],
    "doc_mentions": [
-    "docs/AMD_HIP.md:565",
     "docs/BATCHING.md:496",
     "docs/BATCHING.md:498",
     "docs/DETAILS.md:1222",
@@ -6152,7 +6152,8 @@
     "docs/STRIX_HALO_WINDOWS.md:112",
     "docs/release-notes-0.2.7.md:20",
     "docs/release-notes-0.2.7.md:21",
-    "docs/release-notes-0.2.7.md:33"
+    "docs/release-notes-0.2.7.md:33",
+    "docs/AMD_HIP.md:565"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -6360,7 +6361,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/dense_i8.cu",
-     "line": 477,
+     "line": 652,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6374,16 +6375,18 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NOTATKI_RX6800_QWEN4.md:146",
+    "docs/NOTES_RX6800_QWEN4.md:54",
+    "docs/NOTES_RX6800_QWEN4.md:299",
+    "docs/NOTES_RX6800_QWEN4.md:372",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:26",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:60",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:204"
    ],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "8d7450c979",
+   "first_date": "2026-12-08",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "8d7450c979",
+   "last_date": "2026-12-08",
    "status": "",
    "owner": "",
    "note": "",
@@ -6398,7 +6401,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/dense_i8.cu",
-     "line": 673,
+     "line": 866,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6412,11 +6415,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "8d7450c979",
+   "first_date": "2026-12-08",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "8d7450c979",
+   "last_date": "2026-12-08",
    "status": "",
    "owner": "",
    "note": "",
@@ -6431,7 +6434,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/dense_i8.cu",
-     "line": 459,
+     "line": 612,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6445,11 +6448,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "8d7450c979",
+   "first_date": "2026-12-08",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "8d7450c979",
+   "last_date": "2026-12-08",
    "status": "",
    "owner": "",
    "note": "",
@@ -6464,7 +6467,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/dense_i8.cu",
-     "line": 485,
+     "line": 660,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6478,11 +6481,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "8d7450c979",
+   "first_date": "2026-12-08",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "8d7450c979",
+   "last_date": "2026-12-08",
    "status": "",
    "owner": "",
    "note": "",
@@ -6497,7 +6500,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/dense_i8.cu",
-     "line": 528,
+     "line": 703,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6511,11 +6514,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "8d7450c979",
+   "first_date": "2026-12-08",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "8d7450c979",
+   "last_date": "2026-12-08",
    "status": "",
    "owner": "",
    "note": "",
@@ -6530,7 +6533,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/dense_i8.cu",
-     "line": 463,
+     "line": 616,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6543,12 +6546,16 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "doc_mentions": [
+    "docs/NOTES_RX6800_QWEN4.md:62",
+    "docs/NOTES_RX6800_QWEN4.md:1134",
+    "docs/NOTES_RX6800_QWEN4.md:1164"
+   ],
+   "first_commit": "8d7450c979",
+   "first_date": "2026-12-08",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "2e31a2c7c7",
+   "last_date": "2026-12-14",
    "status": "",
    "owner": "",
    "note": "",
@@ -6563,7 +6570,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/dense_i8.cu",
-     "line": 471,
+     "line": 646,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6577,11 +6584,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "8d7450c979",
+   "first_date": "2026-12-08",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "8d7450c979",
+   "last_date": "2026-12-08",
    "status": "",
    "owner": "",
    "note": "",
@@ -6596,7 +6603,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/dense_i8.cu",
-     "line": 467,
+     "line": 620,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6610,11 +6617,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "8d7450c979",
+   "first_date": "2026-12-08",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "8d7450c979",
+   "last_date": "2026-12-08",
    "status": "",
    "owner": "",
    "note": "",
@@ -6629,7 +6636,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/dense_i8.cu",
-     "line": 452,
+     "line": 605,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6643,11 +6650,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "8d7450c979",
+   "first_date": "2026-12-08",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "8d7450c979",
+   "last_date": "2026-12-08",
    "status": "",
    "owner": "",
    "note": "",
@@ -6662,7 +6669,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/dense_i8.cu",
-     "line": 512,
+     "line": 687,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6676,11 +6683,47 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "8d7450c979",
+   "first_date": "2026-12-08",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "8d7450c979",
+   "last_date": "2026-12-08",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DENSE_I8_SPLITK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/dense_i8.cu",
+     "line": 628,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/NOTES_RX6800_QWEN4.md:57",
+    "docs/NOTES_RX6800_QWEN4.md:680"
+   ],
+   "first_commit": "ac20bb1460",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "ac20bb1460",
+   "last_date": "2026-12-13",
    "status": "",
    "owner": "",
    "note": "",
@@ -6827,7 +6870,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/dense_i8.cu",
-     "line": 495,
+     "line": 670,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -6847,11 +6890,47 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "8d7450c979",
+   "first_date": "2026-12-08",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "ac20bb1460",
+   "last_date": "2026-12-13",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DENSE_I8_UPMIX_ROWS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/dense_i8.cu",
+     "line": 638,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/NOTES_RX6800_QWEN4.md:57",
+    "docs/NOTES_RX6800_QWEN4.md:683"
+   ],
+   "first_commit": "ac20bb1460",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "ac20bb1460",
+   "last_date": "2026-12-13",
    "status": "",
    "owner": "",
    "note": "",
@@ -6874,7 +6953,7 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2253,
+     "line": 2254,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -6894,8 +6973,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:291",
     "docs/DETAILS.md:1307",
+    "docs/AMD_HIP.md:291",
     "docs/bench-results/2026-10-05-community-gfx1151/prefill-ab.md:24",
     "docs/bench-results/2026-10-05-community-gfx1151/prefill-ab.md:26"
    ],
@@ -8699,13 +8778,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 3824,
+     "line": 3839,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 3869,
+     "line": 3884,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9297,7 +9376,7 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 3296,
+     "line": 3327,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -9417,7 +9496,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6743,
+     "line": 6774,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9453,19 +9532,19 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6747,
+     "line": 6778,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6750,
+     "line": 6781,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6750,
+     "line": 6781,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10685,11 +10764,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:681",
     "docs/OLDER_GPUS.md:228",
     "docs/OLDER_GPUS.md:252",
     "docs/QWEN4_35B.md:423",
     "docs/QWEN4_35B.md:425",
+    "docs/AMD_HIP.md:681",
     "docs/bench-results/2026-10-07-v100-decode-kernels/README.md:9",
     "docs/bench-results/2026-10-07-v100-decode-kernels/README.md:95"
    ],
@@ -10712,13 +10791,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2926,
+     "line": 2927,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8809,
+     "line": 8840,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10739,8 +10818,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "4058aa782b",
-   "last_date": "2026-11-17",
+   "last_commit": "8d7450c979",
+   "last_date": "2026-12-08",
    "status": "opt-in",
    "owner": "prefill",
    "note": "[auto] documented for users (docs/AMD_HIP.md:515)",
@@ -11979,11 +12058,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:326",
-    "docs/AMD_HIP.md:336",
     "docs/DETAILS.md:1286",
     "docs/DETAILS.md:1765",
     "docs/GDN_CONTRACT.md:66",
+    "docs/AMD_HIP.md:326",
+    "docs/AMD_HIP.md:336",
     "docs/bench-results/2026-10-09-community-rtx5090-9800x3d-swift-1m/README.md:73"
    ],
    "first_commit": "4058aa782b",
@@ -12351,7 +12430,10 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/RADEON_780M.md:84",
-    "docs/STRIX_HALO.md:111"
+    "docs/STRIX_HALO.md:111",
+    "docs/NOTES_RX6800_QWEN4.md:53",
+    "docs/NOTES_RX6800_QWEN4.md:360",
+    "docs/NOTES_RX6800_QWEN4.md:826"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -12629,7 +12711,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/RADEON_780M.md:84",
-    "docs/STRIX_HALO.md:111"
+    "docs/STRIX_HALO.md:111",
+    "docs/NOTES_RX6800_QWEN4.md:53",
+    "docs/NOTES_RX6800_QWEN4.md:360"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -13661,10 +13745,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:185",
     "docs/DETAILS.md:1226",
     "docs/DETAILS.md:1227",
-    "docs/DETAILS.md:1229"
+    "docs/DETAILS.md:1229",
+    "docs/AMD_HIP.md:185"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -14052,7 +14136,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2742,
+     "line": 2743,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -14372,8 +14456,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:685",
     "docs/OLDER_GPUS.md:260",
+    "docs/AMD_HIP.md:685",
     "docs/bench-results/2026-10-07-v100-decode-kernels/README.md:11"
    ],
    "first_commit": "4058aa782b",
@@ -15484,7 +15568,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2340,
+     "line": 2344,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -15861,7 +15945,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2342,
+     "line": 2346,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -16606,7 +16690,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2363,
+     "line": 2367,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -16705,7 +16789,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3405,
+     "line": 3422,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17057,7 +17141,7 @@
     "docs/AMD_HIP.md:305",
     "docs/AMD_HIP.md:548",
     "docs/AMD_HIP.md:890",
-    "docs/NOTATKI_RX6800_QWEN4.md:255",
+    "docs/NOTES_RX6800_QWEN4.md:484",
     "docs/bench-results/README.md:157",
     "docs/bench-results/2026-10-12-hc-persist-gfx1030/README.md:1",
     "docs/bench-results/2026-10-12-hc-persist-gfx1030/README.md:57",
@@ -17138,8 +17222,6 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:325",
-    "docs/AMD_HIP.md:818",
     "docs/LOOPED_ADAPTER.md:66",
     "docs/MAC.md:145",
     "docs/MAC.md:296",
@@ -17152,6 +17234,8 @@
     "docs/UNSLOTH_Q4.md:51",
     "docs/UNSLOTH_Q4.md:53",
     "docs/release-notes-0.2.3.md:5",
+    "docs/AMD_HIP.md:325",
+    "docs/AMD_HIP.md:818",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:107",
     "docs/bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md:31",
     "docs/bench-results/2026-11-07-community-rtx-4060-ti-plus-rtx-3090-ud-q5-k-xl/README.md:25",
@@ -17602,7 +17686,6 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:487",
     "docs/DETAILS.md:1322",
     "docs/DETAILS.md:1759",
     "docs/DGX_SPARK_LINUX.md:115",
@@ -17615,6 +17698,7 @@
     "docs/STRIX_HALO.md:147",
     "docs/STRIX_HALO_WINDOWS.md:70",
     "docs/STRIX_HALO_WINDOWS.md:76",
+    "docs/AMD_HIP.md:487",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:106",
     "docs/bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md:30",
     "docs/bench-results/2026-10-12-community-gfx1103/README.md:154"
@@ -17639,7 +17723,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 5547,
+     "line": 5578,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -18168,10 +18252,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:88",
-    "docs/AMD_HIP.md:89",
     "docs/RADEON_780M.md:62",
     "docs/release-notes-0.2.1.md:42",
+    "docs/AMD_HIP.md:88",
+    "docs/AMD_HIP.md:89",
     "docs/bench-results/2026-12-06-community-rx9070xt-qwen4-reserve1280/README.md:41"
    ],
    "first_commit": "4058aa782b",
@@ -18216,14 +18300,14 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/AMD_HIP_PERFORMANCE.md:20",
+    "docs/RADEON_780M.md:56",
+    "docs/STRIX_HALO.md:94",
     "docs/AMD_HIP.md:90",
     "docs/AMD_HIP.md:221",
     "docs/AMD_HIP.md:593",
     "docs/AMD_HIP.md:721",
     "docs/AMD_HIP.md:738",
-    "docs/AMD_HIP_PERFORMANCE.md:20",
-    "docs/RADEON_780M.md:56",
-    "docs/STRIX_HALO.md:94",
     "docs/bench-results/2026-10-03-community-r9700-windows/README.md:127",
     "docs/bench-results/2026-10-04-community-rx-7900-gre/README.md:54",
     "docs/bench-results/2026-10-04-community-rx7900xtx-hipblaslt-100500/README.md:35",
@@ -18352,9 +18436,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/DETAILS.md:1307",
     "docs/AMD_HIP.md:292",
     "docs/AMD_HIP.md:306",
-    "docs/DETAILS.md:1307",
     "docs/bench-results/2026-10-07-rdna2-qsa-select-simt/README.md:13",
     "docs/bench-results/2026-10-09-community-2x-rx-6900xt-0.1.41/README.md:23",
     "docs/bench-results/2026-10-09-community-2x-rx-6900xt-0.1.41/README.md:73",
@@ -18847,6 +18931,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/RADEON_780M.md:98",
     "docs/AMD_HIP.md:305",
     "docs/AMD_HIP.md:544",
     "docs/AMD_HIP.md:545",
@@ -18855,7 +18940,6 @@
     "docs/AMD_HIP.md:809",
     "docs/AMD_HIP.md:875",
     "docs/AMD_HIP.md:886",
-    "docs/RADEON_780M.md:98",
     "docs/bench-results/2026-10-04-rdna2-fp16-prompt/README.md:7",
     "docs/bench-results/2026-10-04-rdna2-fp16-prompt/README.md:37",
     "docs/bench-results/2026-10-04-rdna2-fp16-prompt/README.md:156",
@@ -18905,9 +18989,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:330",
     "docs/release-notes-0.2.1.md:46",
-    "docs/release-notes-0.2.2.md:23"
+    "docs/release-notes-0.2.2.md:23",
+    "docs/AMD_HIP.md:330"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -19308,9 +19392,6 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:159",
-    "docs/AMD_HIP.md:321",
-    "docs/AMD_HIP.md:483",
     "docs/RADEON_780M.md:91",
     "docs/RADEON_780M.md:108",
     "docs/STRIX_HALO.md:136",
@@ -19318,6 +19399,9 @@
     "docs/STRIX_HALO.md:147",
     "docs/STRIX_HALO_WINDOWS.md:69",
     "docs/release-notes-0.2.0.md:56",
+    "docs/AMD_HIP.md:159",
+    "docs/AMD_HIP.md:321",
+    "docs/AMD_HIP.md:483",
     "docs/bench-results/2026-10-03-community-r9700-windows/METHOD-AND-DISCLOSURES.md:172",
     "docs/bench-results/2026-10-03-community-r9700-windows/README.md:236",
     "docs/bench-results/2026-10-03-community-r9700-windows/README.md:287",
@@ -23788,7 +23872,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/NOTES_RX6800_QWEN4.md:1005"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -23808,7 +23894,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2034,
+     "line": 2035,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23876,7 +23962,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8213,
+     "line": 8244,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -24169,7 +24255,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/i8_expert.cuh",
-     "line": 1278,
+     "line": 1285,
      "backend": "cuda-hip",
      "fn": "i8_env_int"
     }
@@ -24305,7 +24391,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 5968,
+     "line": 5999,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -24393,13 +24479,13 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:489",
     "docs/RADEON_780M.md:92",
     "docs/RADEON_780M.md:93",
     "docs/STRIX_HALO.md:143",
     "docs/STRIX_HALO.md:150",
     "docs/STRIX_HALO_WINDOWS.md:75",
-    "docs/release-notes-0.2.1.md:41"
+    "docs/release-notes-0.2.1.md:41",
+    "docs/AMD_HIP.md:489"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -24454,13 +24540,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 5830,
+     "line": 5861,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10290,
+     "line": 10321,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -35436,8 +35522,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:306",
     "docs/AMD_HIP_PERFORMANCE.md:22",
+    "docs/AMD_HIP.md:306",
     "docs/bench-results/2026-10-06-community-2x-rx-6900xt-0.1.40.1/README.md:68",
     "docs/bench-results/2026-10-07-rdna2-qsa-select-simt/README.md:13",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:342",
@@ -36301,8 +36387,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:646",
-    "docs/DETAILS.md:1221"
+    "docs/DETAILS.md:1221",
+    "docs/AMD_HIP.md:646"
    ],
    "first_commit": "461b94b43a",
    "first_date": "2026-11-19",
@@ -36605,7 +36691,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 5650,
+     "line": 5681,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37220,25 +37306,25 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 5772,
+     "line": 5803,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 5774,
+     "line": 5805,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10237,
+     "line": 10268,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10239,
+     "line": 10270,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -37357,13 +37443,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2811,
+     "line": 2812,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 4504,
+     "line": 4535,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -37539,7 +37625,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 1844,
+     "line": 1845,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -37644,7 +37730,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 3707,
+     "line": 3722,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41134,7 +41220,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9013,
+     "line": 9044,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -41167,7 +41253,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9425,
+     "line": 9456,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -44931,7 +45017,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10753,
+     "line": 10784,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -46340,7 +46426,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 3218,
+     "line": 3249,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -46380,7 +46466,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 3262,
+     "line": 3293,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -46420,7 +46506,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 3223,
+     "line": 3254,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -49904,6 +49990,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PATTN_ROOM",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 3006,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/NOTES_RX6800_QWEN4.md:914"
+   ],
+   "first_commit": "df7359b754",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "df7359b754",
+   "last_date": "2026-12-13",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PATTN_SM60",
    "backends": [
     "cuda-hip"
@@ -49925,18 +50046,20 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NOTATKI_RX6800_QWEN4.md:30",
-    "docs/NOTATKI_RX6800_QWEN4.md:31",
-    "docs/NOTATKI_RX6800_QWEN4.md:142",
-    "docs/NOTATKI_RX6800_QWEN4.md:204",
     "docs/OLDER_GPUS.md:176",
-    "docs/release-notes-0.2.7.md:53"
+    "docs/release-notes-0.2.7.md:53",
+    "docs/NOTES_RX6800_QWEN4.md:52",
+    "docs/NOTES_RX6800_QWEN4.md:136",
+    "docs/NOTES_RX6800_QWEN4.md:296",
+    "docs/NOTES_RX6800_QWEN4.md:348",
+    "docs/NOTES_RX6800_QWEN4.md:780",
+    "docs/NOTES_RX6800_QWEN4.md:907"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "49b1396f14",
-   "last_date": "2026-12-08",
+   "last_commit": "df7359b754",
+   "last_date": "2026-12-13",
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "[auto] documented for users (docs/OLDER_GPUS.md:175), 1 more",
@@ -49991,13 +50114,13 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:485",
     "docs/RADEON_780M.md:92",
     "docs/RADEON_780M.md:110",
     "docs/STRIX_HALO.md:135",
     "docs/STRIX_HALO.md:142",
     "docs/STRIX_HALO.md:147",
     "docs/STRIX_HALO_WINDOWS.md:70",
+    "docs/AMD_HIP.md:485",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:106",
     "docs/bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md:31",
     "docs/bench-results/2026-10-12-community-gfx1103/README.md:153"
@@ -50299,10 +50422,10 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/DETAILS.md:1222",
     "docs/AMD_HIP.md:456",
     "docs/AMD_HIP.md:554",
     "docs/AMD_HIP.md:564",
-    "docs/DETAILS.md:1222",
     "docs/bench-results/2026-10-20-0.2.1-idle-gpu/README.md:45",
     "docs/bench-results/2026-11-14-rdna2-pcie-auto/README.md:3",
     "docs/bench-results/2026-11-14-rdna2-pcie-auto/README.md:58"
@@ -50933,7 +51056,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6321,
+     "line": 6352,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -51239,7 +51362,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 7846,
+     "line": 7877,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -51442,10 +51565,6 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:322",
-    "docs/AMD_HIP.md:544",
-    "docs/AMD_HIP.md:851",
-    "docs/AMD_HIP.md:879",
     "docs/DETAILS.md:1218",
     "docs/DETAILS.md:1224",
     "docs/DETAILS.md:1366",
@@ -51455,7 +51574,6 @@
     "docs/DETAILS.md:1670",
     "docs/DGX_SPARK_LINUX.md:112",
     "docs/MULTI_GPU.md:361",
-    "docs/NOTATKI_RX6800_QWEN4.md:250",
     "docs/OLDER_GPUS.md:227",
     "docs/QWEN4_35B.md:426",
     "docs/QWEN4_35B.md:428",
@@ -51467,6 +51585,12 @@
     "docs/STRIX_HALO.md:156",
     "docs/STRIX_HALO_WINDOWS.md:70",
     "docs/release-notes-0.2.0.md:56",
+    "docs/AMD_HIP.md:322",
+    "docs/AMD_HIP.md:544",
+    "docs/AMD_HIP.md:851",
+    "docs/AMD_HIP.md:879",
+    "docs/NOTES_RX6800_QWEN4.md:471",
+    "docs/NOTES_RX6800_QWEN4.md:473",
     "docs/bench-results/COMMUNITY.md:32",
     "docs/bench-results/2026-10-01-community-rtx-5090-5950x/README.md:58",
     "docs/bench-results/2026-10-01-community-rtx-5090-5950x/README.md:195",
@@ -51754,8 +51878,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:322",
-    "docs/DETAILS.md:1375"
+    "docs/DETAILS.md:1375",
+    "docs/AMD_HIP.md:322"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -52434,10 +52558,6 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:327",
-    "docs/AMD_HIP.md:484",
-    "docs/AMD_HIP.md:879",
-    "docs/AMD_HIP.md:892",
     "docs/RADEON_780M.md:85",
     "docs/RADEON_780M.md:91",
     "docs/RADEON_780M.md:109",
@@ -52446,6 +52566,10 @@
     "docs/STRIX_HALO.md:147",
     "docs/STRIX_HALO_WINDOWS.md:70",
     "docs/release-notes-0.2.2.md:16",
+    "docs/AMD_HIP.md:327",
+    "docs/AMD_HIP.md:484",
+    "docs/AMD_HIP.md:879",
+    "docs/AMD_HIP.md:892",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:105",
     "docs/bench-results/2026-10-09-community-4x-rx-7900-xt/README.md:51",
     "docs/bench-results/2026-10-09-community-4x-rx-7900-xt/README.md:56",
@@ -52471,7 +52595,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2366,
+     "line": 2367,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -52504,7 +52628,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2345,
+     "line": 2346,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -52618,7 +52742,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2383,
+     "line": 2384,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -52633,13 +52757,14 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1299",
-    "docs/DETAILS.md:1558"
+    "docs/DETAILS.md:1558",
+    "docs/NOTES_RX6800_QWEN4.md:915"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "226310be86",
-   "last_date": "2026-12-07",
+   "last_commit": "df7359b754",
+   "last_date": "2026-12-13",
    "status": "opt-in",
    "owner": "prefill",
    "note": "Places the HC read scratch (xn16/lo/lo16/gated) in the shared attention/MoE prompt region (~63 KiB/tok less, claimed bit-exact): 1 on, 0 off. Unset: off unless a CUDA card of compute capability 8.0+ takes the #8211 parts (engine/include/strata/core/nv8211.hpp). REVIEW-NV 2026-12-07.",
@@ -53228,12 +53353,12 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:327",
-    "docs/AMD_HIP.md:892",
     "docs/GDN_CONTRACT.md:42",
     "docs/RADEON_780M.md:85",
     "docs/STRIX_HALO.md:113",
-    "docs/release-notes-0.2.2.md:16"
+    "docs/release-notes-0.2.2.md:16",
+    "docs/AMD_HIP.md:327",
+    "docs/AMD_HIP.md:892"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -53255,7 +53380,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 3629,
+     "line": 3660,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -53327,7 +53452,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 3690,
+     "line": 3721,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -53360,7 +53485,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 3693,
+     "line": 3724,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -53393,7 +53518,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 3555,
+     "line": 3586,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -53427,7 +53552,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 3613,
+     "line": 3644,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -53467,7 +53592,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 3663,
+     "line": 3694,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -53507,7 +53632,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 3654,
+     "line": 3685,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -53548,7 +53673,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 3686,
+     "line": 3717,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -53581,7 +53706,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 3598,
+     "line": 3629,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -53895,7 +54020,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 5300,
+     "line": 5331,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -53988,10 +54113,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:880",
     "docs/STRIX_HALO.md:128",
     "docs/STRIX_HALO.md:138",
     "docs/STRIX_HALO.md:144",
+    "docs/AMD_HIP.md:880",
     "docs/bench-results/2026-10-09-community-4x-rx-7900-xt/README.md:51",
     "docs/bench-results/2026-10-09-community-4x-rx-7900-xt/README.md:56",
     "docs/bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md:31"
@@ -54189,7 +54314,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2080,
+     "line": 2081,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -54604,12 +54729,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:306",
     "docs/BATCHING.md:271",
     "docs/BATCHING.md:306",
     "docs/QWEN4_35B.md:223",
     "docs/QWEN4_35B.md:240",
     "docs/QWEN4_35B.md:252",
+    "docs/AMD_HIP.md:306",
     "docs/bench-results/2026-12-04-community-rtx-3090-qwen4-35b-a3b-ud-q4-k-xl/README.md:83"
    ],
    "first_commit": "4058aa782b",
@@ -56788,7 +56913,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 5096,
+     "line": 5127,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56823,7 +56948,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 5100,
+     "line": 5131,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56899,7 +57024,6 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:306",
     "docs/COMMUNITY_BENCHMARKS.md:52",
     "docs/DETAILS.md:400",
     "docs/DETAILS.md:1218",
@@ -56911,6 +57035,7 @@
     "docs/OLDER_GPUS.md:260",
     "docs/OLDER_GPUS.md:268",
     "docs/OLDER_GPUS.md:381",
+    "docs/AMD_HIP.md:306",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:108",
     "docs/bench-results/2026-10-07-community-v100-p100-helper/README.md:75",
     "docs/bench-results/2026-10-07-community-v100-p100-helper/README.md:84",
@@ -57175,13 +57300,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8678,
+     "line": 8709,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10035,
+     "line": 10066,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -57227,13 +57352,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8691,
+     "line": 8722,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9046,
+     "line": 9077,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -57384,19 +57509,19 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 7007,
+     "line": 7038,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 7663,
+     "line": 7694,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9636,
+     "line": 9667,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -57438,7 +57563,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 3394,
+     "line": 3425,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -57524,7 +57649,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 3406,
+     "line": 3437,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -57603,7 +57728,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 5092,
+     "line": 5123,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -57644,7 +57769,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8923,
+     "line": 8954,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -57754,7 +57879,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8934,
+     "line": 8965,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57787,7 +57912,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8929,
+     "line": 8960,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57820,7 +57945,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8955,
+     "line": 8986,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57853,7 +57978,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8944,
+     "line": 8975,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57886,7 +58011,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8939,
+     "line": 8970,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57965,13 +58090,13 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2154,
+     "line": 2155,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 7846,
+     "line": 7877,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -58116,7 +58241,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 3839,
+     "line": 3870,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58151,7 +58276,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 3847,
+     "line": 3878,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58301,7 +58426,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 5111,
+     "line": 5142,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58336,7 +58461,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 5112,
+     "line": 5143,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58460,11 +58585,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:306",
     "docs/STRIX_HALO.md:139",
     "docs/STRIX_HALO.md:144",
     "docs/STRIX_HALO.md:156",
     "docs/STRIX_HALO.md:243",
+    "docs/AMD_HIP.md:306",
     "docs/bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md:31"
    ],
    "first_commit": "4058aa782b",
@@ -58553,13 +58678,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 4260,
+     "line": 4291,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 4301,
+     "line": 4332,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -58586,9 +58711,18 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/GDN_CONTRACT.md:16",
-    "docs/NOTATKI_RX6800_QWEN4.md:75",
-    "docs/NOTATKI_RX6800_QWEN4.md:202",
     "docs/OLDER_GPUS.md:271",
+    "docs/NOTES_RX6800_QWEN4.md:153",
+    "docs/NOTES_RX6800_QWEN4.md:244",
+    "docs/NOTES_RX6800_QWEN4.md:346",
+    "docs/NOTES_RX6800_QWEN4.md:474",
+    "docs/NOTES_RX6800_QWEN4.md:591",
+    "docs/NOTES_RX6800_QWEN4.md:695",
+    "docs/NOTES_RX6800_QWEN4.md:806",
+    "docs/NOTES_RX6800_QWEN4.md:934",
+    "docs/NOTES_RX6800_QWEN4.md:1054",
+    "docs/NOTES_RX6800_QWEN4.md:1150",
+    "docs/NOTES_RX6800_QWEN4.md:1196",
     "docs/bench-results/2026-10-04-community-rx7900xtx-hipblaslt-100500/README.md:36",
     "docs/bench-results/2026-10-04-community-rx7900xtx-hipblaslt-100500/README.md:63",
     "docs/bench-results/2026-10-04-rdna2-fp16-prompt/README.md:61",
@@ -58617,19 +58751,19 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2525,
+     "line": 2526,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2539,
+     "line": 2540,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2725,
+     "line": 2726,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58643,8 +58777,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:329",
     "docs/release-notes-0.2.1.md:48",
+    "docs/AMD_HIP.md:329",
     "docs/bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md:39",
     "docs/bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md:45",
     "docs/bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md:115",
@@ -59691,13 +59825,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6044,
+     "line": 6075,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10321,
+     "line": 10352,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -62126,7 +62260,13 @@
     },
     {
      "file": "engine/include/strata/core/q4_opt.hpp",
-     "line": 42,
+     "line": 36,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 45,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62142,13 +62282,16 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:645",
     "docs/AMD_HIP.md:646",
-    "docs/NOTATKI_RX6800_QWEN4.md:153"
+    "docs/NOTES_RX6800_QWEN4.md:55",
+    "docs/NOTES_RX6800_QWEN4.md:305",
+    "docs/NOTES_RX6800_QWEN4.md:429",
+    "docs/NOTES_RX6800_QWEN4.md:432"
    ],
    "first_commit": "1a47ed2c80",
    "first_date": "2026-12-04",
    "since": "v0.2.26",
-   "last_commit": "5db791a263",
-   "last_date": "2026-12-07",
+   "last_commit": "fc0c629cbb",
+   "last_date": "2026-12-08",
    "status": "rollback",
    "owner": "q4lite",
    "note": "In a q4_lite build (Qwen4-35B-A3B, the qwen4exp engine) the qwen4-opt speed-ups of alesha-pro/Strata (fused 256x8 router, lfuse and the one-token self-commit, 2048-wide BF16 reads, Q4_K as the i8 expert down type) are compiled in. CUDA: on by default, 0 turns them off at run time. HIP: they run only with STRATA_RDNA23=1 on the RX 7900 XT / RX 6700 XT, and 0 turns them off there; this switch alone turns nothing on (review M2). Not compiled into any other build.",
@@ -63844,7 +63987,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4205,
+     "line": 4222,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -63891,7 +64034,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6016,
+     "line": 6047,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -63910,7 +64053,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/NOTES_RX6800_QWEN4.md:786"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -63931,13 +64076,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6017,
+     "line": 6048,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6018,
+     "line": 6049,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -63982,13 +64127,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6019,
+     "line": 6050,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6019,
+     "line": 6050,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -64021,7 +64166,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6028,
+     "line": 6059,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -64061,13 +64206,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2683,
+     "line": 2687,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3384,
+     "line": 3401,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -64219,13 +64364,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3102,
+     "line": 3106,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3275,
+     "line": 3279,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -64450,13 +64595,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3480,
+     "line": 3497,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5099,
+     "line": 5116,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -64798,11 +64943,11 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:164",
-    "docs/AMD_HIP.md:166",
     "docs/DETAILS.md:899",
     "docs/DETAILS.md:908",
-    "docs/UNSLOTH_Q4.md:39"
+    "docs/UNSLOTH_Q4.md:39",
+    "docs/AMD_HIP.md:164",
+    "docs/AMD_HIP.md:166"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -64843,15 +64988,17 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/QWEN4_35B.md:445",
+    "docs/QWEN4_35B.md:450",
     "docs/AMD_HIP.md:598",
     "docs/AMD_HIP.md:600",
     "docs/AMD_HIP.md:607",
     "docs/AMD_HIP.md:619",
     "docs/AMD_HIP.md:621",
     "docs/AMD_HIP.md:646",
-    "docs/NOTATKI_RX6800_QWEN4.md:250",
-    "docs/QWEN4_35B.md:445",
-    "docs/QWEN4_35B.md:450"
+    "docs/NOTES_RX6800_QWEN4.md:429",
+    "docs/NOTES_RX6800_QWEN4.md:520",
+    "docs/NOTES_RX6800_QWEN4.md:548"
    ],
    "first_commit": "556a2d9808",
    "first_date": "2026-12-06",
@@ -64927,8 +65074,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:607",
-    "docs/QWEN4_35B.md:445"
+    "docs/QWEN4_35B.md:445",
+    "docs/AMD_HIP.md:607"
    ],
    "first_commit": "556a2d9808",
    "first_date": "2026-12-06",
@@ -64949,13 +65096,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 4077,
+     "line": 4108,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 4078,
+     "line": 4109,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -65177,13 +65324,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6414,
+     "line": 6445,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6809,
+     "line": 6840,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -65253,13 +65400,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 4074,
+     "line": 4105,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 4075,
+     "line": 4106,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -66145,12 +66292,12 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:282",
     "docs/DETAILS.md:271",
     "docs/DETAILS.md:905",
     "docs/TROUBLESHOOTING.md:279",
     "docs/UNSLOTH_Q4.md:39",
     "docs/UNSLOTH_Q4.md:178",
+    "docs/AMD_HIP.md:282",
     "docs/bench-results/2026-10-04-community-4090-32gb-ram-512k/README.md:13",
     "docs/bench-results/2026-10-04-community-4090-32gb-ram-512k/README.md:76",
     "docs/bench-results/2026-10-04-community-4090-32gb-ram-512k/README.md:105",
@@ -66403,8 +66550,8 @@
     "docs/AMD_HIP.md:776",
     "docs/AMD_HIP.md:779",
     "docs/AMD_HIP.md:809",
-    "docs/NOTATKI_RX6800_QWEN4.md:30",
-    "docs/NOTATKI_RX6800_QWEN4.md:71",
+    "docs/NOTES_RX6800_QWEN4.md:50",
+    "docs/NOTES_RX6800_QWEN4.md:240",
     "docs/bench-results/2026-10-05-rdna2-rocblas-table/README.md:13",
     "docs/bench-results/2026-10-05-rdna2-rocblas-table/README.md:45",
     "docs/bench-results/2026-10-06-community-2x-rx-6900xt-0.1.40.1/README.md:40",
@@ -66458,7 +66605,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:777",
-    "docs/NOTATKI_RX6800_QWEN4.md:71",
+    "docs/NOTES_RX6800_QWEN4.md:240",
     "docs/bench-results/2026-10-05-rdna2-rocblas-table/README.md:45"
    ],
    "first_commit": "4058aa782b",
@@ -67383,7 +67530,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4330,
+     "line": 4347,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -67418,7 +67565,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3251,
+     "line": 3255,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -67475,7 +67622,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2678,
+     "line": 2682,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -67539,13 +67686,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3236,
+     "line": 3240,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3314,
+     "line": 3318,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -67566,12 +67713,17 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:323",
-    "docs/AMD_HIP.md:370",
-    "docs/AMD_HIP.md:371",
     "docs/DETAILS.md:1365",
     "docs/DETAILS.md:1509",
     "docs/NVIDIA_V100.md:57",
+    "docs/AMD_HIP.md:323",
+    "docs/AMD_HIP.md:370",
+    "docs/AMD_HIP.md:371",
+    "docs/NOTES_RX6800_QWEN4.md:63",
+    "docs/NOTES_RX6800_QWEN4.md:974",
+    "docs/NOTES_RX6800_QWEN4.md:1205",
+    "docs/NOTES_RX6800_QWEN4.md:1208",
+    "docs/NOTES_RX6800_QWEN4.md:1219",
     "docs/bench-results/2026-10-11-gfx1100-qsa-scores/README.md:15",
     "docs/bench-results/2026-10-11-gfx1100-qsa-scores/README.md:62",
     "docs/bench-results/2026-10-11-gfx1100-qsa-scores/README.md:198"
@@ -67579,11 +67731,50 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "534802c8dc",
-   "last_date": "2026-11-22",
+   "last_commit": "b15faf9de5",
+   "last_date": "2026-12-14",
    "status": "rollback",
    "owner": "kernels/qsa_scores_gfx1100_parity.cpp",
    "note": "[reviewed] On by default for gfx12; =0 turns it off. [src/kernels/cuda/qsa_select.cu:2130]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SCORES_THREAD_MIN",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 3327,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "16385",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/NOTES_RX6800_QWEN4.md:63",
+    "docs/NOTES_RX6800_QWEN4.md:975",
+    "docs/NOTES_RX6800_QWEN4.md:1206",
+    "docs/NOTES_RX6800_QWEN4.md:1208",
+    "docs/NOTES_RX6800_QWEN4.md:1220"
+   ],
+   "first_commit": "b15faf9de5",
+   "first_date": "2026-12-14",
+   "since": null,
+   "last_commit": "b15faf9de5",
+   "last_date": "2026-12-14",
+   "status": "",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },
@@ -67595,7 +67786,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3324,
+     "line": 3334,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -67650,7 +67841,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3426,
+     "line": 3443,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -67683,7 +67874,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3527,
+     "line": 3544,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -67865,13 +68056,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 5883,
+     "line": 5914,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10309,
+     "line": 10340,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -67911,13 +68102,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3416,
+     "line": 3433,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3489,
+     "line": 3506,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -67931,13 +68122,13 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/DETAILS.md:1366",
+    "docs/OLDER_GPUS.md:281",
+    "docs/OLDER_GPUS.md:291",
     "docs/AMD_HIP.md:547",
     "docs/AMD_HIP.md:804",
     "docs/AMD_HIP.md:889",
-    "docs/DETAILS.md:1366",
-    "docs/NOTATKI_RX6800_QWEN4.md:250",
-    "docs/OLDER_GPUS.md:281",
-    "docs/OLDER_GPUS.md:291",
+    "docs/NOTES_RX6800_QWEN4.md:484",
     "docs/bench-results/2026-10-07-rdna2-qsa-select-simt/README.md:3"
    ],
    "first_commit": "4058aa782b",
@@ -67959,7 +68150,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3522,
+     "line": 3539,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -68003,25 +68194,25 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5114,
+     "line": 5131,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5227,
+     "line": 5244,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10662,
+     "line": 10693,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10713,
+     "line": 10744,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -68071,7 +68262,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5123,
+     "line": 5140,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -68106,7 +68297,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5130,
+     "line": 5147,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -68179,13 +68370,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3399,
+     "line": 3416,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3406,
+     "line": 3423,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -68218,14 +68409,14 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:324",
-    "docs/AMD_HIP.md:486",
     "docs/RADEON_780M.md:92",
     "docs/RADEON_780M.md:111",
     "docs/STRIX_HALO.md:137",
     "docs/STRIX_HALO.md:142",
     "docs/STRIX_HALO.md:147",
     "docs/STRIX_HALO_WINDOWS.md:75",
+    "docs/AMD_HIP.md:324",
+    "docs/AMD_HIP.md:486",
     "docs/bench-results/2026-10-03-community-r9700-windows/METHOD-AND-DISCLOSURES.md:173",
     "docs/bench-results/2026-10-03-community-r9700-windows/README.md:287",
     "docs/bench-results/2026-10-03-community-rx7900xtx-rocm102-nightly/README.md:29",
@@ -68255,7 +68446,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 5946,
+     "line": 5977,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -68274,7 +68465,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/NOTES_RX6800_QWEN4.md:798"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -68567,10 +68760,6 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:289",
-    "docs/AMD_HIP.md:294",
-    "docs/AMD_HIP.md:307",
-    "docs/AMD_HIP.md:310",
     "docs/DETAILS.md:1509",
     "docs/NVIDIA_V100.md:57",
     "docs/RADEON_780M.md:87",
@@ -68580,6 +68769,10 @@
     "docs/STRIX_HALO_WINDOWS.md:89",
     "docs/STRIX_HALO_WINDOWS.md:94",
     "docs/STRIX_HALO_WINDOWS.md:111",
+    "docs/AMD_HIP.md:289",
+    "docs/AMD_HIP.md:294",
+    "docs/AMD_HIP.md:307",
+    "docs/AMD_HIP.md:310",
     "docs/bench-results/COMMUNITY.md:53",
     "docs/bench-results/2026-10-04-community-rx-6800-windows/README.md:20",
     "docs/bench-results/2026-10-04-community-rx-6800-windows/README.md:29",
@@ -68754,7 +68947,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3496,
+     "line": 3513,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -69340,14 +69533,14 @@
    ],
    "reads": [
     {
-     "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7176,
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 4301,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
-     "file": "engine/src/kernels/cuda/native_mmvq.cu",
-     "line": 4301,
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7176,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -69381,14 +69574,14 @@
    ],
    "reads": [
     {
-     "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7181,
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 4304,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
-     "file": "engine/src/kernels/cuda/native_mmvq.cu",
-     "line": 4304,
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7181,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -69428,7 +69621,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3228,
+     "line": 3232,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -69476,14 +69669,14 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7173,
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 4296,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
-     "file": "engine/src/kernels/cuda/native_mmvq.cu",
-     "line": 4296,
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7173,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -70196,7 +70389,9 @@
     "docs/DGX_SPARK_LINUX.md:117",
     "docs/DGX_SPARK_LINUX.md:141",
     "docs/QWEN4_35B.md:411",
-    "docs/QWEN4_35B.md:429"
+    "docs/QWEN4_35B.md:429",
+    "docs/NOTES_RX6800_QWEN4.md:521",
+    "docs/NOTES_RX6800_QWEN4.md:533"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -71839,7 +72034,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/NOTES_RX6800_QWEN4.md:94",
+    "docs/NOTES_RX6800_QWEN4.md:99"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -71934,7 +72132,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2716,
+     "line": 2717,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -71974,7 +72172,7 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2712,
+     "line": 2713,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -72068,7 +72266,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2704,
+     "line": 2705,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72104,7 +72302,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2692,
+     "line": 2693,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -72445,7 +72643,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8886,
+     "line": 8917,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -72496,7 +72694,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 5315,
+     "line": 5346,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -75014,7 +75212,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4284,
+     "line": 4301,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -75050,7 +75248,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4233,
+     "line": 4250,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -75107,7 +75305,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4230,
+     "line": 4247,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -75153,7 +75351,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4396,
+     "line": 4413,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -75201,7 +75399,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4419,
+     "line": 4436,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -75236,13 +75434,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4199,
+     "line": 4216,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4451,
+     "line": 4468,
      "backend": "cuda",
      "fn": "getenv"
     },
@@ -75283,7 +75481,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4244,
+     "line": 4261,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -75325,7 +75523,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4180,
+     "line": 4197,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -75369,7 +75567,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3942,
+     "line": 3959,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -75405,7 +75603,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4269,
+     "line": 4286,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -75425,9 +75623,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:332",
     "docs/DETAILS.md:1306",
-    "docs/TROUBLESHOOTING.md:252"
+    "docs/TROUBLESHOOTING.md:252",
+    "docs/AMD_HIP.md:332"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -75448,7 +75646,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4274,
+     "line": 4291,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -75664,13 +75862,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 4652,
+     "line": 4683,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8529,
+     "line": 8560,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -75912,18 +76110,6 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7701,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7742,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/kernels/cuda/native_bf16.cu",
      "line": 377,
      "backend": "cuda-hip",
@@ -75932,6 +76118,18 @@
     {
      "file": "engine/src/kernels/cuda/native_mmvq.cu",
      "line": 1264,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7701,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7742,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -76600,10 +76798,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:182",
-    "docs/AMD_HIP.md:185",
     "docs/DETAILS.md:1229",
-    "docs/DETAILS.md:1291"
+    "docs/DETAILS.md:1291",
+    "docs/AMD_HIP.md:182",
+    "docs/AMD_HIP.md:185"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -77434,6 +77632,7 @@
     "docs/DETAILS.md:372",
     "docs/OLDER_GPUS.md:271",
     "docs/QUANTS.md:106",
+    "docs/NOTES_RX6800_QWEN4.md:591",
     "docs/bench-results/2026-10-07-v100-decode-kernels/README.md:59",
     "docs/bench-results/2026-10-12-p40-sm61-kernels/README.md:44",
     "docs/bench-results/2026-10-12-p40-sm61-kernels/README.md:141"
@@ -78299,7 +78498,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2930,
+     "line": 2931,
      "backend": "cuda-hip",
      "fn": "getenv"
     }

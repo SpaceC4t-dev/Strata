@@ -81,6 +81,9 @@ Source setup does not make an unsupported model or backend compatible. Strata's 
   through for weeks. See [CONTRIBUTING.md](.github/CONTRIBUTING.md#run-the-whole-check-before-you-merge) for the Windows and macOS side.
 - Keep the docs' style: plain words, short sentences, written for non-technical users first. Give measured numbers
   with what they were measured on. Make no claim without a measurement.
+- Write everything that goes into the repository in English: docs, notes, code comments and commit messages. This
+  holds even when you talk with the user in another language; answer them in their language, but keep the files in
+  English.
 
 ## Contributing a change or report
 
