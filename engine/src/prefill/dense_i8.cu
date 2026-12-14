@@ -477,6 +477,118 @@ __global__ __launch_bounds__(256) void quant_rows_v2(const __half* src, int64_t 
     }
 }
 
+// STRATA_DENSE_I8_QV2=3: quant_rows_v2<128, false>'s values with W waves on a row (8 / W rows a block).  v2 reads and
+// rotates every Hadamard block twice (once for the row's maximum, once to quantize); here each wave rotates its blocks
+// once, keeps them in registers and quantizes them after the row's maximum is known (wave maximum, then the row's waves
+// through LDS: fmaxf in any order gives the same value).  The rotation's exchanges are DPP row_xmask / v_permlanex16 moves
+// on gfx10+ (the same values __shfl_xor moves).  Same int8 rows and scales bit for bit.  The writes come after the block
+// barrier, so a row quantized in place (the weights) has been read whole before any byte of it is written.
+template <int O>
+__device__ __forceinline__ float qv3_xor(float v) {
+#if defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__)
+    const int x = __float_as_int(v);
+    if constexpr (O == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 + O, 0xF, 0xF, false));
+#else
+    return __shfl_xor(v, O, 32);
+#endif
+}
+__device__ __forceinline__ void rot_block128_x(const __half* s, int b, int lane, float (&v)[4]) {
+    const __half* p = s + (int64_t) b * 128 + lane * 4;
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    const uint32_t w[2] = {u.x, u.y};
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const __half2 h2 = *reinterpret_cast<const __half2*>(&w[j]);
+        v[2 * j] = __low2float(h2);
+        v[2 * j + 1] = __high2float(h2);
+    }
+#pragma unroll
+    for (int h = 1; h < 4; h <<= 1)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            if (!(j & h)) {
+                const float a = v[j], c = v[j + h];
+                v[j] = a + c;
+                v[j + h] = a - c;
+            }
+    const auto stage = [&](auto om) {
+        constexpr int m = decltype(om)::value;
+        const bool up = (lane & m) != 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float p2 = qv3_xor<m>(v[j]);
+            v[j] = up ? (p2 - v[j]) : (v[j] + p2);
+        }
+    };
+    stage(std::integral_constant<int, 1>{});
+    stage(std::integral_constant<int, 2>{});
+    stage(std::integral_constant<int, 4>{});
+    stage(std::integral_constant<int, 8>{});
+    stage(std::integral_constant<int, 16>{});
+    const float nrm = rsqrtf(128.0f);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= nrm;
+}
+template <int W, int NBW>
+__global__ __launch_bounds__(256) void quant_rows_v3(const __half* src, int64_t lds, int8_t* dst, int64_t ldd, float* scale, int K, int rows) {
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, wr = wave % W;
+    const int64_t r = (int64_t) blockIdx.x * (8 / W) + wave / W;
+    const bool live = r < rows;
+    const int nb = K / 128;
+    const __half* s = src + (live ? r : 0) * lds;
+    __shared__ float red[8];
+    float v[NBW][4];
+    float m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < NBW; ++i) {
+        const int b = wr + i * W;
+        if (live && b < nb) {
+            rot_block128_x(s, b, lane, v[i]);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) m = fmaxf(m, fabsf(v[i][j]));
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
+    if (W > 1) {
+        if (lane == 0) red[wave] = m;
+        __syncthreads();
+        const int w0 = (wave / W) * W;
+        m = red[w0];
+#pragma unroll
+        for (int k = 1; k < W; ++k) m = fmaxf(m, red[w0 + k]);
+    }
+    if (!live) return;
+    const float inv = m > 0.0f ? 127.0f / m : 0.0f;
+    if (wr == 0 && lane == 0) scale[r] = m / 127.0f;
+    int8_t* d = dst + r * ldd;
+#pragma unroll
+    for (int i = 0; i < NBW; ++i) {
+        const int b = wr + i * W;
+        if (b < nb) *reinterpret_cast<int32_t*>(d + (int64_t) b * 128 + lane * 4) = pack4(v[i][0], v[i][1], v[i][2], v[i][3], inv);
+    }
+}
+// quant_rows_v3's launch for K (a multiple of 128, at most 12288): the waves a row and the blocks a wave; false if none fits
+bool launch_quant_v3(const __half* src, int64_t lds, int8_t* dst, int64_t ldd, float* scale, int K, int64_t rows, hipStream_t st) {
+    const int nb = K / 128;
+    if (K % 128 != 0 || nb < 1 || nb > 96 || rows <= 0) return false;
+    const int W = nb >= 8 ? 8 : nb >= 4 ? 4 : nb >= 2 ? 2 : 1;
+    const int per = (nb + W - 1) / W;
+    const dim3 g((unsigned) ((rows + (8 / W) - 1) / (8 / W)));
+#define QV3(w, n) hipLaunchKernelGGL((quant_rows_v3<w, n>), g, dim3(256), 0, st, src, lds, dst, ldd, scale, K, (int) rows)
+    if (W == 8) {
+        if (per <= 1) QV3(8, 1); else if (per <= 2) QV3(8, 2); else if (per <= 4) QV3(8, 4); else if (per <= 8) QV3(8, 8); else QV3(8, 12);
+    } else if (W == 4) {
+        QV3(4, 2);   // nb 4..7
+    } else if (W == 2) {
+        QV3(2, 2);   // nb 2..3
+    } else {
+        QV3(1, 1);
+    }
+#undef QV3
+    return true;
+}
 
 std::atomic<int64_t> g_check_left{-1}, g_check_idx{0};
 
@@ -636,13 +748,16 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
     const size_t lds = (size_t) K * 4;
     const auto qk = rot ? quant_rows_f16_i8<true> : quant_rows_f16_i8<false>;
     // the weight in place: row r's int8 over its own first K bytes, row stride 2K bytes
-    const bool v2 = rot && hb >= 128 && dense_i8_qv2() == 1;   // v2 has no 64-value block: those stay on v1
+    const bool v2 = rot && hb >= 128 && (dense_i8_qv2() == 1 || dense_i8_qv2() == 3);   // v2 has no 64-value block: those stay on v1
+    const bool v3 = v2 && hb == 128 && !clip && dense_i8_qv2() == 3;   // STRATA_DENSE_I8_QV2=3: quant_rows_v3 (the same bits)
     const bool v2_check = rot && hb >= 128 && dense_i8_qv2() == 2;
     static std::atomic<bool> said_v2{false};
     if (v2 && !said_v2.exchange(true))
-        std::fprintf(stderr, "prefill gemm: STRATA_DENSE_I8_QV2=1: the rotated quantization runs one wave per row (quant_rows_v2)\n");
+        std::fprintf(stderr, v3 ? "prefill gemm: STRATA_DENSE_I8_QV2=3: the rotated quantization rotates each block once, the row's waves sharing it (quant_rows_v3)\n"
+                         : "prefill gemm: STRATA_DENSE_I8_QV2=1: the rotated quantization runs one wave per row (quant_rows_v2)\n");
     auto quant = [&](const __half* q_src, int64_t q_lds, int8_t* q_dst, int64_t q_ldd, float* q_scale, int64_t q_rows,
                      bool use_v2) {
+        if (use_v2 && v3 && launch_quant_v3(q_src, q_lds, q_dst, q_ldd, q_scale, (int) K, q_rows, st)) return;
         if (use_v2) {
             const dim3 g((unsigned) ((q_rows + 7) / 8));
             if (hb == 512) {

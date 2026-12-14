@@ -1166,6 +1166,55 @@ bencha: 7,82 ms ocen, 7,10 ms wartości; 120 SIMD, ok. 2,2 GHz):
 - Większy zysk wymaga mniejszej precyzji (FP16 / int8 q), a ta została już odrzucona (logprob do 3,7–4,3).
 - **Wniosek:** QSA attention jest blisko swojego sufitu na RX 6800 bez rdzeni macierzowych. Odpada z listy.
 
+## HC down: kwantyzacja aktywacji `quant_rows_v3` (2026-12-14): prompt ok. +3%, te same bity, włączone
+
+Pliki: `~/strata-hcdown-2026-12-14/` (`prof.out`, `prof.engine.log`, `qv3_bench.hip`, `ab.sh`, `ab.out`, `q*.out`,
+`lp_*.json`).
+
+**Rozbicie fazy w silniku.** Tymczasowe znaczniki w `prefill.cpp` / `dense_i8.cu` (usunięte po pomiarze), prompt
+28 767 tokenów, PLE z NVMe: `hc read: down+silu` = 819 ms, z czego **kwantyzacja aktywacji 425 ms (52%)**, GEMM
+(split-K) 319 ms, kwantyzacja wag 38 ms, SiLU 11 ms, reszta 26 ms. Argument „32 grupy na 60 CU” był już nieaktualny
+(split-K z 2026-12-13).
+
+**Przyczyna.** `quant_rows_v2` (jedna fala na wiersz 8192) czyta i obraca każdy blok Hadamarda dwa razy: raz dla
+maksimum wiersza, raz do kwantyzacji; wymiany przez `__shfl_xor` (`ds_bpermute`).
+
+**Zmiana** (`dense_i8.cu`, opt-in `STRATA_DENSE_I8_QV2=3`): `quant_rows_v3`. Do 8 fal na wiersz, każda obraca swoje
+bloki raz i trzyma je w rejestrach. Maksimum: fala, potem fale wiersza przez LDS (`fmaxf` w dowolnej kolejności daje to
+samo). Wymiany przez DPP `row_xmask` / `v_permlanex16` (te same wartości). Zapis po barierze, więc kwantyzacja wag w
+miejscu też jest bezpieczna. Tylko blok 128 bez `CLIP`; inne przypadki zostają na v2. Działa we wszystkich
+projekcjach int8 (HC, GDN, QSA).
+
+Program `qv3_bench.hip` (K od 128 do 12 288, T 4096 / 1000 / 129, wiersze z odstępem jak `xn16`, wartości odstające,
+wiersz zerowy, w miejscu): **30/30 identycznie co do bitu** (int8 i skale). Czas:
+
+| K | T | v2 | v3 |
+|---|---|---|---|
+| 8192 | 4096 | 0,268 ms | **0,134 ms (2,0x)** |
+| 4096 | 4096 | 0,146 ms | 0,080 ms (1,8x) |
+| 2048 | 4096 | 0,083 ms | 0,052 ms (1,6x) |
+| 256 | 4096 | 0,018 ms | 0,016 ms |
+
+**Serwer** (`ab.sh`: ta sama binarka, `QV2=1` / `3` na przemian, dwa razy; profil `STRATA_PREFILL_TIMING=1`):
+
+| Wariant | Kwant. aktywacji HC down (34K / 29K) | GPU przy 28 767 tok. | Prompt 28 772 tok. |
+|---|---|---|---|
+| `QV2=1` (1.) | 502 / 426 ms | 12 573 ms | 2241 tok/s |
+| `QV2=3` (1.) | 262 / 224 ms | 12 302 ms | 2286 tok/s |
+| `QV2=1` (2.) | 503 / 426 ms | 12 737 ms | 2224 tok/s |
+| `QV2=3` (2.) | 261 / 224 ms | 12 239 ms | 2313 tok/s |
+
+- Kwantyzacja w HC down: **-48%** (ok. -200 ms na 29K). Projekcje GDN i QSA też po ok. 30–50 ms mniej.
+- GPU przy 29K: ok. **-3%**; prompt 29K: **+2,0% i +4,0%** (średnio ok. +3%). Prompt 34K: w szumie (pierwszy
+  długi prompt po starcie skacze o ±4%).
+- Logprob pierwszego tokenu (6 promptów, `lp.py`): `QV2=1` = `QV2=3` w obu parach i na końcowej binarce bez
+  znaczników (`lp_final.json`). `native_i8_parity`: all ok (z `QV2=3` i bez).
+- **Włączone:** `env` `STRATA_DENSE_I8_QV2=3`, binarka `build-q4lite-hc2/strata` przebudowana z tą zmianą (bez
+  znaczników). Kopia konfiguracji sprzed: `swift-iq3_s-128k.json.before-qv3-on`; binarka sprzed: `strata.pre-hcprof`.
+- Nie uruchomione: `python tools/check` (zmiana tylko w kodzie HIP, ścieżka domyślna bez zmian).
+- Dalej w HC down: GEMM split-K 319 ms i kwantyzacja wag przy każdym wywołaniu (38 ms). Fuzja kwantyzacji z normą
+  (`gr_norm_rs`) zaoszczędziłaby jeszcze jeden odczyt `xn16` (szacunek ok. 100–150 ms, niezmierzone).
+
 ## Następne kroki
 
 Stan (2026-12-14): prompt ok. 2500 tok/s na 16K tekstu `strata_bench` (wcześniej 2255), dzięki HC, poprawce ekspertów
