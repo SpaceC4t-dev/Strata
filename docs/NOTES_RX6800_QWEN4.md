@@ -1294,3 +1294,25 @@ PLE variance test, after the server was warm.
 - The first long prompt after a server start is 1–3 s slower (see the PLE section); the table uses warm prompts.
 - On text with few distinct tokens (`strata_bench`) PLE reads almost nothing, so the NVMe gain barely shows; there
   the day's gain is about the 6–8% of `quant_rows_v3` and QSA select (not measured as one number).
+
+## Quality check of the NVMe changes (2026-12-14): both lossless
+
+**PLE file.** `cmp` of the NVMe copy against the USB original (`~/gguf/…-00002-of-00002.gguf`, 40,960,917,696 bytes):
+identical (107 s). The engine reads the same bytes, so PLE on NVMe cannot change the output.
+
+**Conversation cache on NVMe.** `~/strata-spill-2026-12-14/spillcheck.py` (`spillcheck.out`, `spillcheck.json`,
+`spillcheck.engine.log`), binary `build-q4lite-hc2`, the profile as in use. One conversation of 33,598 tokens, then the
+same follow-up question with the top-20 logprobs of the first token: twice while the conversation is in RAM, then 5
+other long conversations (26–35K), then the same question again. The log shows the conversation spilled to the SSD tier
+(33,668 tokens) and restored (33,663 tokens in 53.6 ms).
+
+| Request | Computed / from cache | Top-20 logprobs |
+|---|---|---|
+| `ram1` (first follow-up) | 23 / 33,645 tokens | reference |
+| `ram2` (the same again, in RAM) | 5 / 33,663 tokens | differs from `ram1` by up to 0.0996 |
+| `disk` (after the spill and restore) | 5 / 33,663 tokens | **identical to `ram2`** |
+
+- The disk round trip keeps the state bit for bit: `ram2` and `disk` start from the same cached prefix and give the
+  same logprobs.
+- `ram1` differs from both because it computed 23 tokens on top of a shorter cached prefix. That is how the
+  conversation cache splits work, not the disk: the top token is the same (`**`), the logprobs move by up to 0.1.
