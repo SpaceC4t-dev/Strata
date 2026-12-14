@@ -1316,3 +1316,32 @@ other long conversations (26–35K), then the same question again. The log shows
   same logprobs.
 - `ram1` differs from both because it computed 23 tokens on top of a shorter cached prefix. That is how the
   conversation cache splits work, not the disk: the top token is the same (`**`), the logprobs move by up to 0.1.
+
+## Quality on Swift IQ3_S (2026-12-14): fork profile and plain path both 6/6 needle, 11/12 checks
+
+The first quality test on the Swift IQ3_S model (the 2026-12-08 tests were on IQ3_XXS). Binary `build-q4lite-sync`
+(current `main`; the engine code has not changed since `aaeceb246`). Script `~/strata-quality-2026-12-14/run.sh`
+(`run.out`, `needle_*.json`, `bench_*/`, `*.engine.log`):
+
+- **A**, the fork's profile as in use.
+- **B**, the switches that change rounding off: no `STRATA_DENSE_I8*` (#7519) and `STRATA_Q4_OPT=0`. #8738 is compiled
+  in and stays in both.
+
+Each: `terminal/tools/needle_bench.py --lengths 32k,128k --depths 10,50,90`, then `strata bench run` (`standard-v1`:
+3 x short / 4K / 16K prompts, 12 sanity checks: instructions I1–I4, retrieval R1–R4, tool calls T1–T4).
+
+| | A (fork) | B (no int8 dense, no `Q4_OPT`) |
+|---|---|---|
+| Needle 32K (10/50/90%) | 3/3 | 3/3 |
+| Needle 128K (10/50/90%) | 3/3 | 3/3 |
+| Sanity checks | 11/12 | 11/12 |
+| Failed check | I2 | I2 |
+| Prompt 4K / 16K (median of 3) | 2581 / 2633 tok/s | 2032 / 2140 tok/s |
+| Decoding short / 4K / 16K | 90.5 / 83.1 / 81.7 tok/s | 81.7 / 81.6 / 79.0 tok/s |
+| Needle 128K time a prompt | 37–44 s | 59–91 s |
+
+- I2 fails the same way in both: the answer is right (`[-4, 1, 2, 9]`) but wrapped in a ```` ```json ```` block,
+  and the check wants one strict JSON value. A format habit of the model, not the switches (the 2026-12-08 runs on
+  IQ3_XXS failed I2 the same way).
+- No quality loss shown from the fork's switches on this test; prompt about +23–27% faster with them.
+- A small test: 6 needles and 12 checks. No long coding tasks, no broad evaluation set.
