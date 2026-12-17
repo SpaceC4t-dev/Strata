@@ -490,7 +490,7 @@ __device__ __forceinline__ float mk_iq4_xs_q8_dot(const IQ4XSBlock* __restrict__
     return __half2float(w->d) * __low2float(x[iqs / 4].ds) * sumi;
 }
 
-template <int NCOLS, int TYPE, bool MAP = false>
+template <int NCOLS, int TYPE, bool MAP = false, bool HOIST = false>
 __device__ __forceinline__ void gemv_256_body(const void* __restrict__ w, const Q81Block* __restrict__ x,
                                               float* __restrict__ y, int n_in, int n_out, int vb, int vtid, int xs_zero = 0,
                                               const MkMat* __restrict__ mm = nullptr) {
@@ -508,13 +508,141 @@ __device__ __forceinline__ void gemv_256_body(const void* __restrict__ w, const 
     float tmp[NCOLS] = {};
     for (int kbx = kbx0; kbx < blocks_per_row; kbx += BPI) {
         const size_t w_idx = (size_t) row * blocks_per_row + kbx;
+        if constexpr (HOIST && NCOLS > 1 && TYPE == 12) {
+            const Q4KBlock* bq4 = static_cast<const Q4KBlock*>(w) + w_idx;
+            const int bq8_offset = 2 * ((iqs / 2) / 4);
+            const int q_sub = (iqs / 2) % 4;
+            const int* ql = reinterpret_cast<const int*>(bq4->qs + 16 * bq8_offset + 4 * q_sub);
+            const int v0 = ql[0], v1 = ql[4];
+            const uint16_t* scales = reinterpret_cast<const uint16_t*>(bq4->scales);
+            const int j_s = bq8_offset / 2, jm = j_s & 1;
+            const uint32_t s0 = scales[jm], s2 = scales[jm + 2], s4 = scales[jm + 4];
+            const uint32_t hi = uint32_t(-int32_t(j_s >= 2));
+            uint16_t aux[2];
+            aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+            aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+            const uint8_t* sc = reinterpret_cast<const uint8_t*>(aux);
+            const uint8_t* m = sc + 2;
+            const int v0i0 = v0 & 0x0f0f0f0f, v1i0 = v1 & 0x0f0f0f0f;
+            const int v0i1 = (v0 >> 4) & 0x0f0f0f0f, v1i1 = (v1 >> 4) & 0x0f0f0f0f;
+            const float2 dm4f = __half22float2(bq4->dm);
 #pragma unroll
-        for (int j = 0; j < NCOLS; ++j) {
-            const Q81Block* xb = x + (size_t) j * x_stride + kbx * 8;
-            if constexpr (TYPE == 12) tmp[j] += mk_q4_q8_dot(static_cast<const Q4KBlock*>(w) + w_idx, xb, iqs);
-            else if constexpr (TYPE == 13) tmp[j] += mk_q5_q8_dot(static_cast<const Q5KBlock*>(w) + w_idx, xb, iqs);
-            else if constexpr (TYPE == 14) tmp[j] += mk_q6_q8_dot(static_cast<const Q6KBlock*>(w) + w_idx, xb, iqs);
-            else if constexpr (TYPE == 23) tmp[j] += mk_iq4_xs_q8_dot(static_cast<const IQ4XSBlock*>(w) + w_idx, xb, iqs);
+            for (int j = 0; j < NCOLS; ++j) {
+                const Q81Block* xb = x + (size_t) j * x_stride + kbx * 8;
+                const Q81Block* b0 = xb + bq8_offset;
+                const Q81Block* b1 = b0 + 1;
+                const int* q8_0 = reinterpret_cast<const int*>(b0->qs) + q_sub;
+                const int* q8_1 = reinterpret_cast<const int*>(b1->qs) + q_sub;
+                const int u00 = q8_0[0], u01 = q8_0[4], u10 = q8_1[0], u11 = q8_1[4];
+                const int dot1_0 = STRATA_DP4A(v1i0, u01, STRATA_DP4A(v0i0, u00, 0));
+                const int dot2_0 = STRATA_DP4A(0x01010101, u01, STRATA_DP4A(0x01010101, u00, 0));
+                const int dot1_1 = STRATA_DP4A(v1i1, u11, STRATA_DP4A(v0i1, u10, 0));
+                const int dot2_1 = STRATA_DP4A(0x01010101, u11, STRATA_DP4A(0x01010101, u10, 0));
+                const float d8_0 = __low2float(b0->ds), d8_1 = __low2float(b1->ds);
+                float sumf_d = 0.0f, sumf_m = 0.0f;
+                sumf_d += d8_0 * (dot1_0 * sc[0]);
+                sumf_d += d8_1 * (dot1_1 * sc[1]);
+                sumf_m += d8_0 * (dot2_0 * m[0]);
+                sumf_m += d8_1 * (dot2_1 * m[1]);
+                tmp[j] += dm4f.x * sumf_d - dm4f.y * sumf_m;
+            }
+        } else if constexpr (HOIST && NCOLS > 1 && TYPE == 13) {
+            const Q5KBlock* bq5 = static_cast<const Q5KBlock*>(w) + w_idx;
+            const int bq8_offset = 2 * ((iqs / 2) / 4);
+            const int q_sub = (iqs / 2) % 4;
+            const int* ql = reinterpret_cast<const int*>(bq5->qs + 16 * bq8_offset + 4 * q_sub);
+            const int* qh = reinterpret_cast<const int*>(bq5->qh + 4 * q_sub);
+            const int vl0 = ql[0], vl1 = ql[4];
+            const int vh0 = qh[0] >> bq8_offset, vh1 = qh[4] >> bq8_offset;
+            const uint16_t* scales = reinterpret_cast<const uint16_t*>(bq5->scales);
+            const int j_s = bq8_offset / 2, jm = j_s & 1;
+            const uint32_t s0 = scales[jm], s2 = scales[jm + 2], s4 = scales[jm + 4];
+            const uint32_t hi = uint32_t(-int32_t(j_s >= 2));
+            uint16_t aux[2];
+            aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+            aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+            const uint8_t* sc = reinterpret_cast<const uint8_t*>(aux);
+            const uint8_t* m = sc + 2;
+            const int v0i0 = (vl0 & 0x0f0f0f0f) | ((vh0 << 4) & 0x10101010);
+            const int v1i0 = (vl1 & 0x0f0f0f0f) | ((vh1 << 4) & 0x10101010);
+            const int v0i1 = ((vl0 >> 4) & 0x0f0f0f0f) | ((vh0 << 3) & 0x10101010);
+            const int v1i1 = ((vl1 >> 4) & 0x0f0f0f0f) | ((vh1 << 3) & 0x10101010);
+            const float2 dm5f = __half22float2(bq5->dm);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const Q81Block* xb = x + (size_t) j * x_stride + kbx * 8;
+                const Q81Block* b0 = xb + bq8_offset;
+                const Q81Block* b1 = b0 + 1;
+                const int* q8_0 = reinterpret_cast<const int*>(b0->qs) + q_sub;
+                const int* q8_1 = reinterpret_cast<const int*>(b1->qs) + q_sub;
+                const int u00 = q8_0[0], u01 = q8_0[4], u10 = q8_1[0], u11 = q8_1[4];
+                const int dot1_0 = STRATA_DP4A(v0i0, u00, STRATA_DP4A(v1i0, u01, 0));
+                const int dot2_0 = STRATA_DP4A(0x01010101, u00, STRATA_DP4A(0x01010101, u01, 0));
+                const int dot1_1 = STRATA_DP4A(v0i1, u10, STRATA_DP4A(v1i1, u11, 0));
+                const int dot2_1 = STRATA_DP4A(0x01010101, u10, STRATA_DP4A(0x01010101, u11, 0));
+                const float d8_0 = __low2float(b0->ds), d8_1 = __low2float(b1->ds);
+                float sumf_d = 0.0f, sumf_m = 0.0f;
+                sumf_d += d8_0 * (dot1_0 * sc[0]);
+                sumf_d += d8_1 * (dot1_1 * sc[1]);
+                sumf_m += d8_0 * (dot2_0 * m[0]);
+                sumf_m += d8_1 * (dot2_1 * m[1]);
+                tmp[j] += dm5f.x * sumf_d - dm5f.y * sumf_m;
+            }
+        } else if constexpr (HOIST && NCOLS > 1 && TYPE == 14) {
+            const Q6KBlock* bq6 = static_cast<const Q6KBlock*>(w) + w_idx;
+            const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
+            const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
+            const int vh_shift = 2 * ((iqs % 16) / 8);
+            const int vl = load_int_b2(bq6->ql, iqs);
+            const int vh = load_int_b2(bq6->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
+            const int sc0 = bq6->scales[scale_offset];
+            const int sc1 = bq6->scales[scale_offset + 4];
+            const int vi0 = __vsubss4((vl & 0x0f0f0f0f) | ((vh << 4) & 0x30303030), 0x20202020);
+            const int vi1 = __vsubss4(((vl >> 4) & 0x0f0f0f0f) | (vh & 0x30303030), 0x20202020);
+            const float dw = __half2float(bq6->d);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const Q81Block* xb = x + (size_t) j * x_stride + kbx * 8;
+                const int u0 = reinterpret_cast<const int*>(xb[bq8_offset].qs)[iqs % 8];
+                const int u1 = reinterpret_cast<const int*>(xb[bq8_offset + 2].qs)[iqs % 8];
+                const float d8_0 = __low2float(xb[bq8_offset].ds);
+                const float d8_1 = __low2float(xb[bq8_offset + 2].ds);
+                float sumf = 0.0f;
+                sumf += d8_0 * (STRATA_DP4A(vi0, u0, 0) * sc0);
+                sumf += d8_1 * (STRATA_DP4A(vi1, u1, 0) * sc1);
+                tmp[j] += dw * sumf;
+            }
+        } else if constexpr (HOIST && NCOLS > 1 && TYPE == 23) {
+            const IQ4XSBlock* bq4xs = static_cast<const IQ4XSBlock*>(w) + w_idx;
+            int2 vt[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) vt[q] = mk_iq4_table_lookup(reinterpret_cast<const int*>(bq4xs->qs)[iqs + q]);
+            const int ls = ((bq4xs->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0f) |
+                           (((bq4xs->scales_h >> (iqs / 2)) & 0x03) << 4);
+            const int lsc = ls - 32;
+            const float dw = __half2float(bq4xs->d);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const Q81Block* xb = x + (size_t) j * x_stride + kbx * 8 + iqs / 4;
+                const int* qp = reinterpret_cast<const int*>(xb->qs);
+                int sumi = 0;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    sumi = STRATA_DP4A(vt[q].x, qp[q], sumi);
+                    sumi = STRATA_DP4A(vt[q].y, qp[q + 4], sumi);
+                }
+                sumi *= lsc;
+                tmp[j] += dw * __low2float(xb->ds) * sumi;
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const Q81Block* xb = x + (size_t) j * x_stride + kbx * 8;
+                if constexpr (TYPE == 12) tmp[j] += mk_q4_q8_dot(static_cast<const Q4KBlock*>(w) + w_idx, xb, iqs);
+                else if constexpr (TYPE == 13) tmp[j] += mk_q5_q8_dot(static_cast<const Q5KBlock*>(w) + w_idx, xb, iqs);
+                else if constexpr (TYPE == 14) tmp[j] += mk_q6_q8_dot(static_cast<const Q6KBlock*>(w) + w_idx, xb, iqs);
+                else if constexpr (TYPE == 23) tmp[j] += mk_iq4_xs_q8_dot(static_cast<const IQ4XSBlock*>(w) + w_idx, xb, iqs);
+            }
         }
     }
 #pragma unroll
@@ -524,16 +652,16 @@ __device__ __forceinline__ void gemv_256_body(const void* __restrict__ w, const 
     }
 }
 
-template <int NCOLS, bool MAP = false>
+template <int NCOLS, bool MAP = false, bool HOIST = false>
 __device__ __forceinline__ void gemv_dispatch(int type, const void* __restrict__ w, const Q81Block* __restrict__ x,
                                               float* __restrict__ y, int n_in, int n_out, int vb, int vtid, int xs_zero = 0,
                                               const MkMat* __restrict__ mm = nullptr) {
     switch (type) {
         case 8: gemv_q80_body<NCOLS, MAP>((const Q80Block*) w, x, y, n_in, n_out, vb, vtid, xs_zero, mm); break;
-        case 12: gemv_256_body<NCOLS, 12, MAP>(w, x, y, n_in, n_out, vb, vtid, xs_zero, mm); break;
-        case 13: gemv_256_body<NCOLS, 13, MAP>(w, x, y, n_in, n_out, vb, vtid, xs_zero, mm); break;
-        case 14: gemv_256_body<NCOLS, 14, MAP>(w, x, y, n_in, n_out, vb, vtid, xs_zero, mm); break;
-        case 23: gemv_256_body<NCOLS, 23, MAP>(w, x, y, n_in, n_out, vb, vtid, xs_zero, mm); break;
+        case 12: gemv_256_body<NCOLS, 12, MAP, HOIST>(w, x, y, n_in, n_out, vb, vtid, xs_zero, mm); break;
+        case 13: gemv_256_body<NCOLS, 13, MAP, HOIST>(w, x, y, n_in, n_out, vb, vtid, xs_zero, mm); break;
+        case 14: gemv_256_body<NCOLS, 14, MAP, HOIST>(w, x, y, n_in, n_out, vb, vtid, xs_zero, mm); break;
+        case 23: gemv_256_body<NCOLS, 23, MAP, HOIST>(w, x, y, n_in, n_out, vb, vtid, xs_zero, mm); break;
     }
 }
 
@@ -615,7 +743,7 @@ __device__ __forceinline__ void mk_exit(const MkGdnArgs& a) {
     }
 }
 
-template <int NCOLS, bool MAP>
+template <int NCOLS, bool MAP, bool HOIST = false>
 __global__ void __launch_bounds__(TH) mk_gdn_kernel(MkGdnArgs a) {
     __shared__ int slot;
     __shared__ float conv_part[TH / S][S / 32];
@@ -648,11 +776,11 @@ __global__ void __launch_bounds__(TH) mk_gdn_kernel(MkGdnArgs a) {
     if (!(a.diag & 32)) phase_wait(done + 0, n0, a.counters + 15, 0, a.stall, kernel_t0);
     run_phase(a, 1, (a.diag & 8) ? n_qkv : n1, 8, &slot, (a.diag & 4) != 0, [&](int it) {
         if (it < (int) n_qkv) {
-            gemv_dispatch<NCOLS, MAP>(a.w_qkv_type, a.w_qkv, xq, a.qkv, N, C, it * (TH / 256) + tid / 256, tid % 256,
-                                      a.diag & 16, &a.m_qkv);
+            gemv_dispatch<NCOLS, MAP, HOIST>(a.w_qkv_type, a.w_qkv, xq, a.qkv, N, C, it * (TH / 256) + tid / 256, tid % 256,
+                                             a.diag & 16, &a.m_qkv);
         } else if (it < (int) (n_qkv + n_z)) {
-            gemv_dispatch<NCOLS, MAP>(a.w_z_type, a.w_z, xq, a.z, N, ZV, (it - (int) n_qkv) * (TH / 256) + tid / 256,
-                                      tid % 256, 0, &a.m_z);
+            gemv_dispatch<NCOLS, MAP, HOIST>(a.w_z_type, a.w_z, xq, a.z, N, ZV, (it - (int) n_qkv) * (TH / 256) + tid / 256,
+                                             tid % 256, 0, &a.m_z);
         } else {
             ab_body<NCOLS>((it - (int) (n_qkv + n_z)) * (TH / 64) + tid / 64, a.x, a.w_alpha, a.w_beta, a.dt, a.ssm_a,
                            a.gate, a.beta, N, HV, tid % 64);
@@ -687,15 +815,23 @@ __global__ void __launch_bounds__(TH) mk_gdn_kernel(MkGdnArgs a) {
     const unsigned n4 = (unsigned) ((N / 8 + TH / 256 - 1) / (TH / 256));
     phase_wait(done + 3, (unsigned) HV, a.counters + 15, 3, a.stall, kernel_t0);
     run_phase(a, 4, n4, 4, &slot, (a.diag & 4) != 0, [&](int it) {
-        gemv_dispatch<NCOLS, MAP>(a.w_out_type, a.w_out, yq, a.bo, ZV, N, it * (TH / 256) + tid / 256, tid % 256, 0,
-                                  &a.m_out);
+        gemv_dispatch<NCOLS, MAP, HOIST>(a.w_out_type, a.w_out, yq, a.bo, ZV, N, it * (TH / 256) + tid / 256, tid % 256, 0,
+                                         &a.m_out);
     });
     mk_exit(a);
 }
 
 int g_grid[64][2][9] = {};
 
-template <int NCOLS, bool MAP>
+inline bool mk_hoist_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MK_HOIST");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+template <int NCOLS, bool MAP, bool HOIST = false>
 void launch_m(const MkGdnArgs& a, cudaStream_t s) {
     int dev = 0;
     cudaGetDevice(&dev);
@@ -704,7 +840,7 @@ void launch_m(const MkGdnArgs& a, cudaStream_t s) {
     if (g_grid_n == 0) {
         int cus = 0, per = 0;
         cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev);
-        (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, mk_gdn_kernel<NCOLS, MAP>, TH, 0);
+        (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, mk_gdn_kernel<NCOLS, MAP, HOIST>, TH, 0);
 #if defined(_WIN32)
         constexpr bool kWin = true;
 #else
@@ -713,13 +849,19 @@ void launch_m(const MkGdnArgs& a, cudaStream_t s) {
         const PersistentGridPlan plan = compute_safe_persistent_grid(cus, per > 0 ? per : 1, 0, kWin);
         g_grid_n = plan.safe_blocks > 0 ? plan.safe_blocks : 8;
     }
-    mk_gdn_kernel<NCOLS, MAP><<<a.grid > 0 ? a.grid : g_grid_n, TH, 0, s>>>(a);
+    mk_gdn_kernel<NCOLS, MAP, HOIST><<<a.grid > 0 ? a.grid : g_grid_n, TH, 0, s>>>(a);
 }
 
 template <int NCOLS>
 void launch(const MkGdnArgs& a, cudaStream_t s) {
-    if (a.m_qkv.pitch > 0 || a.m_z.pitch > 0 || a.m_out.pitch > 0) launch_m<NCOLS, true>(a, s);
-    else launch_m<NCOLS, false>(a, s);
+    const bool h = mk_hoist_on();
+    if (a.m_qkv.pitch > 0 || a.m_z.pitch > 0 || a.m_out.pitch > 0) {
+        if (h) launch_m<NCOLS, true, true>(a, s);
+        else launch_m<NCOLS, true, false>(a, s);
+    } else {
+        if (h) launch_m<NCOLS, false, true>(a, s);
+        else launch_m<NCOLS, false, false>(a, s);
+    }
 }
 
 #endif  // __HIP_PLATFORM_AMD__ && !STRATA_HIP_GFX906

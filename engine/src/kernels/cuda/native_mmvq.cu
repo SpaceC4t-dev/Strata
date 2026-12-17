@@ -3764,9 +3764,15 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    static const bool q80_dpp_opt = [] {
+        const char* v = std::getenv("STRATA_RDNA_Q80_DPP");
+        return v != nullptr && v[0] == '1';
+    }();
     if (strata::core::halo_q4_fast()) {
         if (ncols >= 8 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
         if (ncols >= 1 && ncols <= 7 && rdna_q80_dpp_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
+    } else if (q80_dpp_opt && ncols >= 1 && ncols <= 7) {
+        if (rdna_q80_dpp_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     }
 #endif
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors

@@ -323,12 +323,16 @@ private:
     bool q4_ = false, q4_head_ = false;
     uint8_t* dense4_ = nullptr;              ///< --mtp-q4: Q4_0 copies of the Q8_0 tensors
     std::vector<std::pair<std::string, uint64_t>> q4_off_;
+    uint8_t* hc_q8_ = nullptr;               ///< STRATA_MTP_HC_Q8=1: Q8_0 copies of blk.40 BF16 HC tensors
+    std::vector<std::pair<std::string, uint64_t>> hc_q8_off_;
     int dhead_type_ = -1;                    ///< the draft head subset's ggml type (the main head's, or Q4_0)
     std::string dvocab_path_;
     std::string vocab_file() const { return dvocab_path_.empty() ? rt_dir_ + "/draft_vocab.bin" : dvocab_path_; }
     /// a projection's weights for the draft layer's own pass: the Q4_0 copy under --mtp-q4, else the Q8_0 original
     const void* wq(const char* name, int& type) const;
+    const uint8_t* hc_q8(const char* name) const;
     bool make_q4_dense(const std::vector<uint8_t>& blob, std::string& err);
+    bool make_q8_hc(const std::vector<uint8_t>& blob, std::string& err);
     bool make_q4_head(std::string& err);
     void record_top2(int j);
     std::vector<int32_t> top2_, dvocab_host_;

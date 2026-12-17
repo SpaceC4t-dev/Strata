@@ -8943,9 +8943,21 @@ int main(int argc, char** argv) {
         }
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
         if (!o.mtp.empty()) {
-        mtp.set_hnorm_per_stream(o.mtp_hnorm_stream);   // --mtp-hnorm stream (opt-in), before any capture
-        mtp.set_q4(o.mtp_q4 == "all" || o.mtp_q4 == "proj", o.mtp_q4 == "all" || o.mtp_q4 == "head");   // before load
-        if (!o.mtp_draft_vocab.empty()) mtp.set_draft_vocab(o.mtp_draft_vocab);
+            if (o.mtp_q4.empty()) {
+                if (const char* e = std::getenv("STRATA_MTP_Q4"); e != nullptr && (std::strcmp(e, "all") == 0 || std::strcmp(e, "proj") == 0 || std::strcmp(e, "head") == 0))
+                    o.mtp_q4 = e;
+            }
+            if (!o.mtp_hnorm_stream) {
+                if (const char* e = std::getenv("STRATA_MTP_HNORM"); e != nullptr && std::strcmp(e, "stream") == 0)
+                    o.mtp_hnorm_stream = true;
+            }
+            mtp.set_hnorm_per_stream(o.mtp_hnorm_stream);   // --mtp-hnorm stream (opt-in), before any capture
+            mtp.set_q4(o.mtp_q4 == "all" || o.mtp_q4 == "proj", o.mtp_q4 == "all" || o.mtp_q4 == "head");   // before load
+            if (o.mtp_draft_vocab.empty()) {
+                if (const char* e = std::getenv("STRATA_MTP_DRAFT_VOCAB"); e != nullptr && *e != '\0')
+                    o.mtp_draft_vocab = e;
+            }
+            if (!o.mtp_draft_vocab.empty()) mtp.set_draft_vocab(o.mtp_draft_vocab);
         }
         // the draft layer is the canonical model's MTP head (512 experts) even when the target is pruned,
         // so it always sees the canonical geometry; `static` because MtpDrafter keeps a reference

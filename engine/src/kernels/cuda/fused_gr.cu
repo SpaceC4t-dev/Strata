@@ -7305,11 +7305,74 @@ __device__ __forceinline__ double dot8d(const uint4 w, const float* x) {
     }
     return acc;
 }
-template <int T, bool DP = false>
+__device__ __forceinline__ int sdot4_i32(uint32_t a, uint32_t b, int c) {
+#if defined(__HIPCC__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_sudot4(true, (int) a, true, (int) b, c, false);
+#else
+    return __builtin_amdgcn_sdot4((int) a, (int) b, c, false);
+#endif
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a((int) a, (int) b, c);
+#else
+    int acc = c;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        acc += (int) (int8_t) ((a >> (8 * i)) & 0xffu) * (int) (int8_t) ((b >> (8 * i)) & 0xffu);
+    return acc;
+#endif
+}
+__device__ __forceinline__ float max8_persist(float v) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false)));
+    return v;
+#else
+    v = fmaxf(v, shfl_xor_persist(v, 4));
+    v = fmaxf(v, shfl_xor_persist(v, 2));
+    v = fmaxf(v, shfl_xor_persist(v, 1));
+    return v;
+#endif
+}
+__device__ __forceinline__ float q8_dot8(uint32_t q0, uint32_t q1, float d, const float* x) {
+    float acc = 0.0f;
+    acc = fmaf((float) (int8_t) (q0 & 255u), x[0], acc);
+    acc = fmaf((float) (int8_t) ((q0 >> 8) & 255u), x[1], acc);
+    acc = fmaf((float) (int8_t) ((q0 >> 16) & 255u), x[2], acc);
+    acc = fmaf((float) (int8_t) (q0 >> 24), x[3], acc);
+    acc = fmaf((float) (int8_t) (q1 & 255u), x[4], acc);
+    acc = fmaf((float) (int8_t) ((q1 >> 8) & 255u), x[5], acc);
+    acc = fmaf((float) (int8_t) ((q1 >> 16) & 255u), x[6], acc);
+    acc = fmaf((float) (int8_t) (q1 >> 24), x[7], acc);
+    return d * acc;
+}
+__device__ __forceinline__ double q8_dot8d(uint32_t q0, uint32_t q1, float d, const float* x) {
+    double acc = 0.0;
+    acc += (double) (int8_t) (q0 & 255u) * (double) x[0];
+    acc += (double) (int8_t) ((q0 >> 8) & 255u) * (double) x[1];
+    acc += (double) (int8_t) ((q0 >> 16) & 255u) * (double) x[2];
+    acc += (double) (int8_t) (q0 >> 24) * (double) x[3];
+    acc += (double) (int8_t) (q1 & 255u) * (double) x[4];
+    acc += (double) (int8_t) ((q1 >> 8) & 255u) * (double) x[5];
+    acc += (double) (int8_t) ((q1 >> 16) & 255u) * (double) x[6];
+    acc += (double) (int8_t) (q1 >> 24) * (double) x[7];
+    return (double) d * acc;
+}
+template <int T, bool DP = false, bool Q8 = false>
 __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
     using A = typename std::conditional<DP, double, float>::type;
     __shared__ __align__(16) float xs[T][SL];
-    __shared__ __align__(16) float lo[T][LR];
+    __shared__ __align__(16) uint32_t xq[Q8 && !DP ? T : 1][Q8 && !DP ? (SL / 4) : 1];
+    __shared__ float xd[Q8 && !DP ? T : 1][Q8 && !DP ? (SL / 32) : 1];
+    __shared__ union {
+        __align__(16) float f[T][LR];
+        struct {
+            __align__(16) uint32_t q[T][LR / 4];
+            float d[T][LR / 32];
+        } q8;
+    } u_lo;
     __shared__ float s_rs[T][HC];
     __shared__ float g[T][HC][UPC];
     const int tid = threadIdx.x, lane = tid & 31, b = blockIdx.x;
@@ -7337,31 +7400,110 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
             const float ss = warp_sum(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w);   // warp k = token k
             if (lane == 0) f.ssp[k * NB + b] = ss;
         }
-        *reinterpret_cast<float4*>(&xs[k][o4 * 4]) = make_float4(r.x * gn.x, r.y * gn.y, r.z * gn.z, r.w * gn.w);
+        const float4 xv = make_float4(r.x * gn.x, r.y * gn.y, r.z * gn.z, r.w * gn.w);
+        *reinterpret_cast<float4*>(&xs[k][o4 * 4]) = xv;
+        if constexpr (Q8 && !DP) {
+            float amax = fmaxf(fmaxf(fabsf(xv.x), fabsf(xv.y)), fmaxf(fabsf(xv.z), fabsf(xv.w)));
+            amax = max8_persist(amax);
+            const float dd = amax / 127.0f;
+            const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
+            const int q0 = __float2int_rn(xv.x * id), q1 = __float2int_rn(xv.y * id);
+            const int q2 = __float2int_rn(xv.z * id), q3 = __float2int_rn(xv.w * id);
+            xq[k][o4] = (uint32_t) (q0 & 0xff) | ((uint32_t) (q1 & 0xff) << 8) |
+                        ((uint32_t) (q2 & 0xff) << 16) | ((uint32_t) (q3 & 0xff) << 24);
+            if ((o4 & 7) == 0) xd[k][o4 >> 3] = dd;
+        }
     }
     __syncthreads();
     const int hw = tid >> 4, hl = tid & 15;
-    const bool inj = a0.w_inject != nullptr;
+    const bool inj = Q8 ? (a0.q8_inject != nullptr || a0.w_inject != nullptr) : (a0.w_inject != nullptr);
     const int nrows = inj ? NR : LR;
+    if constexpr (Q8) {
+        static_assert(SL % 32 == 0, "persistent hc Q8 read: SL must be a multiple of 32");
+        const int q8_blk = (col0 >> 5) + (hl >> 2);
+        const int q8_sub = hl & 3;
+        const size_t row_q8_bytes = (size_t) (D / 32) * Q8B;
+        const bool inj_bf16 = inj && a0.q8_inject == nullptr;
 #pragma unroll 3
-    for (int r = hw; r < nrows; r += 16) {
-        const uint16_t* wrow = r < LR ? a0.w_down + (size_t) r * D : a0.w_inject + (size_t) (r - LR) * D;
-        const uint4 w = __ldg(reinterpret_cast<const uint4*>(wrow + col0) + hl);
-        A acc[T];
+        for (int r = hw; r < nrows; r += 16) {
+            A acc[T];
+            if (r >= LR && inj_bf16) {
+                const uint16_t* wrow = a0.w_inject + (size_t) (r - LR) * D;
+                const uint4 w = __ldg(reinterpret_cast<const uint4*>(wrow + col0) + hl);
 #pragma unroll
-        for (int k = 0; k < T; ++k) {
-            A v;
-            if constexpr (DP) v = dot8d(w, &xs[k][hl * 8]); else v = dot8(w, &xs[k][hl * 8]);
+                for (int k = 0; k < T; ++k) {
+                    if constexpr (DP) acc[k] = dot8d(w, &xs[k][hl * 8]);
+                    else acc[k] = dot8(w, &xs[k][hl * 8]);
+                }
+            } else if constexpr (DP) {
+                const uint8_t* wrow = r < LR ? a0.q8_down + (size_t) r * row_q8_bytes
+                                             : a0.q8_inject + (size_t) (r - LR) * row_q8_bytes;
+                const uint8_t* blk = wrow + (size_t) q8_blk * Q8B;
+                const float d = q8_half(q8_ld16(blk));
+                const uint8_t* qp = blk + 2 + q8_sub * 8;
+                const uint32_t q0 = q8_ld16(qp) | (q8_ld16(qp + 2) << 16);
+                const uint32_t q1 = q8_ld16(qp + 4) | (q8_ld16(qp + 6) << 16);
 #pragma unroll
-            for (int o = 8; o > 0; o >>= 1) v += shfl_xor_persist(v, o);
-            acc[k] = v;
-        }
+                for (int k = 0; k < T; ++k) acc[k] = q8_dot8d(q0, q1, d, &xs[k][hl * 8]);
+            } else {
+                const uint8_t* wrow = r < LR ? a0.q8_down + (size_t) r * row_q8_bytes
+                                             : a0.q8_inject + (size_t) (r - LR) * row_q8_bytes;
+                const uint8_t* blk = wrow + (size_t) q8_blk * Q8B;
+                float d;
+                uint32_t q0, q1;
+                if ((q8_blk & 1) == 0) {
+                    const uint32_t* p = reinterpret_cast<const uint32_t*>(blk);
+                    const uint32_t w0 = __ldg(p + q8_sub * 2);
+                    const uint32_t w1 = __ldg(p + q8_sub * 2 + 1);
+                    const uint32_t w2 = __ldg(p + q8_sub * 2 + 2);
+                    d = q8_half((q8_sub == 0 ? w0 : __ldg(p)) & 0xffffu);
+                    q0 = (w0 >> 16) | (w1 << 16);
+                    q1 = (w1 >> 16) | (w2 << 16);
+                } else {
+                    const uint32_t* p = reinterpret_cast<const uint32_t*>(blk - 2);
+                    d = q8_half(__ldg(p) >> 16);
+                    q0 = __ldg(p + 1 + q8_sub * 2);
+                    q1 = __ldg(p + 2 + q8_sub * 2);
+                }
 #pragma unroll
-        for (int k = 0; k < T; ++k)
-            if (hl == k) {
-                if constexpr (DP) f.partd[((size_t) k * NR + r) * NB + b] = acc[k];
-                else f.part[((size_t) k * NR + r) * NB + b] = (float) acc[k];
+                for (int k = 0; k < T; ++k) {
+                    const uint2 xa = *reinterpret_cast<const uint2*>(&xq[k][hl * 2]);
+                    const int isum = sdot4_i32(q0, xa.x, sdot4_i32(q1, xa.y, 0));
+                    acc[k] = (d * xd[k][hl >> 2]) * (float) isum;
+                }
             }
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                A v = acc[k];
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) v += shfl_xor_persist(v, o);
+                if (hl == k) {
+                    if constexpr (DP) f.partd[((size_t) k * NR + r) * NB + b] = v;
+                    else f.part[((size_t) k * NR + r) * NB + b] = (float) v;
+                }
+            }
+        }
+    } else {
+#pragma unroll 3
+        for (int r = hw; r < nrows; r += 16) {
+            const uint16_t* wrow = r < LR ? a0.w_down + (size_t) r * D : a0.w_inject + (size_t) (r - LR) * D;
+            const uint4 w = __ldg(reinterpret_cast<const uint4*>(wrow + col0) + hl);
+            A acc[T];
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                A v;
+                if constexpr (DP) v = dot8d(w, &xs[k][hl * 8]); else v = dot8(w, &xs[k][hl * 8]);
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) v += shfl_xor_persist(v, o);
+                acc[k] = v;
+            }
+#pragma unroll
+            for (int k = 0; k < T; ++k)
+                if (hl == k) {
+                    if constexpr (DP) f.partd[((size_t) k * NR + r) * NB + b] = acc[k];
+                    else f.part[((size_t) k * NR + r) * NB + b] = (float) acc[k];
+                }
+        }
     }
     if (!grid_sync(f.bar, f.timeout_ticks)) return;
     // (B) rs per stream (every block), then rows (k, r) = b + 80 j reduced to lo / inject by the blocks in turn
@@ -7412,9 +7554,26 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
         }
     }
     if (!grid_sync(f.bar, f.timeout_ticks)) return;
-    for (int idx = tid; idx < T * LR; idx += THREADS) {
-        const int k = idx / LR, r = idx - k * LR;
-        lo[k][r] = f.a[k].lo[r];
+    if constexpr (Q8 && !DP) {
+        static_assert((LR / 4) % 8 == 0, "persistent hc Q8 read: LR/4 must be a multiple of 8");
+        for (int idx = tid; idx < T * (LR / 4); idx += THREADS) {
+            const int k = idx / (LR / 4), o4 = idx - k * (LR / 4);
+            const float4 lv = *reinterpret_cast<const float4*>(f.a[k].lo + o4 * 4);
+            float amax = fmaxf(fmaxf(fabsf(lv.x), fabsf(lv.y)), fmaxf(fabsf(lv.z), fabsf(lv.w)));
+            amax = max8_persist(amax);
+            const float dd = amax / 127.0f;
+            const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
+            const int q0 = __float2int_rn(lv.x * id), q1 = __float2int_rn(lv.y * id);
+            const int q2 = __float2int_rn(lv.z * id), q3 = __float2int_rn(lv.w * id);
+            u_lo.q8.q[k][o4] = (uint32_t) (q0 & 0xff) | ((uint32_t) (q1 & 0xff) << 8) |
+                               ((uint32_t) (q2 & 0xff) << 16) | ((uint32_t) (q3 & 0xff) << 24);
+            if ((o4 & 7) == 0) u_lo.q8.d[k][o4 >> 3] = dd;
+        }
+    } else {
+        for (int idx = tid; idx < T * LR; idx += THREADS) {
+            const int k = idx / LR, r = idx - k * LR;
+            u_lo.f[k][r] = f.a[k].lo[r];
+        }
     }
     __syncthreads();
     // (C) the up projection, a thread pair per row (block b: columns 32 b .. 32 b + 31 of all four streams), then the
@@ -7422,26 +7581,88 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
     {
         const int d0 = b * UPC;
         const int ur = tid >> 1, uh = tid & 1, uc = ur / UPC, udd = ur - uc * UPC, ui = uc * N + d0 + udd;
-        // A thread pair splits the hc_lr row in halves of UPH chunks of 8: Flash-Next (hc_lr 320) 20 chunks read five a
-        // batch, as before; q4_lite (hc_lr 256) 16 chunks, four a batch (it read 20 chunks a half before: past the row).
-        constexpr int UPH = LR / 16, UPB = UPH % 5 == 0 ? 5 : 4;
-        static_assert(LR % 16 == 0 && UPH % UPB == 0, "persistent hc read: hc_lr must split into halves of whole batches");
-        const uint4* w4u = reinterpret_cast<const uint4*>(a0.w_up + (size_t) ui * LR) + uh * UPH;
         A v[T];
 #pragma unroll
         for (int k = 0; k < T; ++k) v[k] = 0;
+        if constexpr (Q8 && !DP) {
+            static_assert(LR % 64 == 0, "persistent hc Q8 read: hc_lr must be a multiple of 64");
+            constexpr int Q8_UP_HALFB = (LR / 2) / 32;
+            const uint8_t* wrow_q8 = a0.q8_up + (size_t) ui * (LR / 32) * Q8B + (size_t) uh * Q8_UP_HALFB * Q8B;
 #pragma unroll 1
-        for (int j0 = 0; j0 < UPH; j0 += UPB) {   // UPB chunks a batch (all of them at once costs registers)
-            uint4 w[UPB];
+            for (int jb = 0; jb < Q8_UP_HALFB; ++jb) {
+                const int jb_global = uh * Q8_UP_HALFB + jb;
+                const uint8_t* blk = wrow_q8 + (size_t) jb * Q8B;
+                float d;
+                uint32_t qw[8];
+                if ((jb_global & 1) == 0) {
+                    const uint32_t* p = reinterpret_cast<const uint32_t*>(blk);
+                    uint32_t pw[9];
 #pragma unroll
-            for (int q = 0; q < UPB; ++q) w[q] = __ldg(w4u + j0 + q);
+                    for (int j = 0; j < 9; ++j) pw[j] = __ldg(p + j);
+                    d = q8_half(pw[0] & 0xffffu);
 #pragma unroll
-            for (int q = 0; q < UPB; ++q)
+                    for (int j = 0; j < 8; ++j) qw[j] = (pw[j] >> 16) | (pw[j + 1] << 16);
+                } else {
+                    const uint32_t* p = reinterpret_cast<const uint32_t*>(blk - 2);
+                    d = q8_half(__ldg(p) >> 16);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) qw[j] = __ldg(p + 1 + j);
+                }
 #pragma unroll
                 for (int k = 0; k < T; ++k) {
-                    if constexpr (DP) v[k] += dot8d(w[q], &lo[k][uh * (LR / 2)] + (j0 + q) * 8);
-                    else v[k] += dot8(w[q], &lo[k][uh * (LR / 2)] + (j0 + q) * 8);
+                    const uint4 xa0 = *reinterpret_cast<const uint4*>(&u_lo.q8.q[k][jb_global * 8]);
+                    const uint4 xa1 = *reinterpret_cast<const uint4*>(&u_lo.q8.q[k][jb_global * 8 + 4]);
+                    int isum = 0;
+                    isum = sdot4_i32(qw[0], xa0.x, isum);
+                    isum = sdot4_i32(qw[1], xa0.y, isum);
+                    isum = sdot4_i32(qw[2], xa0.z, isum);
+                    isum = sdot4_i32(qw[3], xa0.w, isum);
+                    isum = sdot4_i32(qw[4], xa1.x, isum);
+                    isum = sdot4_i32(qw[5], xa1.y, isum);
+                    isum = sdot4_i32(qw[6], xa1.z, isum);
+                    isum = sdot4_i32(qw[7], xa1.w, isum);
+                    v[k] = fmaf(d * u_lo.q8.d[k][jb_global], (float) isum, v[k]);
                 }
+            }
+        } else if constexpr (Q8) {
+            static_assert(LR % 64 == 0, "persistent hc Q8 read: hc_lr must be a multiple of 64");
+            constexpr int Q8_UP_HALFB = (LR / 2) / 32;
+            const uint8_t* wrow_q8 = a0.q8_up + (size_t) ui * (LR / 32) * Q8B + (size_t) uh * Q8_UP_HALFB * Q8B;
+#pragma unroll 1
+            for (int jb = 0; jb < Q8_UP_HALFB; ++jb) {
+                const uint8_t* blk = wrow_q8 + (size_t) jb * Q8B;
+                const float d = q8_half(q8_ld16(blk));
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint8_t* qp = blk + 2 + q * 8;
+                    const uint32_t q0 = q8_ld16(qp) | (q8_ld16(qp + 2) << 16);
+                    const uint32_t q1 = q8_ld16(qp + 4) | (q8_ld16(qp + 6) << 16);
+#pragma unroll
+                    for (int k = 0; k < T; ++k) {
+                        const float* xp = &u_lo.f[k][uh * (LR / 2) + jb * 32 + q * 8];
+                        v[k] += q8_dot8d(q0, q1, d, xp);
+                    }
+                }
+            }
+        } else {
+            // A thread pair splits the hc_lr row in halves of UPH chunks of 8: Flash-Next (hc_lr 320) 20 chunks read five a
+            // batch, as before; q4_lite (hc_lr 256) 16 chunks, four a batch (it read 20 chunks a half before: past the row).
+            constexpr int UPH = LR / 16, UPB = UPH % 5 == 0 ? 5 : 4;
+            static_assert(LR % 16 == 0 && UPH % UPB == 0, "persistent hc read: hc_lr must split into halves of whole batches");
+            const uint4* w4u = reinterpret_cast<const uint4*>(a0.w_up + (size_t) ui * LR) + uh * UPH;
+#pragma unroll 1
+            for (int j0 = 0; j0 < UPH; j0 += UPB) {   // UPB chunks a batch (all of them at once costs registers)
+                uint4 w[UPB];
+#pragma unroll
+                for (int q = 0; q < UPB; ++q) w[q] = __ldg(w4u + j0 + q);
+#pragma unroll
+                for (int q = 0; q < UPB; ++q)
+#pragma unroll
+                    for (int k = 0; k < T; ++k) {
+                        if constexpr (DP) v[k] += dot8d(w[q], &u_lo.f[k][uh * (LR / 2)] + (j0 + q) * 8);
+                        else v[k] += dot8(w[q], &u_lo.f[k][uh * (LR / 2)] + (j0 + q) * 8);
+                    }
+            }
         }
         float acc[T];
 #pragma unroll
@@ -7461,12 +7682,26 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
         }
     }
     __syncthreads();
-    for (int idx = tid; idx < T * UPC; idx += THREADS) {
-        const int k = idx / UPC, col = idx - k * UPC;
+    static_assert(UPC == 32 && THREADS >= kFusedGrMaxT * UPC, "one warp per token for mixed + q8_1 tail");
+    const int warp = tid >> 5;
+    if (warp < T) {
         float s = 0.0f;
 #pragma unroll
-        for (int c = 0; c < HC; ++c) s += g[k][c][col];
-        f.a[k].mixed[b * UPC + col] = s / (float) HC;
+        for (int c = 0; c < HC; ++c) s += g[warp][c][lane];
+        const float xi = s / (float) HC;
+        f.a[warp].mixed[b * UPC + lane] = xi;
+        if (f.a[warp].q8_mixed != nullptr) {
+            float amax = fabsf(xi), sum = xi;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, shfl_xor_persist(amax, o));
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += shfl_xor_persist(sum, o);
+            const float d = q8_1_finite(q81_div(amax, 127.0f));
+            const int8_t q = q8_1_quant(xi, d, amax);
+            GrQ81* y = reinterpret_cast<GrQ81*>(f.a[warp].q8_mixed) + b;
+            y->qs[lane] = q;
+            if (lane == 0) y->ds = q8_1_ds(d, sum);
+        }
     }
 }
 struct DevState {
@@ -7480,17 +7715,17 @@ struct DevState {
 };
 DevState g_dev[64];
 using KFn = void (*)(PArgs);
-template <bool DP>
+template <bool DP, bool Q8>
 KFn kernel_t(int T) {
     switch (T) {
-        case 1: return persist_kernel<1, DP>;
-        case 2: return persist_kernel<2, DP>;
-        case 3: return persist_kernel<3, DP>;
-        case 4: return persist_kernel<4, DP>;
-        case 5: return persist_kernel<5, DP>;
-        case 6: return persist_kernel<6, DP>;
-        case 7: return persist_kernel<7, DP>;
-        case 8: return persist_kernel<8, DP>;
+        case 1: return persist_kernel<1, DP, Q8>;
+        case 2: return persist_kernel<2, DP, Q8>;
+        case 3: return persist_kernel<3, DP, Q8>;
+        case 4: return persist_kernel<4, DP, Q8>;
+        case 5: return persist_kernel<5, DP, Q8>;
+        case 6: return persist_kernel<6, DP, Q8>;
+        case 7: return persist_kernel<7, DP, Q8>;
+        case 8: return persist_kernel<8, DP, Q8>;
     }
     return nullptr;
 }
@@ -7498,7 +7733,10 @@ bool dp_on() {
     static const bool dp = [] { const char* v = std::getenv("STRATA_HC_PERSIST"); return v != nullptr && std::atoi(v) == 3; }();
     return dp;
 }
-KFn kernel_for(int T) { return dp_on() ? kernel_t<true>(T) : kernel_t<false>(T); }
+KFn kernel_for(int T, bool q8) {
+    if (dp_on()) return q8 ? kernel_t<true, true>(T) : kernel_t<true, false>(T);
+    return q8 ? kernel_t<false, true>(T) : kernel_t<false, false>(T);
+}
 // s_memrealtime runs at 100 MHz on RDNA: a barrier gives up after 2 s in a read (never in a working run; it only turns a
 // hang into a wrong read) and after 50 ms in the start-up check (where a timeout means "not resident here")
 #if defined(__CUDACC__)
@@ -7512,7 +7750,8 @@ void launch(const FusedGrArgs* a, int n_tok, const DevState& st, cudaStream_t s,
     PArgs f;
     for (int t = 0; t < n_tok; ++t) f.a[t] = a[t];
     f.part = st.part; f.ssp = st.ssp; f.bar = st.bar; f.partd = st.partd; f.sspd = st.sspd; f.timeout_ticks = ticks;
-    kernel_for(n_tok)<<<NB, THREADS, 0, s>>>(f);
+    const bool q8 = a[0].q8_down != nullptr && a[0].q8_up != nullptr;
+    kernel_for(n_tok, q8)<<<NB, THREADS, 0, s>>>(f);
 }
 bool env_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_HC_PERSIST"); return v != nullptr && std::atoi(v) != 0; }();
@@ -7593,16 +7832,24 @@ void fused_gr_persist_init() {
     cudaMemcpy(dwd, wd.data(), wd.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dwu, wu.data(), wu.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dwi, wi.data(), wi.size() * 2, cudaMemcpyHostToDevice);
+    const size_t q8_wd_bytes = (size_t) LR * (D / 32) * Q8B;
+    const size_t q8_wu_bytes = (size_t) D * (LR / 32) * Q8B;
+    uint8_t *dq8d = nullptr, *dq8u = nullptr;
+    cudaMalloc((void**) &dq8d, q8_wd_bytes);
+    cudaMalloc((void**) &dq8u, q8_wu_bytes);
+    fused_gr_quantize_q8_0(dwd, dq8d, (int64_t) LR * (D / 32), nullptr);
+    fused_gr_quantize_q8_0(dwu, dq8u, (int64_t) D * (LR / 32), nullptr);
     double worst = 0.0;
     int bad_t = 0, timeouts = 0;
     // 0: the read agrees with the default read; 1: a barrier timed out (not resident); 2: wrong or a device error
-    auto check = [&](int T) -> int {
+    auto check = [&](int T, bool q8) -> int {
         FusedGrArgs a[kFusedGrMaxT];
         for (int t = 0; t < T; ++t) {
             a[t] = FusedGrArgs{};
             a[t].R = dR + (size_t) t * D; a[t].R_out = dR + (size_t) t * D; a[t].apply = true;
             a[t].bo_prev = dbo + (size_t) t * N; a[t].inj_prev = dinj + (size_t) t * HC;
             a[t].w_norm = dwn; a[t].w_down = dwd; a[t].w_up = dwu; a[t].w_inject = dwi; a[t].eps = 1e-6f;
+            if (q8) { a[t].q8_down = dq8d; a[t].q8_up = dq8u; }
             a[t].lo = dlo + (size_t) t * LR; a[t].rs = drs + (size_t) t * HC;
             a[t].inject_out = dio + (size_t) t * HC; a[t].mixed = dmix + (size_t) t * N;
         }
@@ -7638,15 +7885,24 @@ void fused_gr_persist_init() {
         }
         const double rel = md / (mref > 0 ? mref : 1.0);
         worst = std::fmax(worst, rel);
-        return finite && rel < 1e-4 ? 0 : 2;
+        return finite && rel < (q8 ? 2e-2 : 1e-4) ? 0 : 2;
     };
     int max_t = 0;
     for (int T = 1; T <= kFusedGrMaxT && ok; ++T) {
-        const int r = check(T);
+        const int r = check(T, false);
         if (r == 1) ++timeouts; else if (r == 2) { bad_t = T; ok = false; }
         if (r != 0) break;
         max_t = T;
     }
+    int max_t_q8 = 0;
+    for (int T = 1; T <= max_t && ok; ++T) {
+        const int r = check(T, true);
+        if (r == 1) ++timeouts; else if (r == 2) { bad_t = T; ok = false; }
+        if (r != 0) break;
+        max_t_q8 = T;
+    }
+    if (ok) max_t = max_t_q8;
+    cudaFree(dq8d); cudaFree(dq8u);
     cudaFree(dR); cudaFree(dbo); cudaFree(dinj); cudaFree(dwn); cudaFree(dxn); cudaFree(dlo); cudaFree(drs);
     cudaFree(dio); cudaFree(dmix); cudaFree(dwd); cudaFree(dwu); cudaFree(dwi);
     cudaMemset(st.bar, 0, 64 * sizeof(unsigned));
@@ -7676,10 +7932,8 @@ bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream) {
     if (dev < 0 || dev >= 64) return false;
     const hcp::DevState& st = hcp::g_dev[dev];
     if (n_tok > st.max_t) return false;
-    if (a[0].q8_down != nullptr || a[0].q8_up != nullptr) return false;    // STRATA_HC_Q8: the default read
+    if ((a[0].q8_down != nullptr) != (a[0].q8_up != nullptr)) return false;
     if (a[0].s_down != nullptr || a[0].s_up != nullptr) return false;      // #5560 STRATA_HC_REQ8: int8 rows + scales, the default read (it knows them)
-    for (int t = 0; t < n_tok; ++t)
-        if (a[t].q8_mixed != nullptr) return false;                         // STRATA_QFUSE: the default read
     hcp::launch(a, n_tok, st, (cudaStream_t) stream, hcp::kTicksRun);
     return true;
 }

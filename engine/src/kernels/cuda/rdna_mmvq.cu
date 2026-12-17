@@ -533,8 +533,16 @@ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n
     return true;
 }
 
+bool rdna_q80_dpp_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_RDNA_Q80_DPP");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
 bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
-    if (!rdna_q6k_enabled() || ncols < 1 || ncols > 7 || (n_in % 32) != 0 || n_out <= 0) return false;
+    if ((!rdna_q6k_enabled() && !rdna_q80_dpp_env()) || ncols < 1 || ncols > 7 || (n_in % 32) != 0 || n_out <= 0) return false;
     const auto* wb = static_cast<const Q80*>(w);
     const auto* x = static_cast<const Q81*>(xq);
     const unsigned blocks = (unsigned) ((n_out + 7) / 8);

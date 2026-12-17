@@ -1607,7 +1607,7 @@ bool multi_block_head_ops() {
         const char* v = std::getenv("STRATA_MULTI_BLOCK_ARGMAX");
         return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
-    if (env == 0) return false;
+    if (env >= 0) return env != 0;
 #if defined(__HIPCC__)
     static int arch[64] = {};   // 0 unknown, 1 gfx12 (RDNA4: the only HIP target #3264 was run on), 2 other
     int dev = 0;
@@ -1631,7 +1631,7 @@ bool argmax_rows_wanted() {
         const char* v = std::getenv("STRATA_ARGMAX_ROWS");
         return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
-    if (env >= 0) return env != 0 && multi_block_head_ops();
+    if (env >= 0) return env != 0;
 #if defined(__HIPCC__)
     static int arch[64] = {};   // 0 unknown, 1 gfx12 (RDNA4), 2 other
     int dev = 0;
@@ -3234,14 +3234,13 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     }
     check("resident_plan");
 }
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
-#if !defined(__HIPCC__)
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_HIP_GFX906)
 namespace {
 constexpr int kMtpPickBlocks = 32;
 constexpr int kMtpPickThreads = 256;
 constexpr int kMtpPickCtas = 8;
 constexpr int kMtpPickClusterThreads = 1024;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define STRATA_MTP_PICK_CLUSTER 1
 #else
 #define STRATA_MTP_PICK_CLUSTER 0
@@ -3486,6 +3485,7 @@ __global__ void mtp_greedy_select_prob_kernel(const float* __restrict__ logits, 
                        m_out, j, m_prob, si[0], ss[0], t, kMtpPickThreads);
 }
 
+#if !defined(__HIPCC__)
 bool mtp_pick_cluster_ok(cudaStream_t stream, cudaLaunchConfig_t& cfg, cudaLaunchAttribute (&at)[1]) {
     static std::atomic<int> ok[64]{};
     int dev = 0;
@@ -3517,6 +3517,7 @@ bool mtp_pick_cluster_ok(cudaStream_t stream, cudaLaunchConfig_t& cfg, cudaLaunc
     }
     return cur == 1;
 }
+#endif
 }  // namespace
 
 void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvocab,
@@ -3526,6 +3527,7 @@ void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvo
                             void* scratch, void* stream) {
     if (n_vocab <= 0 || logits == nullptr || scratch == nullptr) return;
     cudaStream_t s = (cudaStream_t) stream;
+#if !defined(__HIPCC__)
     cudaLaunchConfig_t cfg{};
     cudaLaunchAttribute at[1];
     if (mtp_pick_cluster_ok(s, cfg, at)) {
@@ -3538,18 +3540,28 @@ void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvo
         }
         return;
     }
+#endif
     mtp_greedy_select_prob_kernel<<<kMtpPickBlocks, kMtpPickThreads, 0, s>>>(
         logits, n_vocab, dvocab, R_src, R_stride, row_dev, R_dst, out_ids, out_probs,
         tok_dst, m_out, j, m_prob, (MtpPickScratch*) scratch);
     check("mtp_greedy_select_prob");
 }
-#else
+#elif defined(STRATA_Q4_OPT)
 void mtp_greedy_select_prob(const float*, int, const int32_t*, const float*, int64_t, const int32_t*,
                             float*, int32_t*, float*, int32_t*, int32_t*, int, float*, void*, void*) {}
 #endif
 
+#if defined(STRATA_Q4_OPT) && (!defined(__HIPCC__) || !defined(STRATA_HIP_GFX906))
+
 bool route_and_plan_256x8_supported() {
     if (!strata::core::q4_opt_enabled()) return false;
+#if defined(__HIPCC__)
+    static const bool hip_on = [] {
+        const char* v = std::getenv("STRATA_HIP_ROUTE_PLAN");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    if (!hip_on) return false;
+#endif
     int dev = 0, major = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
 #if defined(__HIPCC__)
@@ -3595,8 +3607,6 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
     check("route_and_plan_256x8");
 }
 #elif defined(STRATA_Q4_OPT)   // gfx906 (wave64): the two-launch path
-void mtp_greedy_select_prob(const float*, int, const int32_t*, const float*, int64_t, const int32_t*,
-                            float*, int32_t*, float*, int32_t*, int32_t*, int, float*, void*, void*) {}
 bool route_and_plan_256x8_supported() { return false; }
 void route_and_plan_256x8(const float*, int32_t*, float*, int, const int32_t*, const uint8_t*, const unsigned long long*, long long,
                           int32_t*, long long, void*, uint32_t*) {}
