@@ -1404,3 +1404,5 @@ Added `STRATA_EXP_MODE=9` in [iq_kernels.cu](engine/src/kernels/cuda/iq_kernels.
    - `STRATA_IQ_STAGE_GRID_MMVQ=1` (86.2 tok/s alone over `HC_PERSIST`)
    - `STRATA_MEGAKERNEL=1` (86.0 tok/s alone over `HC_PERSIST`)
    - `STRATA_FUSE_HITS=1` (85.4 tok/s), `STRATA_FUSE_CONVAB=1` (85.3 tok/s), `STRATA_VERIFY_QDEDUP=1` (83.9 tok/s alone, 87.4 tok/s combined with `FUSE_CONVAB` + `FUSE_HITS`).
+- `STRATA_HEAD_MIX_MULTI=1` + `STRATA_FUSE_WAIT=1` on top of the stacked profile (`ab_head_wait`): prompt 8K `2648 tok/s`,
+  decode `88.4 tok/s` (`83, 101, 78, 86, 91, 106, 80, 91`; +0.4 tok/s over `ab_stacked`, within noise, not added to profile).
