@@ -1370,8 +1370,8 @@ Binary: `build-q4lite-hc2/strata` (clean `main`), model: Swift IQ3_S.
 ## `STRATA_MEGAKERNEL=1` extended to `Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS` (2026-12-17): within noise, kept opt-in
 
 `Swift-GSQ-RCO-IQ3_S` uses `Q4_K`, `Q5_K`, `Q6_K`, and `IQ4_XS` (not `Q8_0`) on GDN projections (`attn_qkv`, `attn_gate`,
-`ssm_out`). Extended [megakernel_gdn.cu](engine/src/kernels/cuda/megakernel_gdn.cu), [megakernel.hpp](engine/include/strata/kernels/megakernel.hpp),
-and [verify.cpp](engine/src/core/verify.cpp) to accept types `8, 12, 13, 14, 23` under `STRATA_MEGAKERNEL=1` (off by default).
+`ssm_out`). Extended [megakernel_gdn.cu](../engine/src/kernels/cuda/megakernel_gdn.cu), [megakernel.hpp](../engine/include/strata/kernels/megakernel.hpp),
+and [verify.cpp](../engine/src/core/verify.cpp) to accept types `8, 12, 13, 14, 23` under `STRATA_MEGAKERNEL=1` (off by default).
 
 - Runs cleanly on all 30 GDN layers of Swift IQ3_S (0 timeouts, 0 stalls).
 - `quick.py` A/B on `build-q4lite-hc2/strata` with `STRATA_HC_PERSIST=1`:
@@ -1381,8 +1381,8 @@ and [verify.cpp](engine/src/core/verify.cpp) to accept types `8, 12, 13, 14, 23`
 
 ## Hybrid `STRATA_EXP_MODE=9` and stacked decode switches (2026-12-17): 81.5 -> 88.0 tok/s (+8.0%)
 
-Added `STRATA_EXP_MODE=9` in [iq_kernels.cu](engine/src/kernels/cuda/iq_kernels.cu) (and geometry auto-size in
-[native_expert_bench.cpp](engine/src/kernels/native_expert_bench.cpp)): uses `mode 8` (`native_down_lds_kernel`) for all
+Added `STRATA_EXP_MODE=9` in [iq_kernels.cu](../engine/src/kernels/cuda/iq_kernels.cu) (and geometry auto-size in
+[native_expert_bench.cpp](../engine/src/kernels/native_expert_bench.cpp)): uses `mode 8` (`native_down_lds_kernel`) for all
 `down` projections and `mode 8` (`native_gu_fused_kernel`) for `gate/up` at `cap_groups <= 10` (`T=1`), keeping `mode 0`
 `gate/up` at `cap_groups > 10` (`T >= 2`).
 
