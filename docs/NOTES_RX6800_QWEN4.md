@@ -1423,3 +1423,13 @@ No hardware PDL on RDNA2, so cross-layer fusion must use `grid_sync` (`s_memreal
    (or `out_proj + hc1` first). Main constraint on 16 GB VRAM: 7% CPU/PCIe misses (`waitA/waitB/waitCPU`) cannot sit inside
    a long `grid_sync` spin, so the CPU pool would stay outside or only the GPU-resident prefix would be fused. Realistic
    ceiling ~115–140 tok/s, multi-week work.
+
+## Switched to `Swift IQ3_XXS` (2026-12-17): 100% experts in VRAM, 93.2 tok/s decode
+
+Downloaded `ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF` (`IQ3_XXS` shards 1 and 2) to `/mnt/nvme/gguf/` (replacing the
+`IQ3_S` PLE copy on NVMe; `IQ3_S` remains in `~/gguf/`), prepared `trunk40-Swift-GSQ-RCO-IQ3_XXS.gguf` and pack
+`swift-iq3_xxs`, and switched `swift-iq3_s-128k.json` (backup `.before-xxs`):
+
+- All **10,240 / 10,240** experts fit in VRAM (`840 MiB` free after load, `775–781 MiB` after window graphs).
+- `quick.py` (`ab_swift_xxs`, with the `ab_stacked` switches): prompt 8K `2576 tok/s` (`2185, 2679, 2576`), decode
+  **`93.2 tok/s`** (`89, 114, 93, 91, 94, 116, 95, 93`, vs `88.0 tok/s` on `Swift IQ3_S`).
