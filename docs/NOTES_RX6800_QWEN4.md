@@ -1478,3 +1478,11 @@ With `Swift IQ3_XXS`, `ar_on() == true` eliminates all per-layer host doorbells 
   - `STRATA_HC_ROUTER_FUSE=0` (baseline): `q1 82.3 tok/s` (`GDN plan+bell 1.91 ms`, `QSA plan+bell 0.64 ms`), `q2 104.0 tok/s` (`GDN plan+bell 1.97 ms`, `QSA plan+bell 0.66 ms`).
   - `STRATA_HC_ROUTER_FUSE=1` (fused): `q1 82.1 tok/s` (`GDN plan+bell 1.91 ms`, `QSA plan+bell 0.64 ms`), `q2 103.9 tok/s` (`GDN plan+bell 1.97 ms`, `QSA plan+bell 0.66 ms`), greedy `strata --max-new 256` token-for-token identical.
   - **Takeaway:** inside a captured `hipGraph`, kernel boundaries already cost only ~`2.5 us` (`conv/ab/z/rec/out-proj` are `0.08 ms` each across 30 layers), and `mixed_` (`16-40 KB`) is hot in RDNA2 L2/Infinity Cache. Adding two `grid_sync` barriers inside `persist_kernel` and reducing router GEMV parallelism (`257 -> 64` CTAs) cancels out the saved graph nodes (`0.00 ms` net gain). Reverted to keep the codebase clean. Further decode gains on RX 6800 require reducing VRAM bandwidth (e.g., `HC` `640 MB/window` BF16 -> Q8_0, or `MoE` / `GDN` / `Head` weight streaming), not merging small-activation kernels via `grid_sync`.
+- **Measured `STRATA_EXP_MODE=9` tuning for `Swift IQ3_XXS` (`iq_kernels.cu`, bitwise equal):**
+  1. Skip `fused_gu` (`mode 8`) for `iq2_s` (`L.gu_type == 22`) at `cap_groups <= 10` (`T=1`), keeping `mode 0` `gu`: `layer 8` & `layer 10` (`iq2_s/iq3_xxs`, `G=8, T=1`) `59.2 -> 52.5 us` (`-11.3%`, bitwise equal).
+  2. Specialize `native_down_lds_kernel` with `MAX_NTC = 2` (`STRATA_DOWN_NTC2=1` default for `em0 == 9 && cap_entries <= 32` on formats `16, 17, 18, 21, 22`) to avoid `NTC = 3..4` VGPR pressure / occupancy drop on `T = 2..3`:
+     - `native_expert_bench` (`G=8, T=2`, `down`): `iq3_s` `29.7 -> 19.1 us` (`-35.7%`), `iq2_xxs` `17.8 -> 16.2 us` (`-9.0%`), `iq2_xs` `29.3 -> 18.1 us` (`-38.2%`), `iq2_s` `29.5 -> 18.3 us` (`-38.0%`), `iq3_xxs` `29.2 -> 18.3 us` (`-37.3%`), all `bitwise equal`.
+     - End-to-end `decode_prof.py` (`STRATA_VERIFY_PROFILE=1`):
+       - `warmup`: `83.2 -> 84.4 tok/s` (`18.05 ms/window`)
+       - `q1`: `82.2 -> 83.2 tok/s` (`VRAM hits` `2.57+0.91 = 3.48 -> 2.39+0.85 = 3.24 ms`, total GPU `16.52 -> 16.29 ms/window`)
+       - `q2`: `103.9 -> 105.5 tok/s` (`VRAM hits` `3.03+1.10 = 4.13 -> 2.83+1.03 = 3.86 ms`, `-0.27 ms/window` / `-6.5%`, total GPU `18.00 -> 17.73 ms/window`).

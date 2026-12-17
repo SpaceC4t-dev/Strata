@@ -6671,7 +6671,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
-template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false, bool HALO_SUB512 = false>   // HALO_SUB512: the Strix Halo fast form (STRATA_HALO_Q4) also takes the sub16 rows for 32 / 64 items (a template flag, so no launch of another card changes); NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
+template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false, bool HALO_SUB512 = false, int MAX_NTC = 4>   // HALO_SUB512: the Strix Halo fast form (STRATA_HALO_Q4) also takes the sub16 rows for 32 / 64 items (a template flag, so no launch of another card changes); NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
 __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
@@ -6726,8 +6726,9 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                                      (NV16_SUB8 && TD == 40 && n_items == 16));
     const bool use_sub16 = NT == 256 && kCanSub16 && !use_sub8 &&
                            (n_items == 80 || n_items == 16 || n_items == 48 || (HALO_SUB512 && (n_items == 32 || n_items == 64)));
-    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
-        const int cn = min(LDS_NT, e1 - c0);
+    constexpr int kChunk = MAX_NTC < LDS_NT ? MAX_NTC : LDS_NT;
+    for (int c0 = e0; c0 < e1; c0 += kChunk) {
+        const int cn = min(kChunk, e1 - c0);
         __syncthreads();
         {
             const int* src = (const int*) (hq + (size_t) c0 * hb);   // the chunk's entries are contiguous
@@ -6812,11 +6813,18 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                         }
                     }
                 };
-                switch (cn) {
-                    case 1: pass8(std::integral_constant<int, 1>{}); break;
-                    case 2: pass8(std::integral_constant<int, 2>{}); break;
-                    case 3: pass8(std::integral_constant<int, 3>{}); break;
-                    default: pass8(std::integral_constant<int, 4>{}); break;
+                if constexpr (MAX_NTC == 1) {
+                    pass8(std::integral_constant<int, 1>{});
+                } else if constexpr (MAX_NTC == 2) {
+                    if (cn == 1) pass8(std::integral_constant<int, 1>{});
+                    else pass8(std::integral_constant<int, 2>{});
+                } else {
+                    switch (cn) {
+                        case 1: pass8(std::integral_constant<int, 1>{}); break;
+                        case 2: pass8(std::integral_constant<int, 2>{}); break;
+                        case 3: pass8(std::integral_constant<int, 3>{}); break;
+                        default: pass8(std::integral_constant<int, 4>{}); break;
+                    }
                 }
             }
             continue;
@@ -6870,11 +6878,18 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                         }
                     }
                 };
-                switch (cn) {
-                    case 1: pass16(std::integral_constant<int, 1>{}); break;
-                    case 2: pass16(std::integral_constant<int, 2>{}); break;
-                    case 3: pass16(std::integral_constant<int, 3>{}); break;
-                    default: pass16(std::integral_constant<int, 4>{}); break;
+                if constexpr (MAX_NTC == 1) {
+                    pass16(std::integral_constant<int, 1>{});
+                } else if constexpr (MAX_NTC == 2) {
+                    if (cn == 1) pass16(std::integral_constant<int, 1>{});
+                    else pass16(std::integral_constant<int, 2>{});
+                } else {
+                    switch (cn) {
+                        case 1: pass16(std::integral_constant<int, 1>{}); break;
+                        case 2: pass16(std::integral_constant<int, 2>{}); break;
+                        case 3: pass16(std::integral_constant<int, 3>{}); break;
+                        default: pass16(std::integral_constant<int, 4>{}); break;
+                    }
                 }
             }
             continue;
@@ -6921,11 +6936,18 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                     }
                 }
             };
-            switch (cn) {
-                case 1: pass(std::integral_constant<int, 1>{}); break;
-                case 2: pass(std::integral_constant<int, 2>{}); break;
-                case 3: pass(std::integral_constant<int, 3>{}); break;
-                default: pass(std::integral_constant<int, 4>{}); break;
+            if constexpr (MAX_NTC == 1) {
+                pass(std::integral_constant<int, 1>{});
+            } else if constexpr (MAX_NTC == 2) {
+                if (cn == 1) pass(std::integral_constant<int, 1>{});
+                else pass(std::integral_constant<int, 2>{});
+            } else {
+                switch (cn) {
+                    case 1: pass(std::integral_constant<int, 1>{}); break;
+                    case 2: pass(std::integral_constant<int, 2>{}); break;
+                    case 3: pass(std::integral_constant<int, 3>{}); break;
+                    default: pass(std::integral_constant<int, 4>{}); break;
+                }
             }
         }
     }
@@ -8062,6 +8084,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             }
         } else {
         const int halo_sub512 = strata::core::halo_q4_fast() ? 1 : 0;
+        static const bool down_ntc2 = [] { const char* v = std::getenv("STRATA_DOWN_NTC2"); return v == nullptr || v[0] == '\0' || std::atoi(v) != 0; }();
+        const bool use_ntc2 = down_ntc2 && em0 == 9 && cap_entries <= 32;
+        const size_t sh2 = (size_t) 2 * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+#define STRATA_DOWN_LDS_NTC2(T) launch_pdl(native_down_lds_kernel<T, 256, false, false, false, 2>, gl, dim3(256), sh2, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
         switch (L.d_type) {
             case 8:  if (halo_sub512) STRATA_DOWN_LDS_PDL_H(8); else STRATA_DOWN_LDS_PDL(8); break;
             case 10: STRATA_DOWN_LDS_PDL(10); break;
@@ -8071,12 +8097,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
             case 14: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(14); else STRATA_DOWN_LDS_PDL(14); break;
 #endif
-            case 16: STRATA_DOWN_LDS_PDL(16); break;
-            case 17: STRATA_DOWN_LDS_PDL(17); break;
-            case 18: STRATA_DOWN_LDS_PDL(18); break;
+            case 16: if (use_ntc2) STRATA_DOWN_LDS_NTC2(16); else STRATA_DOWN_LDS_PDL(16); break;
+            case 17: if (use_ntc2) STRATA_DOWN_LDS_NTC2(17); else STRATA_DOWN_LDS_PDL(17); break;
+            case 18: if (use_ntc2) STRATA_DOWN_LDS_NTC2(18); else STRATA_DOWN_LDS_PDL(18); break;
             case 20: STRATA_DOWN_LDS_PDL(20); break;
-            case 21: STRATA_DOWN_LDS_PDL(21); break;
-            case 22: STRATA_DOWN_LDS_PDL(22); break;
+            case 21: if (use_ntc2) STRATA_DOWN_LDS_NTC2(21); else STRATA_DOWN_LDS_PDL(21); break;
+            case 22: if (use_ntc2) STRATA_DOWN_LDS_NTC2(22); else STRATA_DOWN_LDS_PDL(22); break;
             case 23: STRATA_DOWN_LDS_PDL(23); break;
             case 40: {
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
@@ -8091,6 +8117,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             default: STRATA_DOWN_LDS_PDL(42); break;
         }
         }
+#undef STRATA_DOWN_LDS_NTC2
 #undef STRATA_DOWN_LDS_PDL_512
 #undef STRATA_DOWN_LDS_PDL_H
 #undef STRATA_DOWN_LDS_PDL
