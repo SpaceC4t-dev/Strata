@@ -1410,3 +1410,16 @@ Added `STRATA_EXP_MODE=9` in [iq_kernels.cu](engine/src/kernels/cuda/iq_kernels.
   `+ STRATA_SIDE_MIXER=2 + STRATA_GRAPH_PRIO=1` (`ab_sh_side`): `2640 tok/s` / `85.3 tok/s` (-2.7 tok/s, worse). Neither kept.
 - `use_sub8` for `IQ3_S` `down` (`n_items == 16`) in `native_down_lds_kernel`: `31.2 -> 29.5 us` at `G=10, T=1` in
   `native_expert_bench`, but differed from `mode 0` (`7524/20480` outputs, `worst rel 2.51e-04`); reverted.
+
+## Cross-layer megakernel ideas for RX 6800 (2026-12-17, design notes only)
+
+No hardware PDL on RDNA2, so cross-layer fusion must use `grid_sync` (`s_memrealtime` timeout, as in `HC_PERSIST` /
+`megakernel_gdn`):
+
+1. **Medium scope — fuse `moe_combine` (layer `l`) + `hc0` (layer `l+1`):** `persist_kernel` reads `parts_`, `shared_`,
+   `w_` directly into `R_out` + `norm` + `down` + `up`, skipping the `bo_` write/read. Ceiling ~1.5–2.5% (`copy+combine`
+   is `0.53 ms/window`); complicated by the ~7% CPU/PCIe expert misses on `Swift IQ3_S`.
+2. **Large scope — persistent sublayer megakernel:** keep a 30-CU persistent grid across `GDN/QSA -> hc1 -> router -> MoE`
+   (or `out_proj + hc1` first). Main constraint on 16 GB VRAM: 7% CPU/PCIe misses (`waitA/waitB/waitCPU`) cannot sit inside
+   a long `grid_sync` spin, so the CPU pool would stay outside or only the GPU-resident prefix would be fused. Realistic
+   ceiling ~115–140 tok/s, multi-week work.
