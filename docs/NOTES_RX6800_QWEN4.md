@@ -1406,3 +1406,7 @@ Added `STRATA_EXP_MODE=9` in [iq_kernels.cu](engine/src/kernels/cuda/iq_kernels.
    - `STRATA_FUSE_HITS=1` (85.4 tok/s), `STRATA_FUSE_CONVAB=1` (85.3 tok/s), `STRATA_VERIFY_QDEDUP=1` (83.9 tok/s alone, 87.4 tok/s combined with `FUSE_CONVAB` + `FUSE_HITS`).
 - `STRATA_HEAD_MIX_MULTI=1` + `STRATA_FUSE_WAIT=1` on top of the stacked profile (`ab_head_wait`): prompt 8K `2648 tok/s`,
   decode `88.4 tok/s` (`83, 101, 78, 86, 91, 106, 80, 91`; +0.4 tok/s over `ab_stacked`, within noise, not added to profile).
+- `STRATA_SH_STREAM=1` (`ab_sh_stream`): prompt 8K `2597 tok/s`, decode `88.3 tok/s` (neutral, +0.3 tok/s);
+  `+ STRATA_SIDE_MIXER=2 + STRATA_GRAPH_PRIO=1` (`ab_sh_side`): `2640 tok/s` / `85.3 tok/s` (-2.7 tok/s, worse). Neither kept.
+- `use_sub8` for `IQ3_S` `down` (`n_items == 16`) in `native_down_lds_kernel`: `31.2 -> 29.5 us` at `G=10, T=1` in
+  `native_expert_bench`, but differed from `mode 0` (`7524/20480` outputs, `worst rel 2.51e-04`); reverted.
