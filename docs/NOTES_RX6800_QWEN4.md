@@ -1433,3 +1433,5 @@ Downloaded `ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF` (`IQ3_XXS` shards 1 and 2) 
 - All **10,240 / 10,240** experts fit in VRAM (`840 MiB` free after load, `775–781 MiB` after window graphs).
 - `quick.py` (`ab_swift_xxs`, with the `ab_stacked` switches): prompt 8K `2576 tok/s` (`2185, 2679, 2576`), decode
   **`93.2 tok/s`** (`89, 114, 93, 91, 94, 116, 95, 93`, vs `88.0 tok/s` on `Swift IQ3_S`).
+- **`STRATA_LFUSE=1` enabled on `Swift IQ3_XXS`** (requires 100% VRAM residency `ar_on()`; backup `.before-lfuse`):
+  `quick.py` (`ab_xxs_lfuse`): prompt 8K `2669 tok/s` (`2645, 2692, 2669`), decode **`96.3 tok/s`** (**+3.3%**, `95, 113, 97, 96, 96, 118, 97, 95`).
