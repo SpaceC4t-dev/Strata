@@ -7796,7 +7796,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
 #endif
 #if STRATA_EXP_LAYOUTS
-    const bool fused_gu = w64_tc_gu_done || (!nib_layout(L) && L.had_block == 0 && (em0 == 8 || (em0 == 9 && cap_groups <= 10)) && L.n_embd <= 4096 &&
+    const bool fused_gu = w64_tc_gu_done || (!nib_layout(L) && L.had_block == 0 && (em0 == 8 || (em0 == 9 && cap_groups <= 10 && L.gu_type != 22)) && L.n_embd <= 4096 &&
                           ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 19 || L.gu_type == 20 ||
                            L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42 ||
                            L.gu_type == 8 || L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 ||
