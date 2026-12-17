@@ -1378,3 +1378,29 @@ and [verify.cpp](engine/src/core/verify.cpp) to accept types `8, 12, 13, 14, 23`
   - Without `STRATA_MEGAKERNEL` (`ab_hc_persist`): prompt 8K `2658 tok/s`, decode `85.2 tok/s` (`82, 97, 77, 84, 90, 100, 77, 86`).
   - With `STRATA_MEGAKERNEL=1` (`ab_mk_gdn`): prompt 8K `2598 tok/s`, decode `86.0 tok/s` (`81, 100, 79, 87, 85, 102, 84, 88`).
 - Gain (~+0.8 tok/s) is within run-to-run noise, so `STRATA_MEGAKERNEL=1` stays off in `swift-iq3_s-128k.json` and opt-in in the code.
+
+## Hybrid `STRATA_EXP_MODE=9` and stacked decode switches (2026-12-17): 81.5 -> 88.0 tok/s (+8.0%)
+
+Added `STRATA_EXP_MODE=9` in [iq_kernels.cu](engine/src/kernels/cuda/iq_kernels.cu) (and geometry auto-size in
+[native_expert_bench.cpp](engine/src/kernels/native_expert_bench.cpp)): uses `mode 8` (`native_down_lds_kernel`) for all
+`down` projections and `mode 8` (`native_gu_fused_kernel`) for `gate/up` at `cap_groups <= 10` (`T=1`), keeping `mode 0`
+`gate/up` at `cap_groups > 10` (`T >= 2`).
+
+- `native_expert_bench` (`IQ3_S / IQ3_S`, `2048 x 512`, 100 iters, bitwise equal to `mode 0`, `0 differing`):
+  - `G=10, T=1`: `77.2 -> 64.5 us` (-16.5%)
+  - `G=12, T=2`: `90.7 -> 82.1 us` (-9.5%; `gu` `42.3 vs 42.4`, `down` `48.4 -> 39.9 us`)
+  - `G=10, T=3`: `92.4 -> 82.5 us` (-10.7%; `down` `46.0 -> 39.1 us`)
+- `quick.py` A/B on `build-q4lite-hc2/strata` (prompt 8K median / decode median of 8 x 256 tokens):
+  - Baseline (`ab_hc_base`): `2560 tok/s` / `81.5 tok/s` (`82, 99, 82, 80, 83, 96, 79, 80`)
+  - `STRATA_HC_PERSIST=1` (`ab_hc_persist`): `2658 tok/s` / `85.2 tok/s` (**+4.5%**)
+  - `+ STRATA_EXP_MODE=9` (`ab_exp_mode9`): `2649 tok/s` / `86.8 tok/s` (**+6.5% vs base**)
+  - Full stack (`ab_stacked`: all 7 switches below): `2544 tok/s` / **`88.0 tok/s`** (**+8.0% vs base**, `82, 103, 80, 89, 90, 105, 79, 87`; 7/8 prefixes match base, all 8 coherent).
+
+### Impact ranking of the enabled decode switches (`swift-iq3_s-128k.json`, backup `.before-stacked`)
+
+1. **Primary win:** `STRATA_HC_PERSIST=1` (+3.7 tok/s, **+4.5%** alone — eliminates ~160 HC kernel launches/window).
+2. **Secondary win:** `STRATA_EXP_MODE=9` (+1.6 tok/s over `HC_PERSIST`, **-9.5% to -16.5%** on `IQ3_S / IQ3_S` experts, bitwise equal).
+3. **Minor / stackable (~0.8–1.0 tok/s each, within single-run noise alone, +1.2 tok/s when stacked):**
+   - `STRATA_IQ_STAGE_GRID_MMVQ=1` (86.2 tok/s alone over `HC_PERSIST`)
+   - `STRATA_MEGAKERNEL=1` (86.0 tok/s alone over `HC_PERSIST`)
+   - `STRATA_FUSE_HITS=1` (85.4 tok/s), `STRATA_FUSE_CONVAB=1` (85.3 tok/s), `STRATA_VERIFY_QDEDUP=1` (83.9 tok/s alone, 87.4 tok/s combined with `FUSE_CONVAB` + `FUSE_HITS`).
