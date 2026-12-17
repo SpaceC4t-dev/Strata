@@ -1486,3 +1486,17 @@ With `Swift IQ3_XXS`, `ar_on() == true` eliminates all per-layer host doorbells 
        - `warmup`: `83.2 -> 84.4 tok/s` (`18.05 ms/window`)
        - `q1`: `82.2 -> 83.2 tok/s` (`VRAM hits` `2.57+0.91 = 3.48 -> 2.39+0.85 = 3.24 ms`, total GPU `16.52 -> 16.29 ms/window`)
        - `q2`: `103.9 -> 105.5 tok/s` (`VRAM hits` `3.03+1.10 = 4.13 -> 2.83+1.03 = 3.86 ms`, `-0.27 ms/window` / `-6.5%`, total GPU `18.00 -> 17.73 ms/window`).
+- **Upstream `#9510` (`STRATA_IQ_W32` wave32 IQ2/IQ3 decode variants on `gfx1030`, `iq_kernels.cu` + `hip_backend.cmake`):**
+  Ported from `upstream/main` (`20a500baf` + `5fdf49b58`) on top of `MAX_NTC=2`:
+  - `native_expert_bench` (`G=8, T=2`, `mode 9` vs `mode 0`, all `bitwise equal`):
+    - `layer 0` (`iq2_xxs/iq3_s`): `49.7 -> 38.6 us` (`gu 29.4 -> 19.9 us`, `down 19.1 -> 17.2 us`)
+    - `layer 2` (`iq2_xxs/iq2_xs`): `49.0 -> 38.6 us` (`gu 29.4 -> 20.0 us`, `down 18.1 -> 17.4 us`)
+    - `layer 3` (`iq2_s/iq2_s`): `52.5 -> 43.0 us` (`gu 32.8 -> 24.0 us`, `down 18.3 -> 17.8 us`)
+    - `layer 8` (`iq2_s/iq3_xxs`): `51.9 -> 40.9 us` (`gu 32.8 -> 23.9 us`, `down 18.3 -> 15.7 us`)
+  - End-to-end `decode_prof.py` (`STRATA_VERIFY_PROFILE=1`):
+    - `warmup`: `84.4 -> 85.2 tok/s` (`17.88 ms/window`)
+    - `q1`: `83.2 -> 84.1 tok/s` (`VRAM hits` `3.24 -> 3.05 ms`, total GPU `16.29 -> 16.09 ms/window`, total `17.70 ms/window`)
+    - `q2`: `105.5 -> 107.0 tok/s` (`VRAM hits` `3.86 -> 3.59 ms`, total GPU `17.73 -> 17.45 ms/window`, total `19.14 ms/window`).
+  - **Tested and not kept** (slower on `Swift IQ3_XXS` / `gfx1030`):
+    - Upstream `#9686` (`STRATA_HIP_MMVQ_IL=1`): `q1 75.7 tok/s`, `q2 100.5 tok/s` (`stage` jumped `0.16 -> 1.18 ms/window`); reverted `native_mmvq.cu`.
+    - `STRATA_B6_MMVQ_ROWS=1` + `STRATA_Q80_ROWS1=1` + `STRATA_SIDE_MIXER=2` (from `#9688` `STRATA_RDNA2_PERF`): `q1 76.6 tok/s`, `q2 100.6 tok/s` (`verify` `16.90 -> 17.69 ms/window`); not added to config.
