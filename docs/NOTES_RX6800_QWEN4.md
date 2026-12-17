@@ -1345,3 +1345,24 @@ Each: `terminal/tools/needle_bench.py --lengths 32k,128k --depths 10,50,90`, the
   IQ3_XXS failed I2 the same way).
 - No quality loss shown from the fork's switches on this test; prompt about +23–27% faster with them.
 - A small test: 6 needles and 12 checks. No long coding tasks, no broad evaluation set.
+
+## Decoding profile, `STRATA_HC_PERSIST=1` and built-in fusions (2026-12-17)
+
+Binary: `build-q4lite-hc2/strata` (clean `main`), model: Swift IQ3_S.
+
+1. **Decoding GPU stage profile** (`STRATA_DECODE_TIMING=1` + `STRATA_VERIFY_PROFILE=1`, `q2`: 256 tokens, 79.3 tok/s,
+   `24.10 ms/window`, `22.40 ms/window` GPU across 40 layers + head):
+   - MoE total `9.50 ms` (`VRAM hits 4.61`, `shared+quant 1.61`, `router 0.76`, `PCIe 0.51`, `copy+combine 0.53`,
+     `plan+bell 0.32`, `waits 1.16`).
+   - Hyper-connections `4.53 ms` (`hc0` + `hc1` across GDN `3.43 ms` and QSA `1.10 ms`).
+   - GDN `4.53 ms` (`qkv 1.59`, `out-proj 1.01`, `z 0.92`, `rec 0.50`, `ab 0.31`, `conv 0.20`).
+   - QSA `2.51 ms` (`q+q-idx 0.79`, `attention 0.49`, `out-proj 0.33`, rest `0.90`); LM head `1.24 ms`.
+2. **`STRATA_HC_PERSIST=1` enabled in `swift-iq3_s-128k.json`** (backup `.before-hc-persist`; start-up check: 80 blocks on
+   30 MPs, 0 timeouts, max relative difference `2.1e-07`):
+   - `quick.py` A/B (median of 3 x 8K prompts / median of 8 x 256-token answers):
+     - Baseline (`ab_hc_base`): prompt `2560 tok/s`, decode `81.5 tok/s` (`82, 99, 82, 80, 83, 96, 79, 80`).
+     - `STRATA_HC_PERSIST=1` (`ab_hc_persist`): prompt `2658 tok/s`, decode `85.2 tok/s` (**+4.5%**, `82, 97, 77, 84, 90, 100, 77, 86`).
+3. **Tested and not kept** (within run-to-run noise over `STRATA_HC_PERSIST=1`):
+   - Fusing `q8_mixed` into `persist_kernel` (`ab_hc_persist_q8`): prompt `2640 tok/s`, decode `82.6 tok/s`; reverted.
+   - `STRATA_FUSE_CONVAB=1` (`ab_convab`: `85.3 tok/s`), `STRATA_VERIFY_QDEDUP=1` (`ab_qdedup`: `83.9 tok/s`),
+     `STRATA_FUSE_HITS=1` (`ab_fusehits`: `85.4 tok/s`); combined (`ab_fusions_all`: `87.4 tok/s`, not kept individually).
