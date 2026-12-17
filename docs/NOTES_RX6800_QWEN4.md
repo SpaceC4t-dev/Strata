@@ -1435,3 +1435,41 @@ Downloaded `ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF` (`IQ3_XXS` shards 1 and 2) 
   **`93.2 tok/s`** (`89, 114, 93, 91, 94, 116, 95, 93`, vs `88.0 tok/s` on `Swift IQ3_S`).
 - **`STRATA_LFUSE=1` enabled on `Swift IQ3_XXS`** (requires 100% VRAM residency `ar_on()`; backup `.before-lfuse`):
   `quick.py` (`ab_xxs_lfuse`): prompt 8K `2669 tok/s` (`2645, 2692, 2669`), decode **`96.3 tok/s`** (**+3.3%**, `95, 113, 97, 96, 96, 118, 97, 95`).
+
+### Swift IQ3_XXS GPU stage profile (`ar_on()` zero-doorbell)
+
+Measured with `STRATA_DECODE_TIMING=1` and `STRATA_VERIFY_PROFILE=1` on `Swift IQ3_XXS` (10240/10240 resident experts in VRAM, `ab_stacked`, `STRATA_LFUSE=1`, `STRATA_EXP_MODE=9`, `STRATA_MEGAKERNEL=1`, `STRATA_HC_PERSIST=1`):
+- `warmup`: `83.0 tok/s`; `q1`: `256 tok, 82.1 tok/s`; `q2`: `256 tok, 106.8 tok/s`.
+- **`q2` host/verify breakdown** (`122 windows, avg T 2.38, 2.10 tokens/window`):
+  `19.65 ms/window` = `adapt wait 0.00` + `verify 17.42` (`GPU-reach wait 0.00`, `per-layer host 0.00`, `stage 0.17`) + `commit/emit 0.01` + `draft 2.21`.
+  `CPU experts 0.00, VRAM hits 0.00, PCIe 0.00, 0.0 swaps/window` (all-resident zero-doorbell path active across all 40 layers).
+- **`q2` GPU stages (`strata decode GPU stages`, `17.99 ms/window` over `134 windows`, vs `22.40 ms/window` on `IQ3_S`):**
+  - **GDN layers (30 layers):** `hc-read0 1.36`, `q8+qkv/q-idx gemv 3.73`, `conv 0.08`, `ab 0.08`, `z 0.08`, `rec 0.08`, `out-proj 0.08`, `plan+bell 1.97` (`hc-read1` + `router` + `plan`), `shared+quant 0.85`, `waitA 0.08`, `VRAM hits 3.01`, `copy+combine 0.20`, `(gap) 0.08`, `head 1.25`.
+  - **QSA layers (10 layers):** `hc-read0 0.38`, `q8+kv-idx 0.13`, `k/v+norm-rope 0.25`, `kv+idx append 0.19`, `q+q-idx 0.80`, `scores+topk 0.13`, `kv-resolve 0.16`, `attention 0.49`, `gate 0.06`, `out-proj 0.33`, `plan+bell 0.66`, `shared+quant 0.28`, `waitA 0.03`, `VRAM hits 1.10`, `copy+combine 0.07`, `(gap) 0.02`.
+- **`q1` GPU stages (`16.53 ms/window` over `182 windows`, `avg T 1.83, 1.49 tokens/window`, `18.13 ms/window` total):**
+  - **GDN layers:** `hc-read0 1.30`, `q8+qkv/q-idx gemv 3.28`, `conv/ab/z/rec/out-proj 4*0.08`, `plan+bell 1.92`, `shared+quant 0.85`, `VRAM hits 2.57`, `copy+combine 0.20`, `head 1.14`.
+  - **QSA layers:** `hc-read0 0.37`, `q+q-idx 0.74`, `attention 0.50`, `plan+bell 0.64`, `shared+quant 0.28`, `VRAM hits 0.91`, `copy+combine 0.07`.
+- **Aggregated `q2` GPU time shares (`17.99 ms/window`):**
+  1. `HC (hc0) + (hc1 + router + plan)`: `1.74 + 2.63 = 4.37 ms` (`24.3%`)
+  2. `MoE VRAM hits`: `4.11 ms` (`22.8%`)
+  3. `GDN (30 layers)`: `4.05 ms` (`22.5%`)
+  4. `QSA (10 layers)`: `2.49 ms` (`13.8%`)
+  5. `LM Head`: `1.25 ms` (`6.9%`)
+  6. `shared+quant`: `1.13 ms` (`6.3%`)
+  7. `copy+combine`: `0.27 ms` (`1.5%`)
+
+### Cross-layer megakernel plan for 100% VRAM (`ar_on()`) on RX 6800 (`gfx1030`)
+
+With `Swift IQ3_XXS`, `ar_on() == true` eliminates all per-layer host doorbells and CPU/PCIe waits (`0.00 ms`), so layers 0..39 execute 100% on GPU. This unlocks staged cross-sublayer and cross-layer fusion on top of `hcp::persist_kernel` (`fused_gr.cu`) and `mk_gdn_kernel` (`megakernel_gdn.cu`):
+
+1. **Stage 1 — Fuse `moe_combine` (layer `l`) + `hc0` (`persist_kernel`, layer `l+1`) and `hc1` + `router + device_plan` (lowest risk):**
+   - Targets the largest GPU block (`HC + router + plan`: `4.37 ms/window`) plus `copy+combine` (`0.27 ms/window`).
+   - Because all `10240/10240` experts reside in VRAM, `device_plan` has no CPU-pool/PCIe branching and can run directly at the tail of `hc1` + router projection/topk.
+   - Fusing `moe_combine(l)` with `hc0(l+1)` eliminates the intermediate global `x` write/read and inter-layer dispatch gap.
+2. **Stage 2 — Extend `megakernel_gdn.cu` (`mk_gdn_kernel`) to absorb `hc1 + router + device_plan` (and optionally `hc0`):**
+   - Targets `GDN` (`4.05 ms/window`) + `plan+bell` (`1.97 ms/window` on GDN layers).
+   - `mk_gdn_kernel` already runs persistently across all 30 GDN layers using `grid_sync` (`s_memrealtime` guard). Absorbing `hc1` + `router` at the tail turns the entire GDN attention/recurrence + post-attention HC + MoE routing into a single persistent kernel per GDN layer.
+3. **Stage 3 — Two-persistent-kernel sublayer architecture per layer (full RDNA2 megakernel):**
+   - Kernel A (persistent): `hc0 + GDN/QSA + hc1 + router + device_plan`.
+   - Kernel B (persistent): `MoE VRAM hits + shared+quant + moe_combine` (keeping `native_expert_grouped` / `STRATA_EXP_MODE=9` occupancy and LDS budgets intact on 30 WGPs / 60 SIMDs, avoiding register/LDS spill).
+   - Note: `QSA` (`2.49 ms/window`, 10 layers) and `MoE VRAM hits` (`4.11 ms/window`) remain separate from Kernel A/B merging until occupancy/LDS pressure is measured, so `native_down_lds_kernel` and `native_gu_fused_kernel` do not lose wave occupancy.
