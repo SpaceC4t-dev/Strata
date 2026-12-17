@@ -2368,12 +2368,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool use_mk = g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
                                     next_ == nullptr && !br && !sidem && !side_proj && !batch_rec_ && !self_commit &&
 #endif
-                                    tb == 0 && n >= 1 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8 &&
-                                    wout->native_type == 8;
+                                    tb == 0 && n >= 1 && n <= 8 &&
+                                    (wqkv->native_type == 8 || wqkv->native_type == 12 || wqkv->native_type == 13 ||
+                                     wqkv->native_type == 14 || wqkv->native_type == 23) &&
+                                    (wg->native_type == 8 || wg->native_type == 12 || wg->native_type == 13 ||
+                                     wg->native_type == 14 || wg->native_type == 23) &&
+                                    (wout->native_type == 8 || wout->native_type == 12 || wout->native_type == 13 ||
+                                     wout->native_type == 14 || wout->native_type == 23);
                 if (use_mk) {
                     mk_in_graph_ = true;
                     strata::kernels::MkGdnArgs mka;
                     mka.x = xm; mka.xq = xq_; mka.w_qkv = wqkv->native_data; mka.w_z = wg->native_data; mka.w_out = wout->native_data;
+                    mka.w_qkv_type = wqkv->native_type; mka.w_z_type = wg->native_type; mka.w_out_type = wout->native_type;
                     mka.qkv = qkv; mka.z = z_; mka.hist = conv; mka.w_conv = (const float*) wc->data; mka.h = hb;
                     mka.w_alpha = (const uint16_t*) wa->data; mka.w_beta = (const uint16_t*) wb->data;
                     mka.dt = (const float*) wdt->data; mka.ssm_a = (const float*) wsa->data; mka.gate = gate; mka.beta = beta;

@@ -1366,3 +1366,15 @@ Binary: `build-q4lite-hc2/strata` (clean `main`), model: Swift IQ3_S.
    - Fusing `q8_mixed` into `persist_kernel` (`ab_hc_persist_q8`): prompt `2640 tok/s`, decode `82.6 tok/s`; reverted.
    - `STRATA_FUSE_CONVAB=1` (`ab_convab`: `85.3 tok/s`), `STRATA_VERIFY_QDEDUP=1` (`ab_qdedup`: `83.9 tok/s`),
      `STRATA_FUSE_HITS=1` (`ab_fusehits`: `85.4 tok/s`); combined (`ab_fusions_all`: `87.4 tok/s`, not kept individually).
+
+## `STRATA_MEGAKERNEL=1` extended to `Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS` (2026-12-17): within noise, kept opt-in
+
+`Swift-GSQ-RCO-IQ3_S` uses `Q4_K`, `Q5_K`, `Q6_K`, and `IQ4_XS` (not `Q8_0`) on GDN projections (`attn_qkv`, `attn_gate`,
+`ssm_out`). Extended [megakernel_gdn.cu](engine/src/kernels/cuda/megakernel_gdn.cu), [megakernel.hpp](engine/include/strata/kernels/megakernel.hpp),
+and [verify.cpp](engine/src/core/verify.cpp) to accept types `8, 12, 13, 14, 23` under `STRATA_MEGAKERNEL=1` (off by default).
+
+- Runs cleanly on all 30 GDN layers of Swift IQ3_S (0 timeouts, 0 stalls).
+- `quick.py` A/B on `build-q4lite-hc2/strata` with `STRATA_HC_PERSIST=1`:
+  - Without `STRATA_MEGAKERNEL` (`ab_hc_persist`): prompt 8K `2658 tok/s`, decode `85.2 tok/s` (`82, 97, 77, 84, 90, 100, 77, 86`).
+  - With `STRATA_MEGAKERNEL=1` (`ab_mk_gdn`): prompt 8K `2598 tok/s`, decode `86.0 tok/s` (`81, 100, 79, 87, 85, 102, 84, 88`).
+- Gain (~+0.8 tok/s) is within run-to-run noise, so `STRATA_MEGAKERNEL=1` stays off in `swift-iq3_s-128k.json` and opt-in in the code.

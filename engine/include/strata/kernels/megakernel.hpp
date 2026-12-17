@@ -28,9 +28,12 @@ void q80_mmvq_mapped(const void* w, const MkMat& m, const void* xq, float* y, in
 struct MkGdnArgs {
     const float* x = nullptr;        ///< (T, n_embd)
     void* xq = nullptr;              ///< T columns of q8_1 blocks of n_embd
-    const void* w_qkv = nullptr;     ///< Q8_0 (conv_channels, n_embd)
-    const void* w_z = nullptr;       ///< Q8_0 (value_dim, n_embd)
-    const void* w_out = nullptr;     ///< Q8_0 (n_embd, value_dim)
+    const void* w_qkv = nullptr;     ///< (conv_channels, n_embd)
+    const void* w_z = nullptr;       ///< (value_dim, n_embd)
+    const void* w_out = nullptr;     ///< (n_embd, value_dim)
+    int w_qkv_type = 8;              ///< ggml_type: 8=Q8_0, 12=Q4_K, 13=Q5_K, 14=Q6_K, 23=IQ4_XS
+    int w_z_type = 8;
+    int w_out_type = 8;
     float* qkv = nullptr;            ///< (T, conv_channels)
     float* z = nullptr;              ///< (T, value_dim)
     float* hist = nullptr;           ///< (conv_channels, d_conv - 1), read-only during verify window

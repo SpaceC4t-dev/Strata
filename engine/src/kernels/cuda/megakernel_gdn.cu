@@ -350,6 +350,193 @@ __device__ __forceinline__ void step_body(StepShared& sh, int head, const float*
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 
+struct Q4KBlock {
+    half2 dm;
+    uint8_t scales[12];
+    uint8_t qs[128];
+};
+struct Q5KBlock {
+    half2 dm;
+    uint8_t scales[12];
+    uint8_t qh[32];
+    uint8_t qs[128];
+};
+struct Q6KBlock {
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t scales[16];
+    half d;
+};
+struct IQ4XSBlock {
+    half d;
+    uint16_t scales_h;
+    uint8_t scales_l[4];
+    uint8_t qs[128];
+};
+static_assert(sizeof(Q4KBlock) == 144 && sizeof(Q5KBlock) == 176 && sizeof(Q6KBlock) == 210 && sizeof(IQ4XSBlock) == 136);
+
+__device__ __align__(4) int8_t mk_iq4nl_values[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+__device__ __forceinline__ int2 mk_iq4_table_lookup(int q4) {
+    const uint32_t* v32 = reinterpret_cast<const uint32_t*>(mk_iq4nl_values);
+    const uint32_t q_even = (uint32_t) q4, q_odd = (uint32_t) q4 >> 4;
+    const uint32_t el = __builtin_amdgcn_perm(v32[1], v32[0], q_even & 0x07070707u);
+    const uint32_t ol = __builtin_amdgcn_perm(v32[1], v32[0], q_odd & 0x07070707u);
+    const uint32_t eh = __builtin_amdgcn_perm(v32[3], v32[2], q_even & 0x07070707u);
+    const uint32_t oh = __builtin_amdgcn_perm(v32[3], v32[2], q_odd & 0x07070707u);
+    return make_int2((int) __builtin_amdgcn_perm(eh, el, 0x03020100u | ((q_even & 0x08080808u) >> 1)),
+                     (int) __builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_odd & 0x08080808u) >> 1)));
+}
+
+__device__ __forceinline__ float mk_q4_q8_dot(const Q4KBlock* __restrict__ bq4, const Q81Block* __restrict__ bq8, int iqs) {
+    const int bq8_offset = 2 * ((iqs / 2) / 4);
+    const int* ql = reinterpret_cast<const int*>(bq4->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
+    const int v0 = ql[0], v1 = ql[4];
+    const uint16_t* scales = reinterpret_cast<const uint16_t*>(bq4->scales);
+    const int j = bq8_offset / 2, jm = j & 1;
+    const uint32_t s0 = scales[jm], s2 = scales[jm + 2], s4 = scales[jm + 4];
+    const uint32_t hi = uint32_t(-int32_t(j >= 2));
+    uint16_t aux[2];
+    aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+    aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+    const uint8_t* sc = reinterpret_cast<const uint8_t*>(aux);
+    const uint8_t* m = sc + 2;
+    float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const Q81Block* bq8i = bq8 + bq8_offset + i;
+        const float d8 = __low2float(bq8i->ds);
+        const int* q8 = reinterpret_cast<const int*>(bq8i->qs) + ((iqs / 2) % 4);
+        const int u0 = q8[0], u1 = q8[4];
+        const int v0i = (v0 >> (4 * i)) & 0x0f0f0f0f;
+        const int v1i = (v1 >> (4 * i)) & 0x0f0f0f0f;
+        const int dot1 = STRATA_DP4A(v1i, u1, STRATA_DP4A(v0i, u0, 0));
+        const int dot2 = STRATA_DP4A(0x01010101, u1, STRATA_DP4A(0x01010101, u0, 0));
+        sumf_d += d8 * (dot1 * sc[i]);
+        sumf_m += d8 * (dot2 * m[i]);
+    }
+    const float2 dm4f = __half22float2(bq4->dm);
+    return dm4f.x * sumf_d - dm4f.y * sumf_m;
+}
+
+__device__ __forceinline__ float mk_q5_q8_dot(const Q5KBlock* __restrict__ bq5, const Q81Block* __restrict__ bq8, int iqs) {
+    const int bq8_offset = 2 * ((iqs / 2) / 4);
+    const int* ql = reinterpret_cast<const int*>(bq5->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
+    const int* qh = reinterpret_cast<const int*>(bq5->qh + 4 * ((iqs / 2) % 4));
+    const int vl0 = ql[0], vl1 = ql[4];
+    const int vh0 = qh[0] >> bq8_offset, vh1 = qh[4] >> bq8_offset;
+    const uint16_t* scales = reinterpret_cast<const uint16_t*>(bq5->scales);
+    const int j = bq8_offset / 2, jm = j & 1;
+    const uint32_t s0 = scales[jm], s2 = scales[jm + 2], s4 = scales[jm + 4];
+    const uint32_t hi = uint32_t(-int32_t(j >= 2));
+    uint16_t aux[2];
+    aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+    aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+    const uint8_t* sc = reinterpret_cast<const uint8_t*>(aux);
+    const uint8_t* m = sc + 2;
+    float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const Q81Block* bq8i = bq8 + bq8_offset + i;
+        const float d8 = __low2float(bq8i->ds);
+        const int* q8 = reinterpret_cast<const int*>(bq8i->qs) + ((iqs / 2) % 4);
+        const int u0 = q8[0], u1 = q8[4];
+        const int v0i = ((vl0 >> (4 * i)) & 0x0f0f0f0f) | (((vh0 >> i) << 4) & 0x10101010);
+        const int v1i = ((vl1 >> (4 * i)) & 0x0f0f0f0f) | (((vh1 >> i) << 4) & 0x10101010);
+        const int dot1 = STRATA_DP4A(v0i, u0, STRATA_DP4A(v1i, u1, 0));
+        const int dot2 = STRATA_DP4A(0x01010101, u0, STRATA_DP4A(0x01010101, u1, 0));
+        sumf_d += d8 * (dot1 * sc[i]);
+        sumf_m += d8 * (dot2 * m[i]);
+    }
+    const float2 dm5f = __half22float2(bq5->dm);
+    return dm5f.x * sumf_d - dm5f.y * sumf_m;
+}
+
+__device__ __forceinline__ float mk_q6_q8_dot(const Q6KBlock* __restrict__ w, const Q81Block* __restrict__ x, int iqs) {
+    const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
+    const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
+    const int vh_shift = 2 * ((iqs % 16) / 8);
+    const int vl = load_int_b2(w->ql, iqs);
+    const int vh = load_int_b2(w->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
+    float sumf = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int sc = w->scales[scale_offset + 4 * i];
+        const int u = reinterpret_cast<const int*>(x[bq8_offset + 2 * i].qs)[iqs % 8];
+        const float d8 = __low2float(x[bq8_offset + 2 * i].ds);
+        const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
+        const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+        const int vi = __vsubss4(vil | vih, 0x20202020);
+        sumf += d8 * (STRATA_DP4A(vi, u, 0) * sc);
+    }
+    return __half2float(w->d) * sumf;
+}
+
+__device__ __forceinline__ float mk_iq4_xs_q8_dot(const IQ4XSBlock* __restrict__ w, const Q81Block* __restrict__ x, int iqs) {
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int aux_q4 = reinterpret_cast<const int*>(w->qs)[iqs + j];
+        const int2 v = mk_iq4_table_lookup(aux_q4);
+        const int u0 = reinterpret_cast<const int*>(x[iqs / 4].qs)[j];
+        const int u1 = reinterpret_cast<const int*>(x[iqs / 4].qs)[j + 4];
+        sumi = STRATA_DP4A(v.x, u0, sumi);
+        sumi = STRATA_DP4A(v.y, u1, sumi);
+    }
+    const int ls = ((w->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0f) | (((w->scales_h >> (iqs / 2)) & 0x03) << 4);
+    sumi *= ls - 32;
+    return __half2float(w->d) * __low2float(x[iqs / 4].ds) * sumi;
+}
+
+template <int NCOLS, int TYPE, bool MAP = false>
+__device__ __forceinline__ void gemv_256_body(const void* __restrict__ w, const Q81Block* __restrict__ x,
+                                              float* __restrict__ y, int n_in, int n_out, int vb, int vtid, int xs_zero = 0,
+                                              const MkMat* __restrict__ mm = nullptr) {
+    (void) MAP;
+    (void) mm;
+    const int lane = vtid & 31;
+    const int row = vb * 8 + vtid / 32;
+    if (row >= n_out) return;
+    const int blocks_per_row = n_in / 256;
+    const int x_stride = xs_zero ? 0 : n_in / Q8K;
+    constexpr int LPB = TYPE == 14 ? 32 : (TYPE == 23 ? 8 : 16);
+    constexpr int BPI = 32 / LPB;
+    const int iqs = (TYPE == 14) ? lane : (TYPE == 23 ? 4 * (lane & 7) : 2 * (lane & 15));
+    const int kbx0 = lane / LPB;
+    float tmp[NCOLS] = {};
+    for (int kbx = kbx0; kbx < blocks_per_row; kbx += BPI) {
+        const size_t w_idx = (size_t) row * blocks_per_row + kbx;
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const Q81Block* xb = x + (size_t) j * x_stride + kbx * 8;
+            if constexpr (TYPE == 12) tmp[j] += mk_q4_q8_dot(static_cast<const Q4KBlock*>(w) + w_idx, xb, iqs);
+            else if constexpr (TYPE == 13) tmp[j] += mk_q5_q8_dot(static_cast<const Q5KBlock*>(w) + w_idx, xb, iqs);
+            else if constexpr (TYPE == 14) tmp[j] += mk_q6_q8_dot(static_cast<const Q6KBlock*>(w) + w_idx, xb, iqs);
+            else if constexpr (TYPE == 23) tmp[j] += mk_iq4_xs_q8_dot(static_cast<const IQ4XSBlock*>(w) + w_idx, xb, iqs);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        const float v = warp_sum(tmp[j]);
+        if (lane == 0) y[(size_t) j * n_out + row] = v;
+    }
+}
+
+template <int NCOLS, bool MAP = false>
+__device__ __forceinline__ void gemv_dispatch(int type, const void* __restrict__ w, const Q81Block* __restrict__ x,
+                                              float* __restrict__ y, int n_in, int n_out, int vb, int vtid, int xs_zero = 0,
+                                              const MkMat* __restrict__ mm = nullptr) {
+    switch (type) {
+        case 8: gemv_q80_body<NCOLS, MAP>((const Q80Block*) w, x, y, n_in, n_out, vb, vtid, xs_zero, mm); break;
+        case 12: gemv_256_body<NCOLS, 12, MAP>(w, x, y, n_in, n_out, vb, vtid, xs_zero, mm); break;
+        case 13: gemv_256_body<NCOLS, 13, MAP>(w, x, y, n_in, n_out, vb, vtid, xs_zero, mm); break;
+        case 14: gemv_256_body<NCOLS, 14, MAP>(w, x, y, n_in, n_out, vb, vtid, xs_zero, mm); break;
+        case 23: gemv_256_body<NCOLS, 23, MAP>(w, x, y, n_in, n_out, vb, vtid, xs_zero, mm); break;
+    }
+}
+
 __device__ __forceinline__ bool wave0() { return threadIdx.x < WARP; }
 __device__ __forceinline__ unsigned one0() { return threadIdx.x == 0 ? 1u : 0u; }
 
@@ -461,10 +648,10 @@ __global__ void __launch_bounds__(TH) mk_gdn_kernel(MkGdnArgs a) {
     if (!(a.diag & 32)) phase_wait(done + 0, n0, a.counters + 15, 0, a.stall, kernel_t0);
     run_phase(a, 1, (a.diag & 8) ? n_qkv : n1, 8, &slot, (a.diag & 4) != 0, [&](int it) {
         if (it < (int) n_qkv) {
-            gemv_q80_body<NCOLS, MAP>((const Q80Block*) a.w_qkv, xq, a.qkv, N, C, it * (TH / 256) + tid / 256, tid % 256,
+            gemv_dispatch<NCOLS, MAP>(a.w_qkv_type, a.w_qkv, xq, a.qkv, N, C, it * (TH / 256) + tid / 256, tid % 256,
                                       a.diag & 16, &a.m_qkv);
         } else if (it < (int) (n_qkv + n_z)) {
-            gemv_q80_body<NCOLS, MAP>((const Q80Block*) a.w_z, xq, a.z, N, ZV, (it - (int) n_qkv) * (TH / 256) + tid / 256,
+            gemv_dispatch<NCOLS, MAP>(a.w_z_type, a.w_z, xq, a.z, N, ZV, (it - (int) n_qkv) * (TH / 256) + tid / 256,
                                       tid % 256, 0, &a.m_z);
         } else {
             ab_body<NCOLS>((it - (int) (n_qkv + n_z)) * (TH / 64) + tid / 64, a.x, a.w_alpha, a.w_beta, a.dt, a.ssm_a,
@@ -500,7 +687,7 @@ __global__ void __launch_bounds__(TH) mk_gdn_kernel(MkGdnArgs a) {
     const unsigned n4 = (unsigned) ((N / 8 + TH / 256 - 1) / (TH / 256));
     phase_wait(done + 3, (unsigned) HV, a.counters + 15, 3, a.stall, kernel_t0);
     run_phase(a, 4, n4, 4, &slot, (a.diag & 4) != 0, [&](int it) {
-        gemv_q80_body<NCOLS, MAP>((const Q80Block*) a.w_out, yq, a.bo, ZV, N, it * (TH / 256) + tid / 256, tid % 256, 0,
+        gemv_dispatch<NCOLS, MAP>(a.w_out_type, a.w_out, yq, a.bo, ZV, N, it * (TH / 256) + tid / 256, tid % 256, 0,
                                   &a.m_out);
     });
     mk_exit(a);
