@@ -1500,3 +1500,10 @@ With `Swift IQ3_XXS`, `ar_on() == true` eliminates all per-layer host doorbells 
   - **Tested and not kept** (slower on `Swift IQ3_XXS` / `gfx1030`):
     - Upstream `#9686` (`STRATA_HIP_MMVQ_IL=1`): `q1 75.7 tok/s`, `q2 100.5 tok/s` (`stage` jumped `0.16 -> 1.18 ms/window`); reverted `native_mmvq.cu`.
     - `STRATA_B6_MMVQ_ROWS=1` + `STRATA_Q80_ROWS1=1` + `STRATA_SIDE_MIXER=2` (from `#9688` `STRATA_RDNA2_PERF`): `q1 76.6 tok/s`, `q2 100.6 tok/s` (`verify` `16.90 -> 17.69 ms/window`); not added to config.
+- **Additional A/B checks on `Swift IQ3_XXS` (kept opt-off / reverted):**
+  - `STRATA_HC_Q8=1` (disables `STRATA_HC_PERSIST=1`, falls back to 3-kernel `fused_gr_read_multi`): `warmup 81.9 tok/s`, `q1 83.1 tok/s` (`16.96 ms/window` GPU), `q2 100.0 tok/s` (`18.26 ms/window` GPU vs `17.45–18.00 ms` with `HC_PERSIST=1`); not enabled.
+  - `MAX_NTC=2` in `native_gu_fused_kernel` (`STRATA_GU_NTC2=1` vs `0` in `native_expert_bench`, `G=8, T=2`): neutral (`0.0–0.2 us`, `gu` keeps `res` in LDS rather than VGPRs); reverted.
+- **MTP speculation depth (`qwen4_mtp_spec`) A/B on `Swift IQ3_XXS` (`8bf4a23dc`):**
+  - `qwen4_mtp_spec=2`: `warmup 74.00`, `q1 78.00`, `q2 101.70 tok/s`.
+  - `qwen4_mtp_spec=3` (kept): `warmup 85.00`, `q1 84.10`, `q2 107.00 tok/s` (live server verification: `warmup 85.80`, `q1 83.90`, `q2 107.10 tok/s`).
+  - `qwen4_mtp_spec=4`: `warmup 83.10`, `q1 83.00`, `q2 104.90 tok/s`.
