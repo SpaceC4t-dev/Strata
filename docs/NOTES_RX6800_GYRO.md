@@ -146,14 +146,19 @@ Implemented `TQ2_T` (`144`) weight decoding (shared-memory `tq_lut_i8` + `TQ_LUT
 | **Baseline (`v0.1.77` + tuned flags + old table)** | `34.3 / 29.4` | `68.8 / 29.7` | `386.9 / 29.3` | `465.4 / 17.5` (`33.56 s`, `0` pauses) |
 | **`+ flash_next` `rocBLAS` table + `AUX_CPUS` + `ROUTED_STREAM`** | **`42.5 / 24.0`** | `39.1 / 22.1` | `373.5 / 26.1` | `685.7 / 22.6` (`22.78 s`, `0.22 s` KFD pause) |
 | **`+ STRATA_EXPERT_I8_TQ=1` (`TIMING=1` + `I8_COUNT=1`)** | `50.6 / 21.1` | `40.8 / 21.3` | `285.6 / 29.3` (`4.65 s` pause) | `822.6 / 23.0` (`18.99 s`, `0.76 s` pause; GPU `18.53 s`, host `15.84 s`) |
-| **`+ STRATA_EXPERT_I8_TQ=1` (clean, cold post-restart)** | **`51.0 / 18.3`** | **`47.8 / 23.3`** | `249.9 / 26.4` (`4.79 s` pause) | `700.7 / 20.0` (`22.29 s`, `4.22 s` pause) |
-| **`+ STRATA_EXPERT_I8_TQ=1` (clean, warmed follow-up, kept)** | — | — | **`687.5 / 32.4`** (`3.88 s`, `0.88 s` pause) | **`867.8 / 19.7`** (`18.00 s`, `0` pauses, `KRYPTON-4729` ok) |
+| **`+ STRATA_EXPERT_I8_TQ=1` (`--prefill 4096`, cold / warm)** | `51.0 / 18.3` | `47.8 / 23.3` | **`687.5 / 32.4`** (`3.88 s`, `0.88 s` pause) | **`867.8 / 19.7`** (`18.00 s`, `0` pauses) |
+| **`+ --prefill 6144` (cold / warm)** | — | — | `367.1 -> 683.8 / 39.1` (`3.90 s`, `0.14 s` pause) | `674.0 ->` **`953.9 / 25.4`** (`16.37 s`, `0.24 s` pause) |
+| **`+ --prefill 8192` (`tm=8` default, warm)** | — | — | `324.4 -> 608.2 / 36.6` (`4.39 s`) | `749.8 ->` **`1,018.8 / 26.9`** (`15.33 s`, `0.16 s` pause) |
+| **`+ --prefill 8192` + `STRATA_I8_TM=4` (warm)** | — | — | `587.2 / 30.8` (`4.54 s`) | `913.3 / 29.7` (`17.10 s`, `1.51 s` pause) |
+| **`+ --prefill 8192` + `STRATA_I8_TM=2` (warm)** | — | — | `596.7 / 31.5` (`4.47 s`) | `933.9 / 28.0` (`16.72 s`, `0.21 s` pause) |
+| **`+ --prefill 8192` without `SKIP_K=6144` (kept, cold / warm)** | **`62.9 / 19.1`** | **`92.8 / 18.1`** | **`590.3 -> 709.0 / 39.4`** (`3.76 s`) | `816.3 ->` **`1,095.1 / 29.8`** (`14.26 s`, `0.23 s` pause, `KRYPTON-4729`) |
 
 Key takeaways and PP ceiling on `RX 6800`:
 
-1. **Speedup:** Warmed `15.6K` prefill rose from `465.4` -> `685.7` -> **`867.8 tok/s`** (**+86.5%** total, **+26.6%** over config+rocBLAS tuning), and warmed `2.67K` prefill (`p3_2k6`) reached **`687.5 tok/s`** (`3.88 s`). `p1_fib` (`51.0 tok/s`), `p2_tool` (`47.8 tok/s`, output `'391'`), and `p4_16k` (`'KRYPTON-4729'`) all produced valid answers.
-2. **Balanced PP ceiling (`~950–1,000 tok/s`):** Under `STRATA_PREFILL_TIMING=1` at `15,611` tokens, `host staging` (`15,836 ms` for `104.5 GB` read) and GPU timeline (`18,525 ms`, including `1,864 ms` `wait copy` and non-MoE layers `~9.0 s` + MoE `i8` `~6.1 s`) now meet around **`~950–1,000 tok/s`** at `--prefill 4096`.
-3. **`Gyro-S` note:** `Gyro-S` (`27.6 GB` total memory, `TQK6`/`TQK7`) reduces host/disk footprint (helping TG/faults), but `TQK6` (`145`) and `TQK7` (`146`) are not yet implemented in `i8_expert.cuh`, so `Gyro-S` would currently fall back to the FP16 dequant+rocBLAS path in PP.
+1. **Chunk-size sweep after `i8` (`--prefill 4096 -> 6144 -> 8192`):** Once `STRATA_EXPERT_I8_TQ=1` cut GPU MoE time, `15.6K` prefill became staging-limited at `--prefill 4096` (`4` chunks, `104.5 GB`). Increasing to `--prefill 6144` (`953.9 tok/s`) and `--prefill 8192` (`1,018.8 tok/s`) halves the chunk count, borrowing `2,801` cache slots (`3.41 GiB`) during prefill while keeping `876 MiB` free VRAM.
+2. **Tile sweep (`STRATA_I8_TM`):** Default `tm=8` (`I8BSmem`, `128x128` tile, `55.8 KB` LDS) beat `tm=4` (`913.3 tok/s`) and `tm=2` (`933.9 tok/s`) because 4 waves share every LDS activation broadcast. Kept unset (`tm=8` default).
+3. **`K=6144` in `dense_i8.cu` (`STRATA_DENSE_I8_SKIP_K=6144` removed):** With `--vram-reserve-mib 700` preventing KFD VM thrash pauses, removing `SKIP_K=6144` no longer stalled on layer 23 and lifted warm `15.6K` PP from `1,018.8` to **`1,095.1 tok/s`** (`+2.35x` over the `465.4 tok/s` baseline; `p3_2k6` **`709.0 tok/s`**, `p2_tool` `92.8 tok/s`, `p1_fib` `62.9 tok/s`). Diagnostic `STRATA_DENSE_I8_CHECK=16` measured `dense i8 check #7 (N=2560 K=6144)`: `rel_l2 1.572e-02`, `max_rel 2.467e-02`, `nonfinite 0` (vs `0.10–0.77%` on other shapes); `p1_fib`, `p2_tool` (`'391'`), and `p4_16k` (`'KRYPTON-4729'`) all passed, though long-context quality with `K=6144` int8 vs `SKIP_K=6144` remains worth spot-checking on longer needles.
+4. **`Gyro-S` note:** `Gyro-S` (`27.6 GB` total memory, `TQK6`/`TQK7`) reduces host/disk footprint (helping TG/faults), but `TQK6` (`145`) and `TQK7` (`146`) are not yet implemented in `i8_expert.cuh`, so `Gyro-S` would currently fall back to the FP16 dequant+rocBLAS path in PP.
 
 ---
 
@@ -183,8 +188,8 @@ Key takeaways and PP ceiling on `RX 6800`:
 
 1. **End-to-end validation on `gfx1030`:**
    - Engine startup warns: `Hadamard-folded experts are validated end to end on gfx1151 and gfx1201 among AMD GPUs, not yet on gfx1030`. Build and run `tq_cpu_parity`, `tqp_cpu_test`, `fused_tq_default_test`, `fused_tq_hip_test`, and `native_expert_parity --load-check` against `Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf`.
-2. **Debug `STRATA_DENSE_I8` `K=6144` stall on `flash_next` (`gfx1030`):**
-   - Removing `STRATA_DENSE_I8_SKIP_K=6144` hung layer 23 of `p3_2k6` (>60 s watchdog stall). Fixing `K=6144` in `dense_i8` would let those projections run in `W8A8` int8 instead of FP16.
+2. **Quality spot-check for `K=6144` in `dense_i8` (`flash_next`, `gfx1030`):**
+   - `K=6144` (`ssm_out`, `dense i8 check #7`) has `rel_l2 1.572e-02` vs `0.10–0.77%` on other dense shapes; verify `32K–64K` needle quality and test `STRATA_DENSE_I8_CLIP=1` / `ROT_BLOCK=512` if error needs lowering (or restore `STRATA_DENSE_I8_SKIP_K=6144`).
 3. **Further `i8_expert.cuh` & Decode Tuning on `gfx1030`:**
-   - **Prefill:** Benchmark `STRATA_I8_TM=4` / `GG=1` (lowering LDS below 32 KB for `2` WGs/CU occupancy on RDNA2) and add `TQK6`/`TQK7` for `Gyro-S`.
+   - **Prefill:** Add `TQK6` (`145`) and `TQK7` (`146`) for `Gyro-S`, and test `--prefill 12288` or `GG=1` with `tm=4` (`32.7 KB` LDS -> 2 WGs/CU).
    - **Decode:** [iq_kernels.cu](../engine/src/kernels/cuda/iq_kernels.cu#L1050-L1054) excludes `gfx1030` from `STRATA_IQ_W32_DPP` / `hip_lds_barrier()`. Profile GPU decode with `STRATA_VERIFY_PROFILE=1` / `STRATA_DECODE_TIMING=1` and A/B `STRATA_EXP_MODE=9` / `STRATA_IQ_STAGE_GRID_MMVQ=1` once storage/RAM misses are reduced, using the same methodology as [NOTES_RX6800_NEXT_OPTIMIZATIONS.md](NOTES_RX6800_NEXT_OPTIMIZATIONS.md).
