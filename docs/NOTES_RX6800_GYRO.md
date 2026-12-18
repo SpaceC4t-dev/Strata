@@ -169,10 +169,33 @@ Key takeaways and PP ceiling on `RX 6800`:
 3. **`K=6144` in `dense_i8.cu` (`STRATA_DENSE_I8_SKIP_K=6144` removed):** With `--vram-reserve-mib 700` preventing KFD VM thrash pauses, removing `SKIP_K=6144` no longer stalled and lifted warm `15.6K` PP from `1,018.8` to `1,095.1 tok/s`. Diagnostic `STRATA_DENSE_I8_CHECK=16` measured `dense i8 check #7 (N=2560 K=6144)` at `rel_l2 1.572e-02`, `max_rel 2.467e-02`, `nonfinite 0`; `STRATA_DENSE_I8_CLIP=1` only shifted it to `1.538e-02` / `2.205e-02` while disabling `v3` quantization (rejected). Both `32K` and `64K` needle tests retrieved exact keys without `SKIP_K=6144`.
 4. **`Gyro-S` note:** `Gyro-S` (`27.6 GB` total memory, `TQK6`/`TQK7`) reduces host/disk footprint (helping TG/faults), but `TQK6` (`145`) and `TQK7` (`146`) are not yet implemented in `i8_expert.cuh`, so `Gyro-S` would currently fall back to the FP16 dequant+rocBLAS path in PP.
 
+### `Gyro-M` Decode Profiling & Tuning (`2026-12-18`)
+
+Notice why RX 6800 (`gfx1030`, PCI ID `0x73bf`) previously missed several RDNA2 decode optimizations: `rdna23_match_props` only matched `Rx6700Xt` (`0x73df`) and `Rx7900Xt` (`0x744c`), returning `Rdna23Card::None` on RX 6800 so `STRATA_ADAPT_OVERLAP=1`, `STRATA_FUSE_WAIT=1`, `STRATA_GDN_SPLIT=1`, etc. stayed off by default. In addition, both `tq_stage_on()` and `tq_sub8_on()` disabled staged trellis lookup (`tq_lut_i8`) and 8-lane trellis rows on HIP builds, and DFlash2 fell back to conservative `--draft-conf 0.8`.
+
+#### A/B Results (`launch-gyro-m-128k`, `bench_gyro.py`)
+
+| Configuration (`gfx1030`, `TQ2_T`) | `p1_fib` TG (`256` tok) | `p2_tool` TG (`53` tok) | `p3_2k6` TG (`128` tok) | Notes / Window breakdown (`STRATA_VERIFY_PROFILE=1`) |
+| --- | ---: | ---: | ---: | --- |
+| **Baseline (`0.1.80`, `--draft-conf 0.8`)** | `35.2 tok/s` | `31.7 tok/s` | `25.4 tok/s` | `63.98 ms/win` (`2.25 tok/win`, `139/143` draft); GPU `57.09 ms`: `waitCPU 25.40`, `q8/mk_gdn 7.88`, `VRAM hits 6.77`, `plan+bell 3.99` |
+| **`+ TQ_STAGE=1` + RDNA2 decode switches** | **`40.7 tok/s`** | `22.2 tok/s` (`p2` cold) | **`29.6 tok/s`** | `56.09 ms/win` (`2.29 tok/win`, `144/147` draft); `VRAM hits 5.58 ms` (`18.86` hits = `-22%` per hit vs baseline), `waitCPU 19.11 ms` (`81.5%` hit) |
+| **`+ TQ_SUB8=1` (opt-in HIP 8-lane `gu`+`down`)** | `37.3 tok/s` (cold) / `39.9` (reused) | `29.8–30.2 tok/s` | **`30.2 tok/s`** | Bitwise identical (`native_grouped_parity` 0 failures); `p3_2k6`: `VRAM hits 4.85 ms` (`56.86 ms` GPU, `65.16 ms/win`) |
+| **`+ --spec 6 --draft-conf 0.55` (kept, w/ profile)** | **`40.9 tok/s`** (cold prompt) | **`31.4 tok/s`** | **`31.6 tok/s`** | `72.77 ms/win` (`avg T 3.21`, **`2.98 tok/win`**, `168/188` = `89.4%` accept; `p3`: `71/94`) |
+| **`--spec 6 --draft-conf 0.55` (clean, no profile)** | **`45.3 tok/s`** (warm ckpt) / `31.2` (post-16k) | — | `26.1 tok/s` (`p4`: `KRYPTON-4729`) | Clean `p4_16k` evicted page cache (`3.62 s` KFD pause), after which steady-state warm `p1_fib` hit `45.3 tok/s` (`164/179`) |
+| *Rejected: `--spec 6 --draft-conf 0.35`* | `37.4 tok/s` | `17.2 tok/s` | `24.5 tok/s` | Tail drafts (`avg T 3.92`, `76/132` on `p3`) fanned out misses (`CPU 40.02 ms`, `jobs 11.77 ms`, `88.38 ms/win`) |
+| *Rejected: `STRATA_HC_Q8=1` + `DEVICE_HITS=1`* | corrupted output | `16.1 tok/s` | `37.5 tok/s` | Uncalibrated `Q8_0` HC projections degraded Polish CoT into a `1-2-3-4...` counting loop (`198/201` bogus accepts) |
+| *Rejected: `STRATA_MMAP_PCIE=1` (bounce DMA)* | `34.8 tok/s` | `25.2 tok/s` | `21.0 tok/s` | Assembling 3 disjoint GGUF slices + pinned bounce serialized `plan` (`0.1 -> 21.6 ms`), `waitA` (`16.5 ms`), and `waitB` (`10.6 ms`), wiping out the `-10 ms` CPU saving |
+
+#### Code & Switch Summary for Decode
+
+- **`engine/src/kernels/cuda/iq_kernels.cu` (`tq_sub8_on()`):** Enabled opt-in `STRATA_TQ_SUB8=1` on HIP builds (default remains off so behavior without the env var is unchanged), switching `TQ2_T` (`144`) gate/up to `row_dot_160_sub8` (`32` rows per 256-thread block, wave32 DPP `subwarp_sum<8>`) with staged `4 KB` LDS `tq_lut_i8`, alongside `native_down_multi_kernel<144, true, true>`.
+- **Where decode time goes at `--draft-conf 0.55` (`p1_fib` `72.77 ms/window`):** Host `per-layer CPU + jobs` (`32.37 + 6.29 ms`) drives `GPU waitCPU 31.05 ms` (`48%` of GPU time), followed by `mk_gdn_dense` (`STRATA_MEGAKERNEL=1`, labeled `q8+qkv/q-idx gemv` `9.46 ms`, reading `~2.2 GB` of `Q8_0` GDN weights at `~230–280 GB/s`), `VRAM hits 6.33 ms`, `plan+bell 4.19 ms`, and `hc-read0 2.86 ms`. With `~18–22%` CPU misses read via `--mmap-experts` over DDR4, further large decode gains require either shrinking host/VRAM footprint (`Gyro-S` in RAM) or faster `TQ2_T` CPU/dense `Q8_0` paths.
+
 ---
 
 ## 8. Verification Status
 
+- **`native_grouped_parity` (`STRATA_TQ_SUB8=1 ./build-fn/native_grouped_parity`, `gfx1030`):** passed (`0 failures`, bitwise equal across IQ/Q2/Q3/Q4/Q5/Q6/Q8 grouped shapes).
 - **`native_i8_parity` (`build-fn/native_i8_parity`, `gfx1030`):**
   - Default mode (`STRATA_EXPERT_I8_TQ` unset): verified all covered non-trellis formats unchanged (`all ok`).
   - `STRATA_EXPERT_I8_TQ=1`: passed (`all ok`), including `TQ2_T/TQ2_T` `512x256` (`rel RMS 2.492e-03`), `2560x640` (`2.593e-03`), `512x256 had128` (`2.142e-03`), and `2560x640 had128` (`2.260e-03`) across tiles `{2, 3, 4, 8}`, `N8`, `carved`, and `STRATA_I8_SMEM_LIMIT`.

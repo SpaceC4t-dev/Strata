@@ -4194,13 +4194,16 @@ bool tq_stage_on() {
 // token) gate/up 221 -> 140 us and down 182 -> 86 us.  Bitwise the same sums as before.  STRATA_TQ_STAGE=0 or STRATA_TQ_SUB8=0 turn it off
 // (CUDA only: the AMD builds keep the old kernels), STRATA_IQ_STAGE_GRID=0 as for every staged table.
 bool tq_sub8_on() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_TQ_SUB8");
+        return v != nullptr && v[0] != '\0' ? (v[0] != '0' ? 1 : 0) : -1;
+    }();
 #if defined(__HIPCC__)
-    return false;
+    return env == 1 && g_stage_grid && !g_no_sub16_gu;
 #else
+    if (env == 0) return false;
     static const bool on = [] {
         const char* v = std::getenv("STRATA_TQ_STAGE");
-        if (v != nullptr && v[0] == '0') return false;
-        v = std::getenv("STRATA_TQ_SUB8");
         return !(v != nullptr && v[0] == '0');
     }();
     return on && g_stage_grid && !g_no_sub16_gu && !tq_stage_on();
