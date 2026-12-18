@@ -6193,7 +6193,6 @@
     "docs/NOTES_RX6800_QWEN4.md:1441",
     "docs/AMD_HIP.md:297",
     "docs/DETAILS.md:372",
-    "docs/NOTES_RX6800_GYRO.md:234",
     "docs/bench-results/2026-10-04-rdna2-helper-pcie-share/README.md:8",
     "docs/bench-results/2026-10-04-rdna2-pre75-attention/README.md:96",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:95",
@@ -9484,7 +9483,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 8324,
+     "line": 8329,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10991,7 +10990,9 @@
     "docs/NOTES_RX6800_GYRO.md:136",
     "docs/NOTES_RX6800_GYRO.md:148",
     "docs/NOTES_RX6800_GYRO.md:149",
-    "docs/NOTES_RX6800_GYRO.md:211"
+    "docs/NOTES_RX6800_GYRO.md:213",
+    "docs/NOTES_RX6800_GYRO.md:236",
+    "docs/NOTES_RX6800_GYRO.md:237"
    ],
    "status": "opt-in",
    "owner": "kernels",
@@ -11204,7 +11205,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7971,
+     "line": 7976,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -11264,13 +11265,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7989,
+     "line": 7994,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 8011,
+     "line": 8016,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -11412,7 +11413,6 @@
     "docs/QWEN4_35B.md:425",
     "docs/NOTES_RX6800_NEXT_OPTIMIZATIONS.md:26",
     "docs/NOTES_RX6800_NEXT_OPTIMIZATIONS.md:69",
-    "docs/NOTES_RX6800_GYRO.md:234",
     "docs/bench-results/2026-10-07-v100-decode-kernels/README.md:9",
     "docs/bench-results/2026-10-07-v100-decode-kernels/README.md:95"
    ],
@@ -16203,7 +16203,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 8103,
+     "line": 8108,
      "backend": "cuda-hip",
      "fn": "env_on"
     }
@@ -20004,7 +20004,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 8242,
+     "line": 8247,
      "backend": "hip",
      "fn": "env_on"
     },
@@ -24725,7 +24725,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7723,
+     "line": 7724,
      "backend": "cuda-hip",
      "fn": "i8_env_int"
     }
@@ -25009,7 +25009,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7723,
+     "line": 7724,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -25020,15 +25020,15 @@
    "engine_sets": [
     {
      "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 352
-    },
-    {
-     "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 361
+     "line": 354
     },
     {
      "file": "engine/src/kernels/native_i8_parity.cpp",
      "line": 363
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 365
     }
    ],
    "engine_defaults": [],
@@ -25123,7 +25123,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/i8_expert.cuh",
-     "line": 1386,
+     "line": 1436,
      "backend": "cuda-hip",
      "fn": "i8_env_int"
     }
@@ -25134,23 +25134,23 @@
    "engine_sets": [
     {
      "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 309
-    },
-    {
-     "file": "engine/src/kernels/native_i8_parity.cpp",
      "line": 311
     },
     {
      "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 340
+     "line": 313
     },
     {
      "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 343
+     "line": 342
     },
     {
      "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 403
+     "line": 345
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 405
     }
    ],
    "engine_defaults": [],
@@ -25177,7 +25177,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7678,
+     "line": 7679,
      "backend": "cuda-hip",
      "fn": "i8_env_int"
     }
@@ -25188,15 +25188,15 @@
    "engine_sets": [
     {
      "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 339
+     "line": 341
     },
     {
      "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 342
+     "line": 344
     },
     {
      "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 405
+     "line": 407
     }
    ],
    "engine_defaults": [],
@@ -36979,8 +36979,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/NOTES_RX6800_QWEN4.md:1404",
-    "docs/NOTES_RX6800_NEXT_OPTIMIZATIONS.md:26",
-    "docs/NOTES_RX6800_GYRO.md:234"
+    "docs/NOTES_RX6800_NEXT_OPTIMIZATIONS.md:26"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -47473,7 +47472,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7811,
+     "line": 7816,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50182,7 +50181,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 8346,
+     "line": 8351,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50215,7 +50214,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 8145,
+     "line": 8150,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55688,7 +55687,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 8893,
+     "line": 8898,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -65140,7 +65139,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7606,
+     "line": 7607,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -70030,7 +70029,8 @@
     "docs/NOTES_RX6800_NEXT_OPTIMIZATIONS.md:115",
     "docs/NOTES_RX6800_GYRO.md:186",
     "docs/NOTES_RX6800_GYRO.md:199",
-    "docs/NOTES_RX6800_GYRO.md:210"
+    "docs/NOTES_RX6800_GYRO.md:215",
+    "docs/NOTES_RX6800_GYRO.md:234"
    ],
    "status": "opt-in",
    "owner": "rx6800",
@@ -80303,8 +80303,8 @@
    "doc_mentions": [
     "docs/release-notes-0.2.2.md:36",
     "docs/NOTES_RX6800_GYRO.md:197",
-    "docs/NOTES_RX6800_GYRO.md:208",
-    "docs/NOTES_RX6800_GYRO.md:209"
+    "docs/NOTES_RX6800_GYRO.md:232",
+    "docs/NOTES_RX6800_GYRO.md:233"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -80600,13 +80600,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7974,
+     "line": 7979,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 8015,
+     "line": 8020,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -82306,7 +82306,6 @@
     "docs/NOTES_RX6800_QWEN4.md:1496",
     "docs/DETAILS.md:372",
     "docs/NOTES_RX6800_GYRO.md:178",
-    "docs/NOTES_RX6800_GYRO.md:234",
     "docs/bench-results/2026-10-07-v100-decode-kernels/README.md:59",
     "docs/bench-results/2026-10-12-p40-sm61-kernels/README.md:44",
     "docs/bench-results/2026-10-12-p40-sm61-kernels/README.md:141"

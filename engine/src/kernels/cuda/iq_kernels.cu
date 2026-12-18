@@ -7598,7 +7598,8 @@ bool native_expert_i8_tq_enabled() noexcept {
 
 bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
     const bool tq_on = native_expert_i8_tq_enabled();
-    const bool tq_pair = L.gu_type == 144 || L.d_type == 144;
+    const auto is_tq = [](int t) { return t == 144 || t == 145 || t == 146; };
+    const bool tq_pair = is_tq(L.gu_type) || is_tq(L.d_type);
     const bool had_ok = L.had_block == 0 || (tq_on && hadamard_block_ok(L.had_block, L.n_ff));
     if ((!tq_on && tq_pair) || !had_ok) return false;
 #ifdef STRATA_Q4_OPT   // qwen4-opt: Q4_K (type 12) as the down type, needs a whole number of 256-value super-blocks like Q5_K / Q6_K, and STRATA_Q4_OPT != 0
@@ -7735,6 +7736,8 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
         case 14: i8_launch<14, true>(tm, a, s); break;
         case 8: i8_launch<8, true>(tm, a, s); break;
         case 144: i8_launch<144, true>(tm, a, s); break;
+        case 145: i8_launch<145, true>(tm, a, s); break;
+        case 146: i8_launch<146, true>(tm, a, s); break;
         default: i8_launch<22, true>(tm, a, s); break;
     }
     check("native_expert_i8/gu");
@@ -7760,6 +7763,8 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     else if (L.d_type == 22) i8_launch<22, false>(tm, a, s);
     else if (L.d_type == 23) i8_launch<23, false>(tm, a, s);
     else if (L.d_type == 144) i8_launch<144, false>(tm, a, s);
+    else if (L.d_type == 145) i8_launch<145, false>(tm, a, s);
+    else if (L.d_type == 146) i8_launch<146, false>(tm, a, s);
     else i8_launch<42, false>(tm, a, s);
     check("native_expert_i8/down");
 }

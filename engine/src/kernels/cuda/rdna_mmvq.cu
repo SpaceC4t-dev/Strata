@@ -543,6 +543,8 @@ bool rdna_q80_dpp_env() {
 
 bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
     if ((!rdna_q6k_enabled() && !rdna_q80_dpp_env()) || ncols < 1 || ncols > 7 || (n_in % 32) != 0 || n_out <= 0) return false;
+    // Skip DPP 8-row/CTA launch when n_out < 512 would underfill 60-CU GPUs (e.g. HC down 320 -> 40 CTAs).
+    if (n_out < 512 && !strata::core::halo_q4_fast()) return false;
     const auto* wb = static_cast<const Q80*>(w);
     const auto* x = static_cast<const Q81*>(xq);
     const unsigned blocks = (unsigned) ((n_out + 7) / 8);

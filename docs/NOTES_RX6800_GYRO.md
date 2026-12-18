@@ -1,6 +1,6 @@
-# RX 6800 (`gfx1030`) Notes: Qwen3.8-Flash-Next Gyro-M
+# RX 6800 (`gfx1030`) Notes: Qwen3.8-Flash-Next Gyro-M & Gyro-S
 
-Measured runs and next steps for **Qwen3.8-Flash-Next (Gyro-M, `TQ2_0`)** on the **Radeon RX 6800 16 GB (`gfx1030`)** host. See [GYRO.md](GYRO.md) for the Gyro format overview and [NOTES_RX6800_QWEN4.md](NOTES_RX6800_QWEN4.md) / [NOTES_RX6800_NEXT_OPTIMIZATIONS.md](NOTES_RX6800_NEXT_OPTIMIZATIONS.md) for the sibling Qwen4 notes on the same machine.
+Measured runs and next steps for **Qwen3.8-Flash-Next (Gyro-M `TQ2_0` and Gyro-S `TQ1_0`)** on the **Radeon RX 6800 16 GB (`gfx1030`)** host. See [GYRO.md](GYRO.md) for the Gyro format overview and [NOTES_RX6800_QWEN4.md](NOTES_RX6800_QWEN4.md) / [NOTES_RX6800_NEXT_OPTIMIZATIONS.md](NOTES_RX6800_NEXT_OPTIMIZATIONS.md) for the sibling Qwen4 notes on the same machine.
 
 ---
 
@@ -203,32 +203,50 @@ Notice why RX 6800 (`gfx1030`, PCI ID `0x73bf`) previously missed several RDNA2 
 
 ---
 
-## 8. Verification Status
+## 8. Gyro-S (`TQ1_0`: `TQK6` / `TQK7`) on 31.2 GiB RAM + RX 6800 (`2026-12-18`)
 
-- **`tq_pascal_bench --bench` (`STRATA_TQ_SUB8=0` & `STRATA_TQ_SUB8=1`, `gfx1030`):** passed (`0 failures`, identical `SUM` checksums across `TQ2_T`, `TQK6`, `TQK7`, and `TQP5-7`).
+On this `31.2 GiB` host, `Gyro-M` (`29.9 GiB` experts) left `21.7 GiB` outside VRAM and evicted the Linux page cache on longer prompts (`p2_tool`/`p3_2k6`/`p4_16k`), causing multi-second KFD pauses (`1.57–4.85 s`) and major page faults. Switching to **`Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf`** (`58,487,015,808` bytes on `/mnt/nvme/gguf/`, `25,794,969,600` bytes = `24.02 GiB` routed experts, `1,049,600` B per expert across `TQK6` `145` gate/up and `TQK7` `146` down, Hadamard block `128`, `gyro-gyro-s` pack `1.5 GiB`) lets the GPU cache hold **`9,340–9,513` slots (`9.13–9.30 GiB`, `38–39%` of experts)** while the remaining `14.7–14.9 GiB` fit cleanly inside Linux's page cache with `0` major faults.
+
+### Code Changes for `Gyro-S` & Small `Q8_0` Matrices
+
+- **`engine/src/kernels/cuda/i8_expert.cuh` + `iq_kernels.cu` (`TQK6` `145` & `TQK7` `146` in `native_expert_i8`):**
+  - Extended `STRATA_EXPERT_I8_TQ=1` (`native_expert_i8_tq_enabled()`) to cover `TQK6` (`145`, `26` B/128 vals) and `TQK7` (`146`, `30` B/128 vals) across `i8_block_bytes`, `i8_offs`, `i8_load`, `i8_load_bp`, `i8_pack`, `i8_convert`, `i8_launch`, and `native_expert_i8_supported`. Unset behavior stays unchanged.
+- **`engine/src/kernels/cuda/rdna_mmvq.cu` (`rdna_q80_dpp_mmvq` `n_out < 512` threshold):**
+  - Under `STRATA_RDNA_Q80_DPP=1`, narrow matrices (`n_out < 512`, such as `HC down 10240->320` at `40` CTAs on 60 CUs) fall back to the multi-row `small_mmvq` kernel (`9.2 / 10.0 / 11.2 us` at `3 / 4 / 6` cols vs `13.4 / 14.2 / 14.7 us` on `rdna_q80_dpp_kernel` in `q8_gemv_bench`). Note: extending `tq_load_sub8` dynamic-lane `__shfl_sync` to `TQK6`/`TQK7` regressed `tq_pascal_bench` (`104.9 -> 170.4 us` at `m=1`, `215.3 -> 1107.5 us` at `m=8`), so `tq_load_sub8` stays specialized for `TY == 144` (`TQ2_T`) while `145`/`146` already benefit from `row_dot_160_sub8` / `row_dot_40_sub8` + staged `4 KB` LDS (`130.5 -> 104.4 us` at `m=1`).
+
+### Measured Results (`launch-gyro-s-128k`, `bench_gyro.py`)
+
+| Configuration (`gfx1030`, `TQK6`/`TQK7`) | `p1_fib` warm ckpt | `p1_fib` full / post-16k | `p2_tool` (`391`) | `p3_2k6` | `p4_16k` (`KRYPTON-4729`) | Notes / Profile Breakdown |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **`Batch S1`: reserve `1024`, `--spec 6 --draft-conf 0.55` (profiled)** | `54.9 tok/s` | `54.4 tok/s` (`122.8` PP) | `43.5 tok/s` (`128.1` PP) | `39.5 tok/s` (`801.0` PP) | **`1,179.6 tok/s`** PP (`28.3` TG) | `9,340` slots (`9.13 GiB`), **`0` major faults**, `0 ms` KFD pause; `p1` (`64.02 ms/win`): `CPU 27.98`, `jobs 1.07`, `waitCPU 21.42`, `VRAM hits 7.30` (`83.4%` hit) |
+| **`Batch S2`: `+ DOORBELL_STORE=1`, `EXP_MODE=9`, `STAGE_GRID_MMVQ=1`, `DPP n_out>=512` (profiled)** | `53.5 tok/s` | **`57.8 tok/s`** (`119.0` PP) | `43.3 tok/s` (`175.7` PP) | `37.2 tok/s` (`815.6` PP) | **`1,182.9 tok/s`** PP (`28.2` TG) | `0` major faults, `0 ms` KFD pause; `p1` (`64.17 ms/win`, `3.71 tok/win`): `168/178` drafts, `84.4%` hit; `plan+bell` `-0.07` to `-0.11 ms/win` |
+| **`Batch S3`: reserve `850`, `--spec 7 --draft-conf 0.50` (profiled)** | **`58.7 tok/s`** | `55.0 tok/s` (`124.4` PP) | **`44.6 tok/s`** (`145.8` PP) | `35.3 tok/s` (`814.0` PP) | `1,172.1 tok/s` PP (`23.9` TG) | `9,513` slots (`9.30 GiB`) pushed `p1` hit rate to **`86.3%`** (`CPU 24.93 ms`, `waitCPU 18.85 ms`, `111 ms` KFD pause on `16K`) |
+| **Clean Final (`launch-gyro-s-128k`: reserve `850`, `--spec 6 --draft-conf 0.55`, no profile)** | **`69.0 tok/s`** (`55.7` pass 1) | **`56.3 tok/s`** (`128.8` PP) | `36.0 tok/s` (`156.6` PP) | `33.6 tok/s` (`789.0` PP) | **`1,187.3 tok/s`** PP (`27.4` TG) | `p1_fib` ckpt: `230` tok in `3333 ms` (**`91.4%`** hit, `168/177` drafts, `0 ms` pause); post-16k `p1`: **`87.8%`** hit; `p4_16k`: `15,618` tok in `13,155 ms` (`0 ms` KFD pause) |
+
+Compared to the final tuned `Gyro-M` run (`43.4 tok/s` warm `p1_fib`, `14.6` `p2_tool`, `23.2` `p3_2k6`, `968.0 tok/s` `p4_16k` PP), `Gyro-S` delivers **`+59%` peak warm TG** (`43.4 -> 69.0 tok/s`), **`+80%` cold `p1_fib` TG** (`31.2 -> 56.3 tok/s`), **`+45%` to `+70%` mixed prompt TG** (`p3_2k6` `23.2 -> 33.6–39.5 tok/s`, `p2_tool` `14.6 -> 36.0–44.6 tok/s`), and **`+23%` end-to-end 16K prefill** (`968.0 -> 1,187.3 tok/s`).
+
+---
+
+## 9. Verification Status
+
+- **`tq_pascal_bench` (`STRATA_TQ_SUB8=0` & `STRATA_TQ_SUB8=1`, `gfx1030`):** passed (`0 failures`, identical `SUM` checksums across `TQ2_T`, `TQK6`, `TQK7`, and `TQP5-7`; `--bench` on `16` groups of `TQK6`/`TQK7` improved `130.5 -> 104.4 us` at `m=1` and `321.1 -> 215.1 us` at `m=8`).
 - **`native_grouped_parity` (`STRATA_TQ_SUB8=1 ./build-fn/native_grouped_parity`, `gfx1030`):** passed (`0 failures`, bitwise equal across IQ/Q2/Q3/Q4/Q5/Q6/Q8 grouped shapes).
 - **`native_dense_types_parity` (`STRATA_RDNA_Q80_DPP=1 ./build-fn/native_dense_types_parity`, `gfx1030`):** passed (`0 failures`, `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`IQ4_*`/`Q2_0`/`Q3_K`/`Q5_0` `4-col == 1-col bitwise: yes`).
-- **`native_i8_parity` (`STRATA_EXPERT_I8_TQ=1 ./build-fn/native_i8_parity`, `gfx1030`):** passed (`all ok`), including `TQ2_T/TQ2_T` `512x256` (`rel RMS 2.492e-03`), `2560x640` (`2.593e-03`), `512x256 had128` (`2.142e-03`), and `2560x640 had128` (`2.260e-03`).
-- **`fused_tq_default_test` & `fused_tq_hip_test`:** passed (`all checks passed` / `ok`).
+- **`native_i8_parity` (`build-fn/native_i8_parity`, `gfx1030`):**
+  - Default mode (`STRATA_EXPERT_I8_TQ` unset): passed (`all ok`).
+  - `STRATA_EXPERT_I8_TQ=1`: passed (`all ok`), covering `TQ2_T/TQ2_T` (`rel RMS 2.142e-03–2.593e-03`) and **`TQK6/TQK7`** `512x256` (`2.622e-03`), `2560x640` (`2.570e-03`), `512x256 had128` (`2.207e-03`), and `2560x640 had128` (`2.288e-03`).
+- **`iq_multi_parity`, `fused_tq_default_test`, `fused_tq_hip_test`, `tqp_cpu_test`:** passed (`0 failures` / `all checks passed` / `ok`; AVX-512 subcase in `tqp_cpu_test` skipped on Ryzen 3700X).
 - **Trellis CPU/oracle tests (`tq_cpu_parity`, `native_expert_parity`):** skipped (`77`, `build-fn` uses upstream `ggml` without `STRATA_ORACLE_GGML_DIR` trellis traits).
 - **Offline Python/Docs validation (`python3 -m unittest tools/test_settings_register.py`, `python3 tools/check --only docs`):** passed (`17/17` OK; `docs` `7/7` passed, `0` failed, `0` skipped).
 - **Not run:** `terminal/tools/test_qwen4_intake.py` (system Python lacks `regex`).
 
 ---
 
-## 9. What's Next
-
-### A. Remaining Model & Drafter Experiments
-
-1. **Test `Gyro-S` (`TQ1_0`, `27.6 GB` total VRAM + RAM) on this `31.2 GiB` host:**
-   - Per [GYRO.md](GYRO.md#sizes), `Gyro-S` needs `27.6 GB` combined VRAM + RAM vs `Gyro-M`'s `35 GB`. Adding `TQK6` (`145`) and `TQK7` (`146`) to `i8_expert.cuh` alongside `TQ2_T` would let `Gyro-S` keep `i8` PP speed while reducing NVMe page faults in TG.
-2. **A/B MTP vs DFlash2 (`~1.1 GiB` VRAM):**
-   - DFlash2 takes `688 MiB` VRAM + `443 MiB` reserved (`~900` expert slots). If an MTP pack for `flash_next` is prepared, test whether `+900` VRAM expert slots beat DFlash2's `80–94%` acceptance rate.
-
-### B. Engine & Kernel Work
+## 10. What's Next
 
 1. **End-to-end oracle validation on `gfx1030`:**
-   - Configure a build with `STRATA_ORACLE_GGML_DIR` (agention llama.cpp fork) to run `tq_cpu_parity` and `native_expert_parity` (`--load-check` and layer-level checks) on `Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf`.
-2. **Decode & `Gyro-S` work (`gfx1030`):**
-   - **Prefill:** Add `TQK6` (`145`) and `TQK7` (`146`) to `i8_expert.cuh` for `Gyro-S`, or test `GG=1` with `tm=4` (`32.7 KB` LDS -> 2 WGs/CU).
-   - **Decode:** [iq_kernels.cu](../engine/src/kernels/cuda/iq_kernels.cu#L1050-L1054) excludes `gfx1030` from `STRATA_IQ_W32_DPP` / `hip_lds_barrier()`. Profile GPU decode with `STRATA_VERIFY_PROFILE=1` / `STRATA_DECODE_TIMING=1` and A/B `STRATA_EXP_MODE=9` / `STRATA_IQ_STAGE_GRID_MMVQ=1` once storage/RAM misses are reduced, using the same methodology as [NOTES_RX6800_NEXT_OPTIMIZATIONS.md](NOTES_RX6800_NEXT_OPTIMIZATIONS.md).
+   - Configure a build with `STRATA_ORACLE_GGML_DIR` (agention llama.cpp fork) to run `tq_cpu_parity` and `native_expert_parity --load-check` on `Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf`.
+2. **A/B MTP vs DFlash2 (`~1.0–1.1 GiB` VRAM):**
+   - With `Gyro-S` already reaching `86–91%` VRAM hit rate at `9,513` slots, `~1,000` extra expert slots from an MTP pack (if prepared for `flash_next`) would put `>42%` of all experts in VRAM, trading against DFlash2's `62–95%` window acceptance rate.
+3. **Remaining micro-optimizations (`gfx1030`):**
+   - Test `STRATA_I8_GG=1` with `tm=4` (`32.7 KB` LDS -> 2 WGs/CU) for prefill and `STRATA_IQ_W32_DPP` / `hip_lds_barrier()` removal on `gfx1030` decode; evaluate coalesced 32-bit loads without dynamic-lane `__shfl_sync` for `TQK6`/`TQK7`.
