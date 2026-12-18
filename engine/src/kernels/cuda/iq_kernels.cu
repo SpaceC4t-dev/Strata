@@ -890,6 +890,31 @@ __device__ __forceinline__ TqLane tq_load(const void* __restrict__ vbq, int kbx,
     r.d = tq_h2f(STRATA_TQ_LD16(&b->d));
     return r;
 }
+// Loads 16 TQ2_T weights for an 8-lane sub-warp using a single 32-bit aligned(2) read per lane
+// and an intra-8-lane shuffle for the 1-byte trellis state overlap across lane boundaries.
+template<int TY, bool STAGED = false>
+__device__ __forceinline__ TqLane tq_load_sub8(const void* __restrict__ vbq, int kbx, int t, const uint16_t* __restrict__ s_lut = nullptr) {
+#if defined(__HIPCC__)
+    if constexpr (TY == 144 && STAGED) {
+        typedef uint32_t u32_tq_a2_t __attribute__((aligned(2), may_alias));
+        const auto* b = (const typename TqInfo<144>::block_t*) vbq + kbx;
+        const uint32_t w = *reinterpret_cast<const u32_tq_a2_t*>(b->qs + 4 * t);
+        const uint32_t b0 = w & 0xFFu, b1 = (w >> 8) & 0xFFu, b2 = (w >> 16) & 0xFFu, b3 = w >> 24;
+        const uint32_t prev = (uint32_t) __shfl_sync(0xffffffffu, (int) b3, ((int) threadIdx.x & ~7) | ((t + 7) & 7));
+        const uint32_t s[4] = {(prev << 8) | b0, (b0 << 8) | b1, (b1 << 8) | b2, (b2 << 8) | b3};
+        TqLane r;
+        const uint16_t* lut = s_lut;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t x = (s[i] & TQ_STATE_MASK) * 0x9e3779b1u;
+            r.q[i] = (int) ((uint32_t) lut[x >> 21] | ((uint32_t) lut[(x >> 10) & 2047u] << 16));
+        }
+        r.d = tq_h2f(STRATA_TQ_LD16(&b->d));
+        return r;
+    }
+#endif
+    return tq_load<TY, STAGED>(vbq, kbx, 4 * t, s_lut);
+}
 __device__ __forceinline__ float tq_apply(const TqLane& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
     const int l = iqs / 4;
     const block_q8_1* b8 = bq8_1 + l / 2;
@@ -1916,6 +1941,10 @@ template<int TY> struct SplitTq {
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         return tq_load<TY, STAGE_GRID>(vbq, kbx, iqs, (const uint16_t*) s_grid);
     }
+    template<bool STAGE_GRID = false>
+    __device__ static W load_sub8(const void* __restrict__ vbq, int kbx, int t, const uint32_t* __restrict__ s_grid = nullptr) {
+        return tq_load_sub8<TY, STAGE_GRID>(vbq, kbx, t, (const uint16_t*) s_grid);
+    }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) { return tq_apply(r, bq8_1, iqs); }
 };
 template<> struct Split<144> : SplitTq<144> {};
@@ -1929,6 +1958,10 @@ template<int TY> struct SplitTqp {
     template<bool STAGE_GRID = false>   // (no grid table to stage: the codebook is read where it is)
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         return tq_load_tqp<TY>(vbq, kbx, iqs);
+    }
+    template<bool STAGE_GRID = false>
+    __device__ static W load_sub8(const void* __restrict__ vbq, int kbx, int t, const uint32_t* __restrict__ = nullptr) {
+        return tq_load_tqp<TY>(vbq, kbx, 4 * t);
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) { return tq_apply(r, bq8_1, iqs); }
 };
@@ -1961,6 +1994,15 @@ __device__ __forceinline__ void row_dot_multi(const uint8_t* row, const block_q8
         if (EXACT_N || c < n) s[c] = warp_sum(s[c]);
 }
 
+// Loads one sub-warp weight item via the 8-lane coalesced path for staged TQ2_T and falls back to Split<TY>::load.
+template<int TY, bool STAGE_GRID>
+__device__ __forceinline__ typename Split<TY>::W split_load_sub8(const uint8_t* row, int kbx, int iqs, int t,
+                                                                 const uint32_t* __restrict__ s_grid) {
+    using S = Split<TY>;
+    if constexpr (TY == 144 && STAGE_GRID) return S::template load_sub8<STAGE_GRID>(row, kbx, t, s_grid);
+    else return S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+}
+
 // 8-lane sub-warp row dot for K = nb * ipb == 40 (TD == 20, IQ4_NL with n_ff == 640):
 // 4 rows per warp (32 rows per 256-thread block), 100% active lanes, bitwise identical addition tree to row_dot_multi.
 template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
@@ -1972,14 +2014,14 @@ __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_
     for (int c = 0; c < NC; ++c) s[c] = 0.0f;
     for (int k = t; k < 40; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+        const typename S::W w = split_load_sub8<TY, STAGE_GRID>(row, kbx, iqs, t, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
     }
     {
         const int k = t + 16, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+        const typename S::W w = split_load_sub8<TY, STAGE_GRID>(row, kbx, iqs, t, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             if (EXACT_N || c < n) {
@@ -1994,14 +2036,14 @@ __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_
     for (int c = 0; c < NC; ++c) s8[c] = 0.0f;
     {
         const int k = t + 8, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+        const typename S::W w = split_load_sub8<TY, STAGE_GRID>(row, kbx, iqs, t, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) s8[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
     }
     {
         const int k = t + 24, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+        const typename S::W w = split_load_sub8<TY, STAGE_GRID>(row, kbx, iqs, t, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             if (EXACT_N || c < n) {
@@ -2153,7 +2195,7 @@ __device__ __forceinline__ void row_dot_160_sub8(const uint8_t* row, const block
 #pragma unroll
         for (int v = 0; v < 4; ++v) {
             const int kbx = v + 4 * j, iqs = F::step * t;
-            const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+            const typename S::W w = split_load_sub8<TY, STAGE_GRID>(row, kbx, iqs, t, s_grid);
 #pragma unroll
             for (int c = 0; c < NC; ++c)
                 if (EXACT_N || c < n) p[v][c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);

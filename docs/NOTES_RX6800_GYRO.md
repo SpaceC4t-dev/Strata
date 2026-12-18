@@ -182,27 +182,36 @@ Notice why RX 6800 (`gfx1030`, PCI ID `0x73bf`) previously missed several RDNA2 
 | **`+ TQ_SUB8=1` (opt-in HIP 8-lane `gu`+`down`)** | `37.3 tok/s` (cold) / `39.9` (reused) | `29.8–30.2 tok/s` | **`30.2 tok/s`** | Bitwise identical (`native_grouped_parity` 0 failures); `p3_2k6`: `VRAM hits 4.85 ms` (`56.86 ms` GPU, `65.16 ms/win`) |
 | **`+ --spec 6 --draft-conf 0.55` (kept, w/ profile)** | **`40.9 tok/s`** (cold prompt) | **`31.4 tok/s`** | **`31.6 tok/s`** | `72.77 ms/win` (`avg T 3.21`, **`2.98 tok/win`**, `168/188` = `89.4%` accept; `p3`: `71/94`) |
 | **`--spec 6 --draft-conf 0.55` (clean, no profile)** | **`45.3 tok/s`** (warm ckpt) / `31.2` (post-16k) | — | `26.1 tok/s` (`p4`: `KRYPTON-4729`) | Clean `p4_16k` evicted page cache (`3.62 s` KFD pause), after which steady-state warm `p1_fib` hit `45.3 tok/s` (`164/179`) |
+| **`+ tq_load_sub8` + `MK=0` + `DPP=1` + `IO_PF_GATE=0` + `--vram-reserve-mib 1024` (clean final)** | **`43.4 tok/s`** (warm ckpt) | `14.6 tok/s` (`391`; `4.85 s` KFD pause) | **`23.2 tok/s`** (`p4`: `968.0 tok/s` PP, `24.9` TG, `KRYPTON-4729`) | `p1_fib`: `164/186` drafts, `80.0%` hit, `0 ms` GPU pause; `p4_16k`: `15618` tokens in `16.13 s` (`~1073 tok/s` net excl. `1.57 s` KFD pause); profiled `Batch 7C/7E` hit `42.5 / 41.1 tok/s` (`66.86–68.63 ms/win`) and cut GDN dense from `9.91` (`MK=1`) to `7.23–7.32 ms/win` (`-26%`) |
+| *Rejected: `STRATA_RDNA_Q80_DPP=2` (2 rows/wave)* | `34.6 tok/s` (`p1` post-`2k6`) | `21.9 tok/s` | `24.0 tok/s` | `q8_gemv_bench` showed `-2%` at `1–4` cols but a heavy register-spill cliff at `6` cols (`GDN qkv`: `69.4 -> 102.7 us`, `gate`: `45.2 -> 70.2 us`, `head`: `1736.8 -> 2125.3 us`) |
+| *Rejected: `native_gu_tq_sub8_kernel` (`s_xq` LDS + `rowch=4`)* | — | — | — | Shrinking gate/up grid `40 -> 10` blocks/group hurt CU occupancy (`VRAM hits`: `6.33 -> 7.04 ms/win`, `0.255 -> 0.277 ms/hit`) |
+| *Rejected: `STRATA_COLD_OVERLAP=0`* | `30.3 tok/s` (warm) | `13.0 tok/s` | `14.0 tok/s` | Disabling background mmap page-cache reads serialized `jobs` (`71.8–148.7 ms/win`) |
+| *Rejected: `--pool-workers 14 --pool-affinity all`* | `36.2 tok/s` (warm) | `10.2 tok/s` | `12.4 tok/s` | SMT contention + fighting `STRATA_AUX_CPUS=8-15` I/O threads |
 | *Rejected: `--spec 6 --draft-conf 0.35`* | `37.4 tok/s` | `17.2 tok/s` | `24.5 tok/s` | Tail drafts (`avg T 3.92`, `76/132` on `p3`) fanned out misses (`CPU 40.02 ms`, `jobs 11.77 ms`, `88.38 ms/win`) |
 | *Rejected: `STRATA_HC_Q8=1` + `DEVICE_HITS=1`* | corrupted output | `16.1 tok/s` | `37.5 tok/s` | Uncalibrated `Q8_0` HC projections degraded Polish CoT into a `1-2-3-4...` counting loop (`198/201` bogus accepts) |
 | *Rejected: `STRATA_MMAP_PCIE=1` (bounce DMA)* | `34.8 tok/s` | `25.2 tok/s` | `21.0 tok/s` | Assembling 3 disjoint GGUF slices + pinned bounce serialized `plan` (`0.1 -> 21.6 ms`), `waitA` (`16.5 ms`), and `waitB` (`10.6 ms`), wiping out the `-10 ms` CPU saving |
 
 #### Code & Switch Summary for Decode
 
-- **`engine/src/kernels/cuda/iq_kernels.cu` (`tq_sub8_on()`):** Enabled opt-in `STRATA_TQ_SUB8=1` on HIP builds (default remains off so behavior without the env var is unchanged), switching `TQ2_T` (`144`) gate/up to `row_dot_160_sub8` (`32` rows per 256-thread block, wave32 DPP `subwarp_sum<8>`) with staged `4 KB` LDS `tq_lut_i8`, alongside `native_down_multi_kernel<144, true, true>`.
-- **Where decode time goes at `--draft-conf 0.55` (`p1_fib` `72.77 ms/window`):** Host `per-layer CPU + jobs` (`32.37 + 6.29 ms`) drives `GPU waitCPU 31.05 ms` (`48%` of GPU time), followed by `mk_gdn_dense` (`STRATA_MEGAKERNEL=1`, labeled `q8+qkv/q-idx gemv` `9.46 ms`, reading `~2.2 GB` of `Q8_0` GDN weights at `~230–280 GB/s`), `VRAM hits 6.33 ms`, `plan+bell 4.19 ms`, and `hc-read0 2.86 ms`. With `~18–22%` CPU misses read via `--mmap-experts` over DDR4, further large decode gains require either shrinking host/VRAM footprint (`Gyro-S` in RAM) or faster `TQ2_T` CPU/dense `Q8_0` paths.
+- **`engine/src/kernels/cuda/iq_kernels.cu` (`tq_sub8_on()`, `tq_load_sub8()`, `split_load_sub8()`):**
+  - Enabled opt-in `STRATA_TQ_SUB8=1` on HIP builds (default remains off so behavior without the env var is unchanged), switching `TQ2_T` (`144`) gate/up to `row_dot_160_sub8` (`32` rows per 256-thread block, wave32 DPP `subwarp_sum<8>`) with staged `4 KB` LDS `tq_lut_i8`, alongside `native_down_multi_kernel<144, true, true>`.
+  - Added `tq_load_sub8` / `split_load_sub8` for staged `TQ2_T` on HIP: replaces per-lane 16-bit+8-bit overlapping reads with a single `uint32_t __attribute__((aligned(2)))` load plus intra-8-lane `__shfl_sync` for the trailing overlap byte. On `./build-fn/tq_pascal_bench --bench` (`16` groups of `TQ2_T/TQ2_T`), this improved bandwidth from `161 -> 198 GB/s` (`m=1`, `129.7 -> 105.3 us`), `98 -> 164 GB/s` (`m=4`, `213.7 -> 127.2 us`), and `56 -> 95 GB/s` (`m=8`, `372.0 -> 218.8 us`) with bit-identical `SUM` checksums (`41a6509bb0c0d514`, `7124400426add74e`, `0 failures`). `STRATA_TQ_ROWCH` A/B confirmed the default `4` beats `2` (`106.9 us`) and `1` (`110.7 us`).
+- **`STRATA_MEGAKERNEL=0` + `STRATA_RDNA_Q80_DPP=1`:**
+  - Disabling the GDN dense megakernel (`mk_gdn_dense`) in favor of separate `rdna_q80_dpp_mmvq` GEMVs + `conv`/`ab`/`rec` cut GDN dense stages from `9.91 ms/win` to `7.23–8.18 ms/win` (`-18%` to `-27%`), and `q8_gemv_bench` measured `DPP=1` at `386–497 GB/s` across `1–6` columns.
+- **File tier & VRAM balance (`--vram-reserve-mib 1024`, `STRATA_IO_PF_GATE=0`):**
+  - On this `16 GiB` desktop GPU (`563 MiB` physical free under `--vram-reserve-mib 700`), bumping `--vram-reserve-mib` to `1024` (`884 MiB` free) eliminated KFD memory-move pauses on `p1_fib` (`42.5–43.4 tok/s`). Keeping `STRATA_IO_PF_GATE=0` prevents short-prompt warmups (`<25%` read-ahead hit ratio) from locking out decode read-ahead on subsequent longer prompts (`p3_2k6`: `14.3 -> 20.5 tok/s`).
 
 ---
 
 ## 8. Verification Status
 
+- **`tq_pascal_bench --bench` (`STRATA_TQ_SUB8=0` & `STRATA_TQ_SUB8=1`, `gfx1030`):** passed (`0 failures`, identical `SUM` checksums across `TQ2_T`, `TQK6`, `TQK7`, and `TQP5-7`).
 - **`native_grouped_parity` (`STRATA_TQ_SUB8=1 ./build-fn/native_grouped_parity`, `gfx1030`):** passed (`0 failures`, bitwise equal across IQ/Q2/Q3/Q4/Q5/Q6/Q8 grouped shapes).
-- **`native_i8_parity` (`build-fn/native_i8_parity`, `gfx1030`):**
-  - Default mode (`STRATA_EXPERT_I8_TQ` unset): verified all covered non-trellis formats unchanged (`all ok`).
-  - `STRATA_EXPERT_I8_TQ=1`: passed (`all ok`), including `TQ2_T/TQ2_T` `512x256` (`rel RMS 2.492e-03`), `2560x640` (`2.593e-03`), `512x256 had128` (`2.142e-03`), and `2560x640 had128` (`2.260e-03`) across tiles `{2, 3, 4, 8}`, `N8`, `carved`, and `STRATA_I8_SMEM_LIMIT`.
-- **`fused_tq_default_test`, `fused_tq_hip_test`, `tqp_cpu_test` (native & `STRATA_FORCE_AVX2=1`):** passed (`0 failures`, bitwise equal for types `144..149`).
-- **Trellis CPU/oracle tests (`tq_cpu_parity`, `native_expert_parity --synthetic tq2_t/tq2_t`):** skipped (`build-fn` uses upstream `ggml` without `STRATA_ORACLE_GGML_DIR` trellis traits; `native_expert_parity` against GGUF / `--load-check` segfaults without oracle traits).
-- **Offline Python Gyro/TQP tests (passed `15/15`):** [test_setup_gyro.py](../terminal/tools/test_setup_gyro.py), [test_gguf_tqp.py](../terminal/tools/test_gguf_tqp.py), and [test_tqp_ref.py](../terminal/tests/core/test_tqp_ref.py).
-- **Docs validation (`python3 tools/check --only docs`):** passed (`7/7`).
+- **`native_dense_types_parity` (`STRATA_RDNA_Q80_DPP=1 ./build-fn/native_dense_types_parity`, `gfx1030`):** passed (`0 failures`, `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`IQ4_*`/`Q2_0`/`Q3_K`/`Q5_0` `4-col == 1-col bitwise: yes`).
+- **`native_i8_parity` (`STRATA_EXPERT_I8_TQ=1 ./build-fn/native_i8_parity`, `gfx1030`):** passed (`all ok`), including `TQ2_T/TQ2_T` `512x256` (`rel RMS 2.492e-03`), `2560x640` (`2.593e-03`), `512x256 had128` (`2.142e-03`), and `2560x640 had128` (`2.260e-03`).
+- **`fused_tq_default_test` & `fused_tq_hip_test`:** passed (`all checks passed` / `ok`).
+- **Trellis CPU/oracle tests (`tq_cpu_parity`, `native_expert_parity`):** skipped (`77`, `build-fn` uses upstream `ggml` without `STRATA_ORACLE_GGML_DIR` trellis traits).
+- **Offline Python/Docs validation (`python3 -m unittest tools/test_settings_register.py`, `python3 tools/check --only docs`):** passed (`17/17` OK; `docs` `7/7` passed, `0` failed, `0` skipped).
 - **Not run:** `terminal/tools/test_qwen4_intake.py` (system Python lacks `regex`).
 
 ---
