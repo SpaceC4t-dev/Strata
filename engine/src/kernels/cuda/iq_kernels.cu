@@ -7581,6 +7581,16 @@ void native_expert_i8_quantize(const float* x, int64_t n_rows, int64_t n_cols, v
     check("native_expert_i8_quantize");
 }
 
+void native_expert_i8_hadamard_quantize(const float* x, int64_t n_rows, int64_t n_cols, const float* signs, void* y, void* stream) {
+    if (n_rows <= 0 || n_cols <= 0) return;
+    if (n_cols % 128 != 0) { std::fprintf(stderr, "native_expert_i8_hadamard_quantize: %lld columns\n", (long long) n_cols); std::exit(1); }
+    const int64_t wb = n_cols / 128;
+    const size_t n_blocks = (size_t) n_rows * (size_t) wb;
+    const float scale = 1.0f / std::sqrt(128.0f);
+    i8_had128_quantize_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, signs, (block_q8_1*) y, n_blocks, wb, scale);
+    check("native_expert_i8_hadamard_quantize");
+}
+
 namespace {
 struct I8RecArg {
     uint32_t w[kI8PutRecordMax / 4];
@@ -7683,7 +7693,9 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
         default: i8_launch<22, true>(tm, a, s); break;
     }
     check("native_expert_i8/gu");
-    if (L.had_block > 0) {
+    if (L.had_block == 128 && L.n_ff % 128 == 0) {
+        native_expert_i8_hadamard_quantize(h_fp32, cap_entries, L.n_ff, L.d_signs, hq, s);
+    } else if (L.had_block > 0) {
         hadamard_rows(h_fp32, h_fp32, cap_entries, L.n_ff, L.had_block, L.d_signs, s);
         native_expert_i8_quantize(h_fp32, cap_entries, L.n_ff, hq, s);
     }

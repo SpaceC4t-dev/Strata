@@ -136,7 +136,7 @@ Keeping `STRATA_AUX_CPUS=8-15` + `STRATA_PREFILL_ROUTED_STREAM=1` in [gyro-m-128
 Implemented `TQ2_T` (`144`) weight decoding (shared-memory `tq_lut_i8` + `TQ_LUT_I8_SCALE`) and `had_block > 0` (`128`) support inside the grouped `v_dot4_i32_i8` prefill path, gated behind **`STRATA_EXPERT_I8_TQ=1`** so the unset default path remains unchanged:
 
 - **Kernel & prefill files updated:** [i8_expert.cuh](../engine/src/kernels/cuda/i8_expert.cuh), [iq_kernels.cu](../engine/src/kernels/cuda/iq_kernels.cu), [iq_kernels.hpp](../engine/include/strata/kernels/iq_kernels.hpp), [i8_group.hpp](../engine/include/strata/prefill/i8_group.hpp), [prefill.cpp](../engine/src/prefill/prefill.cpp), [stubs_i8.cpp](../engine/metal/src/engine/stubs_i8.cpp), and [native_i8_parity.cpp](../engine/src/kernels/native_i8_parity.cpp).
-- **How Hadamard folding works in `i8`:** `prefill.cpp` rotates `mixed -> m.Xr` once per layer via `hadamard_rows` before `native_expert_i8_quantize`; the gate/up kernel writes FP32 SwiGLU activations into unused `m.GU` space (`h_out`) when `L.had_block > 0`, followed by `hadamard_rows` and `native_expert_i8_quantize` before launching `down`.
+- **How Hadamard folding works in `i8`:** For `had_block == 128`, a wave32 register-butterfly kernel (`i8_had128_quantize_kernel`, zero LDS/barriers) fuses `FWHT-128` + `q8_1` quantization: in [prefill.cpp](../engine/src/prefill/prefill.cpp) it reads `mixed` directly into `m.fr_xq` (skipping `m.Xr` when `!use_mmq && !fz_staged`), and inside `native_expert_i8` ([iq_kernels.cu](../engine/src/kernels/cuda/iq_kernels.cu)) the gate/up kernel writes FP32 SwiGLU into unused `m.GU` space (`h_out`), which `native_expert_i8_hadamard_quantize` rotates and quantizes into `hq` before `down` (non-128 blocks keep `hadamard_rows` + `native_expert_i8_quantize`).
 - **Coverage (`STRATA_I8_COUNT=1`):** `48 of 48` layers and `100.00%` of routed entries (`1,873,440 / 1,873,440` per `3,903`-token chunk; `1,278,240 / 1,278,240` on `p3_2k6`) ran through `native_expert_i8` (with `44/48` layers using the `few-rows` grouped fallback at `95` prompt tokens).
 
 ### `Gyro-M` Benchmark Progression & Timing (`2026-12-18`)
@@ -151,13 +151,22 @@ Implemented `TQ2_T` (`144`) weight decoding (shared-memory `tq_lut_i8` + `TQ_LUT
 | **`+ --prefill 8192` (`tm=8` default, warm)** | — | — | `324.4 -> 608.2 / 36.6` (`4.39 s`) | `749.8 ->` **`1,018.8 / 26.9`** (`15.33 s`, `0.16 s` pause) |
 | **`+ --prefill 8192` + `STRATA_I8_TM=4` (warm)** | — | — | `587.2 / 30.8` (`4.54 s`) | `913.3 / 29.7` (`17.10 s`, `1.51 s` pause) |
 | **`+ --prefill 8192` + `STRATA_I8_TM=2` (warm)** | — | — | `596.7 / 31.5` (`4.47 s`) | `933.9 / 28.0` (`16.72 s`, `0.21 s` pause) |
-| **`+ --prefill 8192` without `SKIP_K=6144` (kept, cold / warm)** | **`62.9 / 19.1`** | **`92.8 / 18.1`** | **`590.3 -> 709.0 / 39.4`** (`3.76 s`) | `816.3 ->` **`1,095.1 / 29.8`** (`14.26 s`, `0.23 s` pause, `KRYPTON-4729`) |
+| **`+ --prefill 8192` without `SKIP_K=6144` (cold / warm)** | **`62.9 / 19.1`** | **`92.8 / 18.1`** | **`590.3 -> 709.0 / 39.4`** (`3.76 s`) | `816.3 ->` **`1,095.1 / 29.8`** (`14.26 s`, `0.23 s` pause, `KRYPTON-4729`) |
+| **`+ --prefill 12288` without `SKIP_K=6144` (warm)** | — | — | `270.8 -> 670.7 / 37.7` (`3.98 s`) | `829.0 ->` **`1,100.2 / 25.2`** (`14.20 s`, `0.20 s` pause) |
+| **`+ fused wave32 i8_had128_quantize` (`--prefill 8192`, kept)** | `57.1 / 21.6` | **`102.4 / 20.3`** (`391`) | **`717.1 / 39.1`** (`3.72 s`, `0.28 s` pause) | **`1,083.9 / 27.8`** (`14.41 s`, `0.44 s` pause -> `13.97 s` / `1,118 tok/s` net) |
+
+### `32K` & `64K` Needle Retrieval (`launch-gyro-m-128k`, `--prefill 8192`, without `SKIP_K=6144`)
+
+| Prompt | Tokens | Prefill speed / wall | KFD pause | Decode speed | Needle recall |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **`n32k`** | `31,378` | `878.5 tok/s` (`35,716 ms`, `~1,025 tok/s` net) | `5,102 ms` | `20.0 tok/s` (`5/9` draft) | **`True`** (`'NEBULA-9184'`) |
+| **`n64k`** | `62,698` | **`1,097.7 tok/s`** (`57,119 ms`) | `370 ms` | `21.6 tok/s` (`4/7` draft) | **`True`** (`'COBALT-6352'`) |
 
 Key takeaways and PP ceiling on `RX 6800`:
 
-1. **Chunk-size sweep after `i8` (`--prefill 4096 -> 6144 -> 8192`):** Once `STRATA_EXPERT_I8_TQ=1` cut GPU MoE time, `15.6K` prefill became staging-limited at `--prefill 4096` (`4` chunks, `104.5 GB`). Increasing to `--prefill 6144` (`953.9 tok/s`) and `--prefill 8192` (`1,018.8 tok/s`) halves the chunk count, borrowing `2,801` cache slots (`3.41 GiB`) during prefill while keeping `876 MiB` free VRAM.
-2. **Tile sweep (`STRATA_I8_TM`):** Default `tm=8` (`I8BSmem`, `128x128` tile, `55.8 KB` LDS) beat `tm=4` (`913.3 tok/s`) and `tm=2` (`933.9 tok/s`) because 4 waves share every LDS activation broadcast. Kept unset (`tm=8` default).
-3. **`K=6144` in `dense_i8.cu` (`STRATA_DENSE_I8_SKIP_K=6144` removed):** With `--vram-reserve-mib 700` preventing KFD VM thrash pauses, removing `SKIP_K=6144` no longer stalled on layer 23 and lifted warm `15.6K` PP from `1,018.8` to **`1,095.1 tok/s`** (`+2.35x` over the `465.4 tok/s` baseline; `p3_2k6` **`709.0 tok/s`**, `p2_tool` `92.8 tok/s`, `p1_fib` `62.9 tok/s`). Diagnostic `STRATA_DENSE_I8_CHECK=16` measured `dense i8 check #7 (N=2560 K=6144)`: `rel_l2 1.572e-02`, `max_rel 2.467e-02`, `nonfinite 0` (vs `0.10–0.77%` on other shapes); `p1_fib`, `p2_tool` (`'391'`), and `p4_16k` (`'KRYPTON-4729'`) all passed, though long-context quality with `K=6144` int8 vs `SKIP_K=6144` remains worth spot-checking on longer needles.
+1. **Chunk-size sweep (`--prefill 4096 -> 6144 -> 8192 -> 12288`):** Increasing `--prefill` to `8192` dropped `host staging` (`15,611` tokens) from `15,836 ms` to **`3,196 ms`** (`STRATA_PREFILL_TIMING=1`), shifting the bottleneck back to GPU compute (`14,374 ms`: `gemm gate/up` `4,156 ms` [`28.9%`], `gdn` `2,586 ms` [`18.0%`], `qsa attn` `2,476 ms` [`17.2%`], `hc` `1,399 ms` [`9.7%`], `wait copy` `1,092 ms` [`7.6%`], `dequant` host enqueue `828 ms` [`5.8%`]). `--prefill 12288` (`1,100.2 tok/s`) matched `--prefill 8192` (`1,095.1 tok/s`) since both split `15.6K` into 2 chunks, so `8192` was kept to leave more cache slots for short prompts and decode.
+2. **Tile sweep & fused Hadamard quantize:** Default `tm=8` (`55.8 KB` LDS) beat `tm=4` (`913.3 tok/s`) and `tm=2` (`933.9 tok/s`). Adding `i8_had128_quantize_kernel` eliminated the `hadamard_rows + i8_quantize_kernel` double pass (`p2_tool 102.4 tok/s`, warm `p3_2k6 717.1 tok/s`, warm `p4_16k 1,083.9 tok/s` / `13.97 s` net = `1,118 tok/s`).
+3. **`K=6144` in `dense_i8.cu` (`STRATA_DENSE_I8_SKIP_K=6144` removed):** With `--vram-reserve-mib 700` preventing KFD VM thrash pauses, removing `SKIP_K=6144` no longer stalled and lifted warm `15.6K` PP from `1,018.8` to `1,095.1 tok/s`. Diagnostic `STRATA_DENSE_I8_CHECK=16` measured `dense i8 check #7 (N=2560 K=6144)` at `rel_l2 1.572e-02`, `max_rel 2.467e-02`, `nonfinite 0`; `STRATA_DENSE_I8_CLIP=1` only shifted it to `1.538e-02` / `2.205e-02` while disabling `v3` quantization (rejected). Both `32K` and `64K` needle tests retrieved exact keys without `SKIP_K=6144`.
 4. **`Gyro-S` note:** `Gyro-S` (`27.6 GB` total memory, `TQK6`/`TQK7`) reduces host/disk footprint (helping TG/faults), but `TQK6` (`145`) and `TQK7` (`146`) are not yet implemented in `i8_expert.cuh`, so `Gyro-S` would currently fall back to the FP16 dequant+rocBLAS path in PP.
 
 ---
@@ -167,11 +176,11 @@ Key takeaways and PP ceiling on `RX 6800`:
 - **`native_i8_parity` (`build-fn/native_i8_parity`, `gfx1030`):**
   - Default mode (`STRATA_EXPERT_I8_TQ` unset): verified all covered non-trellis formats unchanged (`all ok`).
   - `STRATA_EXPERT_I8_TQ=1`: passed (`all ok`), including `TQ2_T/TQ2_T` `512x256` (`rel RMS 2.492e-03`), `2560x640` (`2.593e-03`), `512x256 had128` (`2.142e-03`), and `2560x640 had128` (`2.260e-03`) across tiles `{2, 3, 4, 8}`, `N8`, `carved`, and `STRATA_I8_SMEM_LIMIT`.
+- **`fused_tq_default_test`, `fused_tq_hip_test`, `tqp_cpu_test` (native & `STRATA_FORCE_AVX2=1`):** passed (`0 failures`, bitwise equal for types `144..149`).
+- **Trellis CPU/oracle tests (`tq_cpu_parity`, `native_expert_parity --synthetic tq2_t/tq2_t`):** skipped (`build-fn` uses upstream `ggml` without `STRATA_ORACLE_GGML_DIR` trellis traits; `native_expert_parity` against GGUF / `--load-check` segfaults without oracle traits).
 - **Offline Python Gyro/TQP tests (passed `15/15`):** [test_setup_gyro.py](../terminal/tools/test_setup_gyro.py), [test_gguf_tqp.py](../terminal/tools/test_gguf_tqp.py), and [test_tqp_ref.py](../terminal/tests/core/test_tqp_ref.py).
 - **Docs validation (`python3 tools/check --only docs`):** passed (`7/7`).
-- **Not run yet:**
-  - `terminal/tools/test_qwen4_intake.py` (system Python lacks `regex`; `terminal/.venv` was not present).
-  - Remaining engine C++/HIP binaries (`tq_cpu_parity`, `tqp_cpu_test`, `fused_tq_default_test`, `fused_tq_hip_test`, and `native_expert_parity` on `Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf`).
+- **Not run:** `terminal/tools/test_qwen4_intake.py` (system Python lacks `regex`).
 
 ---
 
@@ -186,10 +195,8 @@ Key takeaways and PP ceiling on `RX 6800`:
 
 ### B. Engine & Kernel Work
 
-1. **End-to-end validation on `gfx1030`:**
-   - Engine startup warns: `Hadamard-folded experts are validated end to end on gfx1151 and gfx1201 among AMD GPUs, not yet on gfx1030`. Build and run `tq_cpu_parity`, `tqp_cpu_test`, `fused_tq_default_test`, `fused_tq_hip_test`, and `native_expert_parity --load-check` against `Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf`.
-2. **Quality spot-check for `K=6144` in `dense_i8` (`flash_next`, `gfx1030`):**
-   - `K=6144` (`ssm_out`, `dense i8 check #7`) has `rel_l2 1.572e-02` vs `0.10–0.77%` on other dense shapes; verify `32K–64K` needle quality and test `STRATA_DENSE_I8_CLIP=1` / `ROT_BLOCK=512` if error needs lowering (or restore `STRATA_DENSE_I8_SKIP_K=6144`).
-3. **Further `i8_expert.cuh` & Decode Tuning on `gfx1030`:**
-   - **Prefill:** Add `TQK6` (`145`) and `TQK7` (`146`) for `Gyro-S`, and test `--prefill 12288` or `GG=1` with `tm=4` (`32.7 KB` LDS -> 2 WGs/CU).
+1. **End-to-end oracle validation on `gfx1030`:**
+   - Configure a build with `STRATA_ORACLE_GGML_DIR` (agention llama.cpp fork) to run `tq_cpu_parity` and `native_expert_parity` (`--load-check` and layer-level checks) on `Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf`.
+2. **Decode & `Gyro-S` work (`gfx1030`):**
+   - **Prefill:** Add `TQK6` (`145`) and `TQK7` (`146`) to `i8_expert.cuh` for `Gyro-S`, or test `GG=1` with `tm=4` (`32.7 KB` LDS -> 2 WGs/CU).
    - **Decode:** [iq_kernels.cu](../engine/src/kernels/cuda/iq_kernels.cu#L1050-L1054) excludes `gfx1030` from `STRATA_IQ_W32_DPP` / `hip_lds_barrier()`. Profile GPU decode with `STRATA_VERIFY_PROFILE=1` / `STRATA_DECODE_TIMING=1` and A/B `STRATA_EXP_MODE=9` / `STRATA_IQ_STAGE_GRID_MMVQ=1` once storage/RAM misses are reduced, using the same methodology as [NOTES_RX6800_NEXT_OPTIMIZATIONS.md](NOTES_RX6800_NEXT_OPTIMIZATIONS.md).

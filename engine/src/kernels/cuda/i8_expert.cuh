@@ -113,6 +113,57 @@ __global__ void i8_quantize_kernel(const float* __restrict__ x, block_q8_1* __re
     y[ib].qs[iqs] = i8_code(xi, d_inv, amax);
     if (iqs == 0) i8_put_scale(&y[ib], amax, d_inv);
 }
+// Fused FWHT-128 + q8_1 quantization (one wave32 per 128-value Hadamard block = 4 q8_1 blocks, zero LDS, zero barriers).
+__global__ void __launch_bounds__(256)
+i8_had128_quantize_kernel(const float* __restrict__ x, const float* __restrict__ signs, block_q8_1* __restrict__ y,
+                          size_t n_blocks, int64_t width_blocks, float scale) {
+    const size_t wid = (size_t) blockIdx.x * 8 + (size_t) (threadIdx.x >> 5);
+    if (wid >= n_blocks) return;
+    const int lane = threadIdx.x & 31;
+    const int64_t row = (int64_t) (wid / (size_t) width_blocks);
+    const int64_t blk = (int64_t) (wid % (size_t) width_blocks);
+    const int64_t col0 = blk * 128;
+    const float* xp = x + (size_t) row * (size_t) width_blocks * 128 + col0 + lane;
+    float v[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float t = xp[32 * k];
+        if (signs) t *= signs[col0 + 32 * k + lane];
+        v[k] = t;
+    }
+    const auto stage = [&](int mask) {
+        const bool up = (lane & mask) != 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float p = __shfl_xor_sync(0xffffffffu, v[k], mask);
+            v[k] = up ? (p - v[k]) : (v[k] + p);
+        }
+    };
+    stage(1); stage(2); stage(4); stage(8); stage(16);
+#pragma unroll
+    for (int k = 0; k < 4; k += 2) {
+        const float a = v[k], b = v[k + 1];
+        v[k] = a + b;
+        v[k + 1] = a - b;
+    }
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const float a = v[k], b = v[k + 2];
+        v[k] = a + b;
+        v[k + 2] = a - b;
+    }
+    block_q8_1* const hb = y + (size_t) row * (size_t) width_blocks * 4 + (size_t) blk * 4;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float xk = v[k] * scale;
+        float amax = fabsf(xk);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float d_inv = 127.0f / amax;
+        hb[k].qs[lane] = i8_code(xk, d_inv, amax);
+        if (lane == 0) i8_put_scale(&hb[k], amax, d_inv);
+    }
+}
 // byte 0 of v (v < 256) in all four bytes (one v_perm instead of a quarter-rate 32-bit multiply)
 __device__ __forceinline__ uint32_t i8_bcast(uint32_t v) { return __byte_perm(v, 0u, 0x0000); }
 // a pointer that is the same in every lane, as scalar registers (the compiler cannot tell: it came out of a binary search over loads)

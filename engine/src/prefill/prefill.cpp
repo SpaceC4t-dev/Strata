@@ -7290,16 +7290,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 err = "prefill: int8 experts: no memory for the group record";
                                 return false;
                             }
-                            const float* i8_x = m.mixed;
-                            if (had_gu) {
-                                strata::kernels::hadamard_rows(m.mixed, m.Xr, T, N, had_block, had_sx, m.cs);
-                                i8_x = m.Xr;
-                                xsrc = m.Xr;
+                            if (!i8_few && had_gu && had_block == 128 && N % 128 == 0 && !use_mmq && !fz_staged) {
+                                strata::kernels::native_expert_i8_hadamard_quantize(m.mixed, T, N, had_sx, m.fr_xq, m.cs);
+                            } else {
+                                const float* i8_x = m.mixed;
+                                if (had_gu) {
+                                    strata::kernels::hadamard_rows(m.mixed, m.Xr, T, N, had_block, had_sx, m.cs);
+                                    i8_x = m.Xr;
+                                    xsrc = m.Xr;
+                                }
+                                if (i8_few)   // the few-rows route: the grouped kernels read q8_1 with FP16 scales (the same 36 bytes a block)
+                                    strata::kernels::quantize_q8_1_rows(i8_x, T, N, m.fr_xq, m.cs);
+                                else
+                                    strata::kernels::native_expert_i8_quantize(i8_x, T, N, m.fr_xq, m.cs);   // the kernels' own image (FP32 scales), 36 bytes per block as q8_1
                             }
-                            if (i8_few)   // the few-rows route: the grouped kernels read q8_1 with FP16 scales (the same 36 bytes a block)
-                                strata::kernels::quantize_q8_1_rows(i8_x, T, N, m.fr_xq, m.cs);
-                            else
-                                strata::kernels::native_expert_i8_quantize(i8_x, T, N, m.fr_xq, m.cs);   // the kernels' own image (FP32 scales), 36 bytes per block as q8_1
                         }
                         if (use_mmq || fz_staged) {   // (fz_staged without use_mmq: a fused-only layer with the entry on (staged_fo_on(), staged_fo_rule.hpp); the block builds the group bounds)
                             // step 2b: the layer's activations as q8_1 rows in expert order, straight from `mixed` (APR:
