@@ -7537,12 +7537,25 @@ int native_expert_i8_few_rows_limit() noexcept {
     return i8_fewrows_limit(text, i8_fewrows_class_default(major, minor));
 }
 
-size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, int64_t n_ff) {
+size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, int64_t n_ff, int had_block) {
     const size_t hqb = ((size_t) cap_entries * (size_t) (n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255;   // as native_expert_i8 carves it
+    if (had_block > 0) {
+        const size_t tb = ((size_t) (cap_groups + 1) * sizeof(int32_t) + 255) & ~(size_t) 255;
+        return hqb + tb + (size_t) cap_entries * (size_t) n_ff * sizeof(float);
+    }
     return hqb + (size_t) (cap_groups + 1) * sizeof(int32_t);
 }
 
+bool native_expert_i8_tq_enabled() noexcept {
+    const char* v = std::getenv("STRATA_EXPERT_I8_TQ");
+    return v != nullptr && v[0] == '1';
+}
+
 bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
+    const bool tq_on = native_expert_i8_tq_enabled();
+    const bool tq_pair = L.gu_type == 144 || L.d_type == 144;
+    const bool had_ok = L.had_block == 0 || (tq_on && hadamard_block_ok(L.had_block, L.n_ff));
+    if ((!tq_on && tq_pair) || !had_ok) return false;
 #ifdef STRATA_Q4_OPT   // qwen4-opt: Q4_K (type 12) as the down type, needs a whole number of 256-value super-blocks like Q5_K / Q6_K, and STRATA_Q4_OPT != 0
 #if defined(__HIPCC__)
     static const bool explicit_q4_opt = std::getenv("STRATA_Q4_OPT") != nullptr;
@@ -7551,10 +7564,10 @@ bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
 #else
     const bool q4_d12_ok = strata::core::q4_opt_lossy();
 #endif
-    return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && (L.d_type != 12 || q4_d12_ok) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
+    return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && (L.d_type != 12 || q4_d12_ok) && !L.gu_nib && L.tail_off == 0 && L.n_embd % 256 == 0 &&
            L.n_ff % 128 == 0 && (i8_block_vals(L.d_type) != 256 || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
 #else
-    return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
+    return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && !L.gu_nib && L.tail_off == 0 && L.n_embd % 256 == 0 &&
            L.n_ff % 128 == 0 && (i8_block_vals(L.d_type) != 256 || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
 #endif
            i8_smem_bytes(L.gu_type, L.d_type, 2) <= i8_smem_limit();                  // the smallest tile fits the device's shared memory per block
@@ -7601,10 +7614,12 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
         std::exit(1);
     }
     cudaStream_t s = (cudaStream_t) stream;
-    // scratch: the H blocks (q8_1, one per 32 features and entry), then the tile table (cap_groups + 1 ints)
+    // scratch: the H blocks (q8_1, one per 32 features and entry), then the tile table (cap_groups + 1 ints), plus FP32 H when Hadamard-folded down weights need rotation
     block_q8_1* hq = (block_q8_1*) scratch;
     const size_t hqb = ((size_t) cap_entries * (size_t) (L.n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255;
     int32_t* tile_off = (int32_t*) ((uint8_t*) scratch + hqb);
+    const size_t tb = ((size_t) (cap_groups + 1) * sizeof(int32_t) + 255) & ~(size_t) 255;
+    float* const h_fp32 = L.had_block > 0 ? (float*) ((uint8_t*) scratch + hqb + tb) : nullptr;
     int tm = i8_env_int("STRATA_I8_TM", 0);   // research: the tile code (2, 3 or 4 rows of 16 entries per thread -> 32, 48 or 64 entries; 8 = variant B, 128 entries)
     const int64_t avg = cap_entries / cap_groups;
     const bool b_ok = L.n_embd % 128 == 0 && L.n_ff % 64 == 0;
@@ -7615,7 +7630,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
 #if defined(__HIPCC__)
     const bool h_ok = false;   // (i8h_volta.cuh is CUDA only: i8_volta() is off on HIP)
 #else
-    const bool h_ok = vo.on && i8h_type(L.gu_type) && i8h_type(L.d_type) && L.n_ff % 32 == 0 && L.n_embd % 64 == 0;
+    const bool h_ok = L.had_block == 0 && vo.on && i8h_type(L.gu_type) && i8h_type(L.d_type) && L.n_ff % 32 == 0 && L.n_embd % 64 == 0;
 #endif
     if (tm == 5 && !h_ok) tm = 4;
     const bool rdna23_t8 = strata::core::rdna23_active() && b_ok &&
@@ -7650,7 +7665,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     const int bm = tm == 8 ? 128 : tm == 5 ? 64 : 16 * tm;
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
-             cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0
+             cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg, h_fp32};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0
     switch (L.gu_type) {
         case 16: i8_launch<16, true>(tm, a, s); break;
         case 17: i8_launch<17, true>(tm, a, s); break;
@@ -7664,9 +7679,14 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
         case 13: i8_launch<13, true>(tm, a, s); break;
         case 14: i8_launch<14, true>(tm, a, s); break;
         case 8: i8_launch<8, true>(tm, a, s); break;
+        case 144: i8_launch<144, true>(tm, a, s); break;
         default: i8_launch<22, true>(tm, a, s); break;
     }
     check("native_expert_i8/gu");
+    if (L.had_block > 0) {
+        hadamard_rows(h_fp32, h_fp32, cap_entries, L.n_ff, L.had_block, L.d_signs, s);
+        native_expert_i8_quantize(h_fp32, cap_entries, L.n_ff, hq, s);
+    }
     if (L.d_type == 20) i8_launch<20, false>(tm, a, s);
     else if (L.d_type == 6) i8_launch<6, false>(tm, a, s);
     else if (L.d_type == 8) i8_launch<8, false>(tm, a, s);
@@ -7682,6 +7702,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     else if (L.d_type == 21) i8_launch<21, false>(tm, a, s);
     else if (L.d_type == 22) i8_launch<22, false>(tm, a, s);
     else if (L.d_type == 23) i8_launch<23, false>(tm, a, s);
+    else if (L.d_type == 144) i8_launch<144, false>(tm, a, s);
     else i8_launch<42, false>(tm, a, s);
     check("native_expert_i8/down");
 }

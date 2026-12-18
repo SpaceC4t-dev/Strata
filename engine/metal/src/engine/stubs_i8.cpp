@@ -16,13 +16,18 @@ namespace strata::metal_engine { void missing(const char* name); }
 
 namespace strata::kernels {
 bool native_expert_i8_supported(const NativeExpertLayout&) noexcept { return false; }
+bool native_expert_i8_tq_enabled() noexcept { return false; }
 bool native_expert_i8_prompt(const NativeExpertLayout&, int64_t) noexcept { return false; }
 bool native_expert_i8_by_default() noexcept { return false; }
 void native_expert_i8_set_mmq_free() noexcept {}
 int native_expert_i8_few_rows_limit() noexcept { return 0; }
 bool native_expert_i8_floor_gated() noexcept { return false; }
-size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, int64_t n_ff) {
+size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, int64_t n_ff, int had_block) {
     const size_t hqb = ((size_t) cap_entries * (size_t) (n_ff / 32) * 36 + 255) & ~(size_t) 255;   // 36 bytes: sizeof(block_q8_1)
+    if (had_block > 0) {
+        const size_t tb = ((size_t) (cap_groups + 1) * sizeof(int32_t) + 255) & ~(size_t) 255;
+        return hqb + tb + (size_t) cap_entries * (size_t) n_ff * sizeof(float);
+    }
     return hqb + (size_t) (cap_groups + 1) * sizeof(int32_t);
 }
 void native_expert_i8_quantize(const float*, int64_t, int64_t, void*, void*) {

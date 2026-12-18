@@ -1,0 +1,190 @@
+# RX 6800 (`gfx1030`) Notes: Qwen3.8-Flash-Next Gyro-M
+
+Measured runs and next steps for **Qwen3.8-Flash-Next (Gyro-M, `TQ2_0`)** on the **Radeon RX 6800 16 GB (`gfx1030`)** host. See [GYRO.md](GYRO.md) for the Gyro format overview and [NOTES_RX6800_QWEN4.md](NOTES_RX6800_QWEN4.md) / [NOTES_RX6800_NEXT_OPTIMIZATIONS.md](NOTES_RX6800_NEXT_OPTIMIZATIONS.md) for the sibling Qwen4 notes on the same machine.
+
+---
+
+## 1. Hardware, Build, and Model Context (2026-12-18)
+
+- **GPU:** AMD Radeon RX 6800 16 GB (`gfx1030`, 60 CU, PCIe 4.0 x16, measured host-to-device probe `28.2 GB/s`, no matrix cores).
+- **Host:** AMD Ryzen 7 3700X (8 physical cores / 16 logical, AVX2, no AVX-512), `31.2 GiB` RAM (`MemAvailable` `29.6 GiB` at engine start), NVMe drive `/mnt/nvme` (`2.50 GB/s` probe).
+- **Binary:** `build-fn/strata` (`engine 0.1.80`, [CMakeCache](../build-fn/CMakeCache.txt) flags: `CMAKE_HIP_ARCHITECTURES=gfx1030`, `STRATA_GEOMETRY=flash_next`, `STRATA_AMD_COMMUNITY_TUNING=ON`, `STRATA_HIP_WAVE32_GFX103=ON`, `STRATA_HIP_WAVE32_KERNELS=OFF`).
+- **Model & pack:** `Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf` (`91,965,774,272` bytes on `/mnt/nvme/gguf/`, `29.9 GiB` routed experts, Hadamard block 128), `gyro-gyro-m` pack (`1,416 MiB` loaded + `2,975.00 MiB` native projections + `644 MiB` `Q8_0` token embedding + `675,430,400` bytes native `Q8_0` head).
+- **Drafter:** DFlash2 (`qwen3.8-flash-next-dflash2.q4_0-selq4.pack`, `688 MiB` VRAM + `443 MiB` reserved buffers, `106,299`-token draft head).
+- **Runtime profile:** `launch-gyro-m-128k` (`~/.local/state/strata/launch/gyro-m-128k.json`, backup at `gyro-m-128k.json.before-opt`).
+
+---
+
+## 2. Baseline Bottlenecks Observed
+
+With the initial `launch-gyro-m-128k` settings (`--kv int8 --kv-resident 32768 --prefill auto --spec 6 --mmap-experts --max-context 131072`, default `--vram-reserve-mib` `700`, auto `--conversation-cache-mib` `8192`, no `STRATA_ROCBLAS_TUNING`):
+
+1. **RAM and storage streaming dominate decode:** `Gyro-M` has `29.9 GiB` of routed experts. On 16 GB VRAM, only `6,770 / 24,576` experts (`27.5%`, `8.23 GiB`) fit in the GPU cache; the remaining `21.7 GiB` stream through `--mmap-experts` from `/mnt/nvme` against `~25.4 GiB` of available OS page cache.
+2. **File-tier waits took 42.5% of decode time:** On the 254-token Polish Fibonacci prompt (`12,418.6 ms` total decode), `decode waited 5279.3 ms in 6901 fetches` while reading `9,039.5 MB` from storage (`64.4%` GPU expert hit rate). Missed experts on CPU take `118–133 us` each (`9.4–11.1 GB/s`).
+3. **Long-prompt memory pressure:** An earlier `01:03` run in `gyro-m-128k.engine.log` on `~18.9K`-token prompts showed `35,530 ms` and `40,400 ms` GPU driver pauses (`while Linux moved memory the GPU uses`) while `8,192 MiB` of RAM was reserved for parked conversations.
+4. **Missing RX 6800 (`gfx1030`) prefill/decode switches:** `STRATA_ROCBLAS_TUNING` was unset, and RDNA2 opt-in switches (`STRATA_LFUSE`, `STRATA_FUSE_HITS`, `STRATA_HIP_ROUTE_PLAN`, `STRATA_GU_SUB16`) were not enabled in the profile.
+
+---
+
+## 3. Applied Configuration Optimization & Measured A/B Results (2026-12-18)
+
+### Changes Applied to `launch-gyro-m-128k`
+
+- **Args:** `--kv k8v4` (`816 B/cell` vs `int8` `1,056 B/cell`), `--kv-resident 20480` (down from `32768`, freeing VRAM and pinned RAM), `--prefill 4096` (down from `auto` `8192`, reducing scratch from `+809 MiB` to `+376 MiB`), `--vram-reserve-mib 512` (down from default `700`), `--conversation-cache-mib 2048` (down from auto `8192 MiB` to leave more RAM for the GGUF page cache), `--spec 4` (down from `6`).
+- **Env:** added `STRATA_ROCBLAS_TUNING=/home/user/repos/Strata/terminal/tools/hip/gfx1030-rocblas-5.2.0.txt` (`182` rows, `149` matched for `gfx1030` on `rocBLAS 5.2.0.`), `STRATA_LFUSE=1`, `STRATA_FUSE_HITS=1`, `STRATA_HIP_ROUTE_PLAN=1`, `STRATA_GU_SUB16=1`.
+- **Allocation result:** GPU expert cache rose from `6,770` (`8.23 GiB`) to **`7,079` slots (`8.61 GiB`, `+309` experts)**; startup time dropped from `22 s` to `18 s` (`686 MiB` VRAM free after load, `627 MiB` free after 8-token window graph capture).
+
+### Measured Throughput (`http://127.0.0.1:8080/v1/chat/completions`, `temperature=0`)
+
+| Case | Baseline (`before-opt`) | Optimized | Notes |
+| --- | --- | --- | --- |
+| **Startup self-test (`53` tok -> `1` tok)** | `11.3` prefill / `18.5` decode | **`37.4` prefill / `23.1` decode** | `decode waited`: `6567.7 ms` -> `2473.1 ms` |
+| **Prompt 1: PL Fibonacci (`100` tok -> `253–254` tok)** | `27.3` prefill / `20.5` decode | **`36.4` prefill / `32.5` decode** | `+33%` prefill, **`+58.5%` decode**; `decode waited`: `5279.3 ms` -> `879.2 ms`; `OS read`: `9039.5 MB` -> `1234.7 MB`; DFlash2 `155/168` (`92.3%`) vs `156/173` (`90.2%`) |
+| **Prompt 2: `17*23` + tool schema (`309` tok -> `53` tok)** | `47.4` prefill / `25.5` decode | **`60.9` prefill / `30.9` decode** | `+28.5%` prefill, **`+21.2%` decode**; GPU expert hit rate `69.3%` -> `70.3%`; DFlash2 `34/36` (`94.4%`); output `391` |
+| **Prompt 3: Repeated-paragraph summary (`2,668` tok -> `128` tok)** | — | **`328.9` prefill / `26.4` decode** | `8,112.6 ms` prefill, `4,846.7 ms` decode, GPU expert hit rate `75.8%`, KV VRAM hit rate `99.07%`, DFlash2 `56/70` (`80.0%`), `0` GPU driver pauses |
+
+*Note:* Prompt 1 and Prompt 2 in the optimized run were executed consecutively on a warm OS page cache after the self-test, whereas the baseline run was a fresh start followed by those same consecutive prompts.
+
+---
+
+## 4. Additional Configuration A/B & Long-Context Checks (2026-12-18)
+
+Starting from the optimized base above (`--prefill 4096 --kv k8v4 --kv-resident 20480 --spec 4 --vram-reserve-mib 512`), each variable was tested with `bench_gyro.py` (`p1_fib` 100 tok -> ~250 tok, `p2_tool` 309 tok -> 32–53 tok, `p3_2k6` 2,668 tok -> 128 tok, and `p4_16k` 15,618 tok -> 9 tok needle `KRYPTON-4729`):
+
+| Arm | Change vs previous | Cache slots | `p1_fib` PP / TG | `p2_tool` PP / TG | `p3_2k6` PP / TG | `p4_16k` PP / TG & notes |
+| --- | --- | ---: | --- | --- | --- | --- |
+| **Opt Base** | `--prefill 4096 --kv k8v4 --kv-resident 20480 --spec 4 --vram-reserve-mib 512 --conversation-cache-mib 2048` | `7,079` | `36.4 / 32.5` | `60.9 / 30.9` | `328.9 / 26.4` | — |
+| **Arm A** | `--conversation-cache-mib 0 --prefill 2048` | `7,085` | `33.9 / 27.3` | `68.0 / 27.3` | `37.6 / 11.3` | `2048` split `2,668` tok into 2 chunks (`69.8 GB` vs `46.5 GB` reads) + `65.2 s` KFD pause |
+| **Arm B** | `--conversation-cache-mib 0 --prefill 4096` | `7,085` | `34.3 / 29.4` | `68.8 / 29.7` | **`386.9 / 29.3`** | **`465.4 / 17.5`**, needle `KRYPTON-4729` found, `0` KFD pauses |
+| **Arm C** | Arm B + `--kv q4_0` | `7,130` | `34.2 / 30.9` | `60.2 / 30.0` | `362.2 / 27.3` | `+51` slots (`0.84 GiB` pinned KV), slightly slower on `2.6K` than `k8v4` |
+| **Arm D** | Arm B + `--spec 3` | `7,085` | `33.7 / 28.6` | `66.0 / 28.7` | `380.1 / 29.6` | Slightly slower than `--spec 4` on short prompts |
+| **Arm E** | Arm B without `STRATA_DENSE_I8_SKIP_K=6144` | `7,085` | `33.1 / 27.9` | `61.0 / 29.9` | **STALL (HTTP 503)** | `p3_2k6` stalled >60 s in prompt chunk layer 23 (`dense_i8` `K=6144`); **`SKIP_K=6144` is mandatory** |
+
+---
+
+## 5. `flash_next` `rocBLAS` Tuning Table (`gfx1030`, `rocBLAS 5.2.0.`)
+
+### Finding: Old Table Matched 0 `flash_next` Shapes
+
+Running `STRATA_ROCBLAS_VERBOSE=1` on `p3_2k6` showed **`tuned_launches=0`**: [gfx1030-rocblas-5.2.0.txt](../terminal/tools/hip/gfx1030-rocblas-5.2.0.txt) contains only Qwen4 (`K=2048`) shapes. The actual FP16 `rocBLAS` calls executed by `Gyro-M` (`flash_next` with `STRATA_DENSE_I8=1` and `STRATA_DENSE_I8_SKIP_K=6144`) on `p3_2k6` were:
+
+- **`N=1280 K=2560 ldy=1280` (`770` calls/request, `T=1..2392`, median `393`):** routed-expert gate/up projections.
+- **`N=2560 K=640 ldy=2560` (`770` calls/request):** routed-expert down projections.
+- **`N=2560 K=6144 ldy=2560` (`1` call/layer):** dense projection kept on FP16 by `STRATA_DENSE_I8_SKIP_K=6144`.
+- **`N=48 K=2560 ldy=96`, `N=4 K=10240 ldy=4`, `N=1 K=2560 ldy=1`:** small/strided dense projections.
+
+### Generated Table & Measured Speedup
+
+Built `build-fn/tune_rocblas` from [tune_rocblas.cpp](../terminal/tools/hip/tune_rocblas.cpp) and tuned the routed-expert shapes (`T=1..4096`), active FP16 dense shapes (`T=32..4096`), and `T < 128` tail fallbacks (`T=32,64,96`) into [gfx1030-rocblas-5.2.0-flash-next.txt](../terminal/tools/hip/gfx1030-rocblas-5.2.0-flash-next.txt) (`94` rows, `89` with faster solutions):
+
+- `N=1280 K=2560`: **`2.25x–7.14x`** speedup across `T=1..1536` (`0.1148` vs `0.4034 ms` at `T=256`, `0.2166` vs `1.5460 ms` at `T=768`). Added an explicit `T=2` row (`-1086328408`, `2.28x`) after observing that `T=1`'s `solution=-9` returned `rocblas_status_not_implemented` (`status 11`) for `T=3` (`0` refusals after adding `T=2`).
+- `N=2560 K=640`: **`1.04x–2.13x`** across `T=1..3072`.
+- `N=2560 K=6144`: **`1.12x–5.03x`** across `T=32..1024`.
+
+| Run (Arm B + `flash_next` `rocBLAS` table) | `--vram-reserve-mib` | Slots | `p1_fib` PP / TG | `p2_tool` PP / TG | `p3_2k6` PP / TG | `p4_16k` PP / TG & KFD pauses |
+| --- | ---: | ---: | --- | --- | --- | --- |
+| **Arm B (old Qwen4 table, 0 hits)** | `512` | `7,085` | `34.3 / 29.4` | `68.8 / 29.7` | `386.9 / 29.3` | `465.4 / 17.5` (`33.6 s`, `0` pauses) |
+| **Arm B + `flash-next` table (initial)** | `512` | `7,085` | `33.8 / 21.0` | `40.4 / 25.9` | `374.9 / 30.0` | **`628.5 / 27.8`** (`24.8 s`, `0` pauses on 16K; `0.16–1.88 s` on short) |
+| **Arm B + `flash-next` table (`T=2` fix)** | `512` | `7,085` | `33.6 / 20.1` | `61.8 / 29.5` | `84.5 / 28.0` (`25.1 s` pause) | `449.8 / 25.3` (`10.0 s` pause; `24.7 s` net = `632 tok/s`) |
+| **Arm B + `flash-next` table (kept)** | `700` | `6,934` | `32.3 / 18.0` | `35.8 / 22.7` | `210.8 / 27.3` (`5.1 s` pause) | **`620.2 / 25.3`** (`25.2 s`, `0.45 s` pause; `876 MiB` free VRAM) |
+
+Long-prompt (`15,618`-token) prefill improved from **`465.4 tok/s`** to **`620.2–628.5 tok/s`** (**+33–35%**), while short-prompt PP/TG remains dominated by cold OS page-cache fetches (`2–8 s` of storage I/O and occasional KFD page migrations). `--vram-reserve-mib 700` is kept in the active profile because leaving `876 MiB` free VRAM kept 16K KFD pauses to `451 ms` (vs up to `10–25 s` at `512 MiB`).
+
+---
+
+---
+
+## 6. Prefill Phase Profile (`STRATA_PREFILL_TIMING=1`, 2026-12-18)
+
+Measured on `p4_16k` (`15,611` prefill tokens, `4` chunks of `~3,903` tokens each) and `p3_2k6` (`2,663` tokens) with `STRATA_PREFILL_TIMING=1`:
+
+| Stage (`p4_16k`, `15,611` tok) | Baseline (`host` off) | `+ STRATA_AUX_CPUS=8-15` | `+ STRATA_STAGER_SSD=0` | Share |
+| --- | ---: | ---: | ---: | ---: |
+| **GPU timeline / wall** | `27,887 / 27,925 ms` | `28,959 / 28,998 ms` (`3.1 s` KFD pause) | `28,381 / 28,421 ms` (`1.9 s` KFD pause) | `100%` |
+| **`host staging` (`iss_ms`)** | `32,541 ms` | `29,565 ms` | `35,426 ms` | host |
+| **`gemm gate/up`** | `7,797 ms` | `8,036 ms` | `7,899 ms` | `27.7–28.0%` |
+| **`gemm down` (incl. `wait_issued` idle gap)** | `7,980 ms` | `7,548 ms` | `7,158 ms` | `25.2–28.6%` |
+| **`dequant` (`TQ2_T -> FP16`)** | `2,553 ms` | `2,732 ms` | `2,929 ms` | `9.2–10.3%` |
+| **`qsa attn`** | `2,473 ms` | `2,450 ms` | `2,429 ms` | `8.5–8.9%` |
+| **`gdn` (proj + rec + out + conv)** | `2,767 ms` | `3,014 ms` | `2,875 ms` | `9.9–10.4%` |
+| **`hc` (read + write + down/up/inj/mix)** | `1,421 ms` | `1,735 ms` | `1,510 ms` | `5.1–6.0%` |
+| **`qsa proj + select + indexer`** | `1,064 ms` | `1,323 ms` | `1,017 ms` | `3.6–4.6%` |
+| **`wait copy` + `gather` + `host grouping`** | `1,172 ms` | `1,255 ms` | `1,933 ms` | `4.2–6.8%` |
+
+Key findings from the profile and [prefill.cpp](../engine/src/prefill/prefill.cpp):
+
+1. **MoE expert compute (`dequant + gate/up + down`) is `63–66%` (`~18.3 s`) of the 15.6K prefill.** On `gfx1030`, `Gyro-M` runs [lines 8390–8418](../engine/src/prefill/prefill.cpp#L8390-L8418) one expert at a time (`~76` rows/expert at `3,903` chunk tokens across `48 * 512 = 24,576` experts/chunk), yielding only `~4.7 TFLOPS` FP16 on a `33.5 TFLOPS` card (`gemm gate/up` + `gemm down`).
+2. **`host staging` (`29.6–32.5 s` for `~104 GB` streamed) exceeds or matches the GPU timeline.** All `32` `strata-stage` threads inherit `cpu0` affinity when `aux_cpus` is off at start; setting `STRATA_AUX_CPUS=8-15` cut `p3_2k6` `host staging` from `21,964 ms` to `10,729 ms` (`host grouping` `2,465 ms` -> `60 ms`, `p3_2k6` `106.3` -> `221.0 tok/s`). Whenever `issuer` waits in `m.stager->wait(en.job)`, [wait_issued(k)](../engine/src/prefill/prefill.cpp#L8509) stalls before `pt.mark(kPfWaitCopy, cs)`, charging GPU idle time onto `gemm down` (which has half the FLOPs of `gate/up` yet recorded `7.16–7.98 s`).
+3. **`STRATA_STAGER_SSD=0` (4 threads, ring 16, batch 1) regressed `host staging` (`35,426 ms` vs `29,565 ms`)** because `5–8 GB` of storage page faults still occurred on `p3_2k6`/`p4_16k`.
+4. **Why `native_expert_i8` (`67 TOPS` `v_dot4`) is skipped:** [i8_expert.cuh](../engine/src/kernels/cuda/i8_expert.cuh#L58-L73) supports `i-quants`, `K-quants`, `Q2_0`, and `Q8_0`, but not trellis types (`144..146`) or Hadamard-folded activations, while [fused_tq_hip.hpp](../engine/include/strata/prefill/fused_tq_hip.hpp) targets WMMA (`gfx11`/`gfx12`).
+
+### Stager & File-Tier Flag A/B Results (`2026-12-18`)
+
+| Variant (on `STRATA_AUX_CPUS=8-15` + `flash_next` rocBLAS table) | `p1_fib` PP / TG | `p2_tool` PP / TG | `p3_2k6` PP / TG | `p4_16k` PP / TG & `host staging` / faults |
+| --- | --- | --- | --- | --- |
+| **`STRATA_PREFILL_ROUTED_STREAM=1` + `TIMING=1`** | — | — | `190.7 / 16.7` | `516.8 / 23.4` (`4.9 s` KFD pause; `host staging` `19,335 ms`, `1,435` faults) |
+| **`+ STRATA_IO_PREFETCH=0` + `TIMING=1`** | — | — | `139.7 / 9.7` | `413.9 / 21.3` (`2.23M` major faults -> **rejected**) |
+| **`+ STRATA_PROMPT_DIRECT=1` + `TIMING=1`** | — | — | `169.7 / 25.6` | `569.1 / 23.0` (`1.69 s` KFD pause; `host staging` `17,132 ms`; no `experts.bin`) |
+| **`STRATA_AUX_CPUS=8-15 + ROUTED_STREAM=1` (clean, kept)** | **`42.5 / 24.0`** | `39.1 / 22.1` | **`373.5 / 26.1`** | **`685.7 / 22.6`** (`22.78 s`, `0.22 s` KFD pause, `KRYPTON-4729` found) |
+
+Keeping `STRATA_AUX_CPUS=8-15` + `STRATA_PREFILL_ROUTED_STREAM=1` in [gyro-m-128k.json](file:///home/user/.local/state/strata/launch/gyro-m-128k.json) moves `host staging` below the GPU wall time (`17–19 s < 22.8 s`), pushing `15.6K` prefill from the earlier **`620.2 tok/s`** to **`685.7 tok/s`** (**+47.3%** over the `465.4 tok/s` pre-table baseline).
+
+---
+
+## 7. Opt-In `TQ2_T` + Hadamard `native_expert_i8` Prefill (`STRATA_EXPERT_I8_TQ=1`)
+
+Implemented `TQ2_T` (`144`) weight decoding (shared-memory `tq_lut_i8` + `TQ_LUT_I8_SCALE`) and `had_block > 0` (`128`) support inside the grouped `v_dot4_i32_i8` prefill path, gated behind **`STRATA_EXPERT_I8_TQ=1`** so the unset default path remains unchanged:
+
+- **Kernel & prefill files updated:** [i8_expert.cuh](../engine/src/kernels/cuda/i8_expert.cuh), [iq_kernels.cu](../engine/src/kernels/cuda/iq_kernels.cu), [iq_kernels.hpp](../engine/include/strata/kernels/iq_kernels.hpp), [i8_group.hpp](../engine/include/strata/prefill/i8_group.hpp), [prefill.cpp](../engine/src/prefill/prefill.cpp), [stubs_i8.cpp](../engine/metal/src/engine/stubs_i8.cpp), and [native_i8_parity.cpp](../engine/src/kernels/native_i8_parity.cpp).
+- **How Hadamard folding works in `i8`:** `prefill.cpp` rotates `mixed -> m.Xr` once per layer via `hadamard_rows` before `native_expert_i8_quantize`; the gate/up kernel writes FP32 SwiGLU activations into unused `m.GU` space (`h_out`) when `L.had_block > 0`, followed by `hadamard_rows` and `native_expert_i8_quantize` before launching `down`.
+- **Coverage (`STRATA_I8_COUNT=1`):** `48 of 48` layers and `100.00%` of routed entries (`1,873,440 / 1,873,440` per `3,903`-token chunk; `1,278,240 / 1,278,240` on `p3_2k6`) ran through `native_expert_i8` (with `44/48` layers using the `few-rows` grouped fallback at `95` prompt tokens).
+
+### `Gyro-M` Benchmark Progression & Timing (`2026-12-18`)
+
+| Variant (on `launch-gyro-m-128k`, `gfx1030`) | `p1_fib` PP / TG | `p2_tool` PP / TG | `p3_2k6` PP / TG | `p4_16k` PP / TG & notes |
+| --- | --- | --- | --- | --- |
+| **Baseline (`v0.1.77` + tuned flags + old table)** | `34.3 / 29.4` | `68.8 / 29.7` | `386.9 / 29.3` | `465.4 / 17.5` (`33.56 s`, `0` pauses) |
+| **`+ flash_next` `rocBLAS` table + `AUX_CPUS` + `ROUTED_STREAM`** | **`42.5 / 24.0`** | `39.1 / 22.1` | `373.5 / 26.1` | `685.7 / 22.6` (`22.78 s`, `0.22 s` KFD pause) |
+| **`+ STRATA_EXPERT_I8_TQ=1` (`TIMING=1` + `I8_COUNT=1`)** | `50.6 / 21.1` | `40.8 / 21.3` | `285.6 / 29.3` (`4.65 s` pause) | `822.6 / 23.0` (`18.99 s`, `0.76 s` pause; GPU `18.53 s`, host `15.84 s`) |
+| **`+ STRATA_EXPERT_I8_TQ=1` (clean, cold post-restart)** | **`51.0 / 18.3`** | **`47.8 / 23.3`** | `249.9 / 26.4` (`4.79 s` pause) | `700.7 / 20.0` (`22.29 s`, `4.22 s` pause) |
+| **`+ STRATA_EXPERT_I8_TQ=1` (clean, warmed follow-up, kept)** | — | — | **`687.5 / 32.4`** (`3.88 s`, `0.88 s` pause) | **`867.8 / 19.7`** (`18.00 s`, `0` pauses, `KRYPTON-4729` ok) |
+
+Key takeaways and PP ceiling on `RX 6800`:
+
+1. **Speedup:** Warmed `15.6K` prefill rose from `465.4` -> `685.7` -> **`867.8 tok/s`** (**+86.5%** total, **+26.6%** over config+rocBLAS tuning), and warmed `2.67K` prefill (`p3_2k6`) reached **`687.5 tok/s`** (`3.88 s`). `p1_fib` (`51.0 tok/s`), `p2_tool` (`47.8 tok/s`, output `'391'`), and `p4_16k` (`'KRYPTON-4729'`) all produced valid answers.
+2. **Balanced PP ceiling (`~950–1,000 tok/s`):** Under `STRATA_PREFILL_TIMING=1` at `15,611` tokens, `host staging` (`15,836 ms` for `104.5 GB` read) and GPU timeline (`18,525 ms`, including `1,864 ms` `wait copy` and non-MoE layers `~9.0 s` + MoE `i8` `~6.1 s`) now meet around **`~950–1,000 tok/s`** at `--prefill 4096`.
+3. **`Gyro-S` note:** `Gyro-S` (`27.6 GB` total memory, `TQK6`/`TQK7`) reduces host/disk footprint (helping TG/faults), but `TQK6` (`145`) and `TQK7` (`146`) are not yet implemented in `i8_expert.cuh`, so `Gyro-S` would currently fall back to the FP16 dequant+rocBLAS path in PP.
+
+---
+
+## 8. Verification Status
+
+- **`native_i8_parity` (`build-fn/native_i8_parity`, `gfx1030`):**
+  - Default mode (`STRATA_EXPERT_I8_TQ` unset): verified all covered non-trellis formats unchanged (`all ok`).
+  - `STRATA_EXPERT_I8_TQ=1`: passed (`all ok`), including `TQ2_T/TQ2_T` `512x256` (`rel RMS 2.492e-03`), `2560x640` (`2.593e-03`), `512x256 had128` (`2.142e-03`), and `2560x640 had128` (`2.260e-03`) across tiles `{2, 3, 4, 8}`, `N8`, `carved`, and `STRATA_I8_SMEM_LIMIT`.
+- **Offline Python Gyro/TQP tests (passed `15/15`):** [test_setup_gyro.py](../terminal/tools/test_setup_gyro.py), [test_gguf_tqp.py](../terminal/tools/test_gguf_tqp.py), and [test_tqp_ref.py](../terminal/tests/core/test_tqp_ref.py).
+- **Docs validation (`python3 tools/check --only docs`):** passed (`7/7`).
+- **Not run yet:**
+  - `terminal/tools/test_qwen4_intake.py` (system Python lacks `regex`; `terminal/.venv` was not present).
+  - Remaining engine C++/HIP binaries (`tq_cpu_parity`, `tqp_cpu_test`, `fused_tq_default_test`, `fused_tq_hip_test`, and `native_expert_parity` on `Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf`).
+
+---
+
+## 9. What's Next
+
+### A. Remaining Model & Drafter Experiments
+
+1. **Test `Gyro-S` (`TQ1_0`, `27.6 GB` total VRAM + RAM) on this `31.2 GiB` host:**
+   - Per [GYRO.md](GYRO.md#sizes), `Gyro-S` needs `27.6 GB` combined VRAM + RAM vs `Gyro-M`'s `35 GB`. Adding `TQK6` (`145`) and `TQK7` (`146`) to `i8_expert.cuh` alongside `TQ2_T` would let `Gyro-S` keep `i8` PP speed while reducing NVMe page faults in TG.
+2. **A/B MTP vs DFlash2 (`~1.1 GiB` VRAM):**
+   - DFlash2 takes `688 MiB` VRAM + `443 MiB` reserved (`~900` expert slots). If an MTP pack for `flash_next` is prepared, test whether `+900` VRAM expert slots beat DFlash2's `80–94%` acceptance rate.
+
+### B. Engine & Kernel Work
+
+1. **End-to-end validation on `gfx1030`:**
+   - Engine startup warns: `Hadamard-folded experts are validated end to end on gfx1151 and gfx1201 among AMD GPUs, not yet on gfx1030`. Build and run `tq_cpu_parity`, `tqp_cpu_test`, `fused_tq_default_test`, `fused_tq_hip_test`, and `native_expert_parity --load-check` against `Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf`.
+2. **Debug `STRATA_DENSE_I8` `K=6144` stall on `flash_next` (`gfx1030`):**
+   - Removing `STRATA_DENSE_I8_SKIP_K=6144` hung layer 23 of `p3_2k6` (>60 s watchdog stall). Fixing `K=6144` in `dense_i8` would let those projections run in `W8A8` int8 instead of FP16.
+3. **Further `i8_expert.cuh` & Decode Tuning on `gfx1030`:**
+   - **Prefill:** Benchmark `STRATA_I8_TM=4` / `GG=1` (lowering LDS below 32 KB for `2` WGs/CU occupancy on RDNA2) and add `TQK6`/`TQK7` for `Gyro-S`.
+   - **Decode:** [iq_kernels.cu](../engine/src/kernels/cuda/iq_kernels.cu#L1050-L1054) excludes `gfx1030` from `STRATA_IQ_W32_DPP` / `hip_lds_barrier()`. Profile GPU decode with `STRATA_VERIFY_PROFILE=1` / `STRATA_DECODE_TIMING=1` and A/B `STRATA_EXP_MODE=9` / `STRATA_IQ_STAGE_GRID_MMVQ=1` once storage/RAM misses are reduced, using the same methodology as [NOTES_RX6800_NEXT_OPTIMIZATIONS.md](NOTES_RX6800_NEXT_OPTIMIZATIONS.md).

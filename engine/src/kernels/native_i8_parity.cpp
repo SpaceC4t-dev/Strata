@@ -64,10 +64,11 @@ const char* name_of(int t) {
         case 13: return "Q5_K";
         case 14: return "Q6_K";
         case 7: return "Q5_1";
+        case 144: return "TQ2_T";
         default: return "?";
     }
 }
-int block_values(int t) { return t == 20 || t == 6 || t == 8 || t == 7 ? 32 : t == 42 ? 64 : 256; }
+int block_values(int t) { return t == 20 || t == 6 || t == 8 || t == 7 ? 32 : t == 42 ? 64 : t == 144 ? 128 : 256; }
 
 // `rows` rows of `n` values of format t: random bytes (every code is valid for these formats), then a finite fp16 scale in every block
 std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& rng) {
@@ -99,6 +100,7 @@ struct Setup {
     int T, cap, n_blobs;
     size_t slot;
     uint8_t *blobs, *xq, *xq8, *scr;   // xq: the q8_1 image of native_expert_grouped; xq8: native_expert_i8's own image (FP32 scales)
+    float* d_signs = nullptr;
     size_t scr_bytes, out_floats;
     float* out;
     unsigned long long* ptr;
@@ -106,8 +108,16 @@ struct Setup {
     int active_lo = 0, active_hi = 0;
     std::vector<int32_t> dst_h;
 
-    Setup(int gu, int dt, int64_t H, int64_t FF, int tokens, int k_per_token, int blobs_n, std::mt19937& rng, cudaStream_t s) {
+    Setup(int gu, int dt, int64_t H, int64_t FF, int tokens, int k_per_token, int blobs_n, std::mt19937& rng, cudaStream_t s, int had_block = 0) {
         L = k::native_expert_layout(gu, dt, H, FF);
+        if (had_block > 0) {
+            std::vector<float> signs((size_t) FF);
+            for (size_t i = 0; i < (size_t) FF; ++i) signs[i] = ((i * 7 + 3) & 1) ? -1.0f : 1.0f;
+            d_signs = dalloc<float>((size_t) FF);
+            ck(cudaMemcpyAsync(d_signs, signs.data(), signs.size() * 4, cudaMemcpyHostToDevice, s), "signs");
+            L.had_block = had_block;
+            L.d_signs = d_signs;
+        }
         T = tokens;
         cap = T * k_per_token;
         n_blobs = blobs_n;
@@ -143,7 +153,7 @@ struct Setup {
         tok = dalloc<int32_t>(cap);
     }
     ~Setup() {
-        cudaFree(blobs); cudaFree(xq); cudaFree(xq8); cudaFree(scr); cudaFree(out);
+        cudaFree(blobs); cudaFree(xq); cudaFree(xq8); cudaFree(scr); cudaFree(out); cudaFree(d_signs);
         cudaFree(ptr); cudaFree(start); cudaFree(n); cudaFree(dst); cudaFree(tok);
     }
     // groups of these sizes from entry `base` on, each its own blob; every other entry row of `out` is a destination nobody uses
@@ -291,7 +301,7 @@ void check_carved(const Setup& S, int64_t H, int64_t FF, cudaStream_t s, std::mt
     cudaFree(scr_i8); cudaFree(scr_ref); cudaFree(out_i8); cudaFree(out_ref); cudaFree(d_ident); cudaFree(d_tok);
 }
 
-void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng) {
+void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng, int had_block = 0) {
     const int tokens = 40, kpt = 8;   // cap 320 entries
     // A pair the device does not cover (its smallest tile does not fit the shared memory per block, or the layout is out of range) is skipped, not an error;
     // the earlier pass of another pair may have left a pretended limit in the environment, so ask with the device's own.
@@ -300,13 +310,16 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
 #else
     setenv("STRATA_I8_SMEM_LIMIT", "0", 1);
 #endif
-    if (!k::native_expert_i8_supported(k::native_expert_layout(gu, dt, H, FF))) {
-        std::printf("%-8s/%-7s %5lld x %4lld  skipped: not covered on this device\n", name_of(gu), name_of(dt), (long long) H, (long long) FF);
+    auto probe_L = k::native_expert_layout(gu, dt, H, FF);
+    probe_L.had_block = had_block;
+    if (!k::native_expert_i8_supported(probe_L)) {
+        std::printf("%-8s/%-7s %5lld x %4lld%s  skipped: not covered on this device\n", name_of(gu), name_of(dt), (long long) H, (long long) FF,
+                    had_block > 0 ? " had128" : "");
         ++g_skipped;
         return;
     }
     ++g_run;
-    Setup S(gu, dt, H, FF, tokens, kpt, 12, rng, s);
+    Setup S(gu, dt, H, FF, tokens, kpt, 12, rng, s, had_block);
     const std::vector<std::vector<int>> plans = {
         {},                                                // no groups at all
         {1, 0, 31, 32, 33},                                // zero-entry group in the middle
@@ -392,8 +405,8 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
         set_env("STRATA_I8_TM", std::to_string(tm).c_str());
         check_carved(S, H, FF, s, rng, tm, bad, worst, calls);
     }
-    std::printf("%-8s/%-7s %5lld x %4lld  %d calls: %s (worst relative RMS against grouped %.3e)\n", name_of(gu), name_of(dt), (long long) H,
-                (long long) FF, calls, bad ? "FAIL" : "ok", worst);
+    std::printf("%-8s/%-7s %5lld x %4lld%s  %d calls: %s (worst relative RMS against grouped %.3e)\n", name_of(gu), name_of(dt), (long long) H,
+                (long long) FF, had_block > 0 ? " had128" : "", calls, bad ? "FAIL" : "ok", worst);
     g_fail += bad;
 }
 
@@ -451,6 +464,12 @@ int main() {
     for (const auto& pr : std::vector<std::pair<int, int>>{{16, 16}, {17, 17}, {18, 18}, {21, 21}, {22, 22}, {21, 23}, {19, 16}, {29, 21}}) {
         check(pr.first, pr.second, 512, 256, s, rng);
         check(pr.first, pr.second, 2048, 512, s, rng);
+    }
+    if (k::native_expert_i8_tq_enabled()) {
+        check(144, 144, 512, 256, s, rng, 0);
+        check(144, 144, 2560, 640, s, rng, 0);
+        check(144, 144, 512, 256, s, rng, 128);
+        check(144, 144, 2560, 640, s, rng, 128);
     }
     if (g_run == 0) { std::printf("native_i8_parity: nothing ran (%d skipped: not covered on this device)\n", g_skipped); return 77; }
     if (g_skipped) std::printf("native_i8_parity: %d format rows skipped: not covered on this device\n", g_skipped);
