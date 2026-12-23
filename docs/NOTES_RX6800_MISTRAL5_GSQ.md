@@ -267,13 +267,13 @@ pre-restore (`1,308.6 tok/s`)**, **`10.68 s` pure GPU ceiling (`1,534.1 tok/s`,
 |---|---:|---|---|
 | **1. GDP prefill** (`32` layers) | `3,848 ms` (`36%` of pure GPU) | `conv1d` / prep / `C=16` WY scan overhead | **`~2.5–3.0 s`** (`-0.85 to -1.35 s`) via vectorized `conv1d`, fused `D+B` concat, or `C=32` WY scan |
 | **2. MoE FP16 `NN` GEMM + padding** (`28` layers) | `4,030 ms` `B2` (`~3.3 s` `w1g+w2g` vs `~1.95 s` peak) | `eff=76.0%` (`24%` padding waste) and `B=8` sub-optimal shapes for `M=320..640` | **`~2.7–3.1 s`** (`-0.9 to -1.3 s`) via tighter bucketing, preferring `B=4` where faster, and checking `W1_NN`/`W2_NN` tile cliffs |
-| **3. Cold NVMe burst wait (`B2_wait_cp`)** | `1.07 s` (`lm-prof`) / `~1.84 s` (unprofiled) | `h_pin` (`14 GiB`) duplicates `~6.42 GiB` kept resident in VRAM, leaving `13.98 GiB` cold on 970 EVO; 2-deep staging cannot absorb cold bursts | **`~0.0–0.4 s`** (`-0.7 to -1.4 s`) by skipping VRAM-resident experts when populating `h_pin` and/or 3-deep staging |
+| **3. Cold NVMe burst wait (`B2_wait_cp`)** | `1.07 s` (`lm-prof`) / `~1.84 s` (unprofiled) | `ncx_pack.cpp:855` sets uniform `p_hit = 1/NEXP` for GGUF, so `NCX_SORT_DENSITY=1` concentrates all `~5.52 GiB` of cold NVMe experts into the largest `IQ3_XXS`/`IQ3_S` layers (causing ~84 ms NVMe bursts on those layers during prefill and up to 10/10 cold misses/layer during decode) | **`~0.0–0.4 s`** (`-0.7 to -1.4 s`) via `NCX_RR_LAYERS=1` (scatters non-VRAM experts uniformly across layers and staging groups) and/or 3-deep staging |
 | **4. DSA sparse attention** (`8` layers) | `1,207 ms` (`mqa=751 ms`, `idx=204 ms`, `topk=48 ms`) | `mqa` scales with context length up to 128K | **`~0.75–0.90 s`** at 16K (`-0.3 to -0.45 s`) via deeper `mqa` tiling / `f16` KV staging |
 | **5. `pp_end()` restore** | `781 ms` (`1,320 ms` incl. trailing `st` sync) | Restores `1,063` borrowed hot slots (`2.11 GiB`) sequentially after `prefill_super()` | **`~300–500 ms`** (`-0.3 to -0.5 s`) by restoring only overwritten slots / overlapping last layer |
 | **6. `B3` up + shared + `dffn` + `rtr`** | `~2.34 s` combined (`B3=1.31 s`, `rtr=0.54 s`, `dffn=0.48 s`) | Mostly near `rocBLAS` FP16 peak (`~24–28 TF/s`) | Low-priority (`~0.1–0.2 s` headroom) |
 
 ### Overall Targets (RX 6800, 16K prefill @ 128K ctx)
-- **Next milestone (short term — deduplicated `h_pin` + 3-deep staging + tighter MoE `B=4`):**
+- **Next milestone (short term — `NCX_RR_LAYERS=1` + 3-deep staging + tighter MoE `B=4`):**
   - Pure GPU: **`~10.0 s` (`~1,640 tok/s`)**
   - Clean wall (incl. restore): **`~10.8–11.5 s` (`~1,425–1,515 tok/s`)**
 - **Stretch target (with GDP + DSA improvements):**
@@ -281,6 +281,13 @@ pre-restore (`1,308.6 tok/s`)**, **`10.68 s` pure GPU ceiling (`1,534.1 tok/s`,
   - Clean wall (incl. restore): **`~8.8–9.5 s` (`~1,725–1,860 tok/s`)**
 
 ### Not Yet Tested / Not Run
+- `NCX_RR_LAYERS=1` benchmark (built & deployed; live server was left running).
+- `NCX_SERVE_SUPER=1` live verification on a single 16K Pi agent request (saw `82.70 GiB` = 3× super-batches on an unlogged-length prompt, `27.09 GiB` on 4,159 tok, `26.33 GiB` on 2,404 tok).
 - `32K` / `64K` / `128K` full prompt scaling runs.
-- End-to-end HTTP server test with `p11` (`start.sh` / `start-lan.sh`).
 - CUDA and SYCL builds (all new code is guarded by `#if defined(STRATA_USE_HIP)`).
+
+*Note:* `ram_order` in `ncx_main.cu:2800-2809` already places non-VRAM experts
+ahead of VRAM-resident experts, so only `~5.52 GiB` of the `33.98 GiB` model is
+cold on NVMe (`8.46` VRAM + `14.00` pinned + `6.00` pageable = `28.46 GiB`).
+`NCX_RR_LAYERS=1` addresses the concentration of those `~5.52 GiB` into the
+largest `IQ3_XXS`/`IQ3_S` layers caused by uniform `p_hit` (`ncx_pack.cpp:855`).

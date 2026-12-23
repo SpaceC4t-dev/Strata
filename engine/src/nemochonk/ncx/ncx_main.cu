@@ -2805,6 +2805,19 @@ void Engine::setup_experts() {
     {
         const size_t hot_n = std::min<size_t>((size_t)tier.nhot, order.size());
         for (size_t i = hot_n; i < order.size(); ++i) ram_order.push_back(order[i]);
+        // Opt-in NCX_RR_LAYERS=1: for uniform-p_hit GGUF packs (no expert profile), scatter non-VRAM experts
+        // across all layers and staging groups so cold NVMe experts never concentrate in a few large-slab layers.
+        static const bool rr_layers = std::getenv("NCX_RR_LAYERS") && std::atoi(std::getenv("NCX_RR_LAYERS")) != 0;
+        if (rr_layers) {
+            auto rr_key = [&](int g) -> uint32_t {
+                return (uint32_t)(g % NEXP) * 2654435761u + (uint32_t)(g / NEXP) * 40503u;
+            };
+            std::stable_sort(ram_order.begin(), ram_order.end(), [&](int a, int b) {
+                const uint32_t ka = rr_key(a), kb = rr_key(b);
+                if (ka != kb) return ka < kb;
+                return a < b;
+            });
+        }
         for (size_t i = hot_n; i-- > 0;) ram_order.push_back(order[i]);
     }
     // pinned host copy of the hottest non-resident slabs (RAM tier); overflow fills ordinary pageable RAM before falling back to PACK/SSD
