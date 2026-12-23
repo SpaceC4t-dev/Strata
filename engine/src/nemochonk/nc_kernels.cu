@@ -1351,6 +1351,81 @@ bool nc_f16w_linear(cublasHandle_t handle,
     }
     return true;
 }
+__global__ void k_f16_to_bf16_vec4_strided(const __half* __restrict__ in, __nv_bfloat16* __restrict__ out, int M, int N, int ldc) {
+    const int n4 = N >> 2;
+    const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int m = blockIdx.y;
+    if (c4 >= n4 || m >= M) return;
+    const uint2 u = *reinterpret_cast<const uint2*>(in + (int64_t)m * N + (c4 << 2));
+    const __half* h = reinterpret_cast<const __half*>(&u);
+    __nv_bfloat16 b[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) b[k] = __float2bfloat16(__half2float(h[k]));
+    *reinterpret_cast<uint2*>(out + (int64_t)m * ldc + (c4 << 2)) = *reinterpret_cast<uint2*>(b);
+}
+
+// Direct FP16-weight GEMM writing straight to strided dst (eliminates launch_pack_6_bf16 and reuses converted A across GDP parts).
+bool nc_f16w_linear_strided(cublasHandle_t handle,
+                            const __nv_bfloat16* A, const __half* W_f16,
+                            __nv_bfloat16* C_row0, int ldc, int M, int N, int K,
+                            bool reuse_a, cudaStream_t stream) {
+    cublasSetStream(handle, stream);
+    const float alpha = 1.0f, beta = 0.0f;
+    size_t cap = 0;
+    __half* scr = r2_f16_gemm_scratch(cap);
+    if (!scr || M < 16 || (N & 3) != 0 || (ldc & 3) != 0 ||
+        (int64_t)M * (K + N) > (int64_t)cap ||
+        (reinterpret_cast<uintptr_t>(A) & 7) != 0 ||
+        (reinterpret_cast<uintptr_t>(C_row0) & 7) != 0) return false;
+    __half* a_f16 = scr;
+    __half* c_f16 = a_f16 + (int64_t)M * K;
+    if (!reuse_a) {
+        const int64_t na = (int64_t)M * K;
+        k_bf16_to_f16_clamp4<<<(int)((((na + 3) >> 2) + 255) / 256), 256, 0, stream>>>(A, a_f16, na);
+    }
+    nc_check_cublas(cublasGemmEx(handle,
+                 CUBLAS_OP_T, CUBLAS_OP_N,
+                 N, M, K,
+                 &alpha,
+                 W_f16, CUDA_R_16F, K,
+                 a_f16, CUDA_R_16F, K,
+                 &beta,
+                 c_f16, CUDA_R_16F, N,
+                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "nc_f16w_linear_strided r2 f16");
+    k_f16_to_bf16_vec4_strided<<<dim3(((N >> 2) + 255) / 256, M), 256, 0, stream>>>(c_f16, C_row0, M, N, ldc);
+    return true;
+}
+
+bool nc_bf16_linear_strided_reuse_a(cublasHandle_t handle,
+                                    const __nv_bfloat16* W,
+                                    __nv_bfloat16* C_row0, int ldc, int M, int N, int K,
+                                    cudaStream_t stream) {
+    cublasSetStream(handle, stream);
+    const float alpha = 1.0f, beta = 0.0f;
+    size_t cap = 0;
+    __half* scr = r2_f16_gemm_scratch(cap);
+    const int64_t na = (int64_t)M * K, nc = (int64_t)M * N, nw = (int64_t)N * K;
+    if (!scr || M < 16 || (N & 3) != 0 || (ldc & 3) != 0 ||
+        na + nc + nw > (int64_t)cap ||
+        (reinterpret_cast<uintptr_t>(W) & 7) != 0 ||
+        (reinterpret_cast<uintptr_t>(C_row0) & 7) != 0) return false;
+    __half* a_f16 = scr;
+    __half* c_f16 = a_f16 + na;
+    __half* w_f16 = c_f16 + nc;
+    k_bf16_to_f16_clamp4<<<(int)((((nw + 3) >> 2) + 255) / 256), 256, 0, stream>>>(W, w_f16, nw);
+    nc_check_cublas(cublasGemmEx(handle,
+                 CUBLAS_OP_T, CUBLAS_OP_N,
+                 N, M, K,
+                 &alpha,
+                 w_f16, CUDA_R_16F, K,
+                 a_f16, CUDA_R_16F, K,
+                 &beta,
+                 c_f16, CUDA_R_16F, N,
+                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "nc_bf16_linear_strided_reuse_a r2 f16");
+    k_f16_to_bf16_vec4_strided<<<dim3(((N >> 2) + 255) / 256, M), 256, 0, stream>>>(c_f16, C_row0, M, N, ldc);
+    return true;
+}
+
 #endif
 
 // ============================================================================

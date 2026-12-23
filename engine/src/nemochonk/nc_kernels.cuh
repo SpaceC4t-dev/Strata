@@ -123,6 +123,14 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
 bool nc_f16w_linear(cublasHandle_t handle,
                     const __nv_bfloat16* A, const __half* W_f16,
                     __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream);
+bool nc_f16w_linear_strided(cublasHandle_t handle,
+                            const __nv_bfloat16* A, const __half* W_f16,
+                            __nv_bfloat16* C_row0, int ldc, int M, int N, int K,
+                            bool reuse_a, cudaStream_t stream);
+bool nc_bf16_linear_strided_reuse_a(cublasHandle_t handle,
+                                    const __nv_bfloat16* W,
+                                    __nv_bfloat16* C_row0, int ldc, int M, int N, int K,
+                                    cudaStream_t stream);
 #endif
 
 // Unified dense linear weight: supports BF16, FP8-E4M3 block-32, F16, F32, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K

@@ -4583,6 +4583,32 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
                 qlin(g.w_in_parts[4], d_normed, 1, dst + DQ + DK + DV + DG);
                 qlin(g.w_in_parts[5], d_normed, 1, dst + DQ + DK + DV + DG + DD);
             } else {
+#if defined(STRATA_USE_HIP)
+                static const bool r2_f16_gdp = [] {
+                    const char* v = std::getenv("NCX_R2_F16_GEMM");
+                    return v && std::atoi(v) != 0;
+                }();
+                if (r2_f16_gdp && T >= 16 &&
+                    g.w_in_parts[0].is_iq() && g.w_in_parts[1].is_iq() && g.w_in_parts[2].is_iq() && g.w_in_parts[3].is_iq() &&
+                    g.w_in_parts[4].bf && g.w_in_parts[5].bf) {
+                    const int ns[6] = {DQ, DK, DV, DG, DD, DB};
+                    const int offs[6] = {0, DQ, DQ + DK, DQ + DK + DV, DQ + DK + DV + DG, DQ + DK + DV + DG + DD};
+                    const int ldc = DQ + DK + DV + DG + DD + DB;
+                    bool ok = true;
+                    for (int pi = 0; pi < 4 && ok; ++pi) {
+                        const QLin& w = g.w_in_parts[pi];
+                        if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
+                        __half* wf16 = reinterpret_cast<__half*>(d_wscratch);
+                        ncx::launch_decode_f16(w.code, w.raw, w.N, w.K, false, nullptr, wf16, st);
+                        ok = nc_f16w_linear_strided(cb, d_normed, wf16, dst + offs[pi], ldc, T, ns[pi], w.K, pi > 0, st);
+                    }
+                    if (ok &&
+                        nc_bf16_linear_strided_reuse_a(cb, g.w_in_parts[4].bf, dst + offs[4], ldc, T, ns[4], H, st) &&
+                        nc_bf16_linear_strided_reuse_a(cb, g.w_in_parts[5].bf, dst + offs[5], ldc, T, ns[5], H, st)) {
+                        return;
+                    }
+                }
+#endif
                 qlin(g.w_in_parts[0], d_normed, T, d_gdp_q);
                 qlin(g.w_in_parts[1], d_normed, T, d_gdp_k);
                 qlin(g.w_in_parts[2], d_normed, T, d_gdp_v);
