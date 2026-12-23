@@ -609,6 +609,7 @@ struct Engine {
     ncx::ExpDesc* d_pp_res_tab = nullptr;
     ncx::ExpDesc* d_pp_stg_tabs = nullptr;
     std::vector<PPStgGroup> pp_stg_groups;
+    std::vector<std::vector<int>> pp_res_es;
     std::vector<int> pp_layer_g0, pp_layer_gn;
     float* d_lm_streams = nullptr;
     bf16* d_lm_latent = nullptr;
@@ -3360,17 +3361,20 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     const int pf_sbase = tier.nslots - tier.nscratch;
     std::vector<ncx::ExpDesc> h_res(n_moe * NEXP);
     pp_stg_groups.clear();
+    pp_res_es.assign(n_moe, {});
     pp_layer_g0.assign(n_moe, 0);
     pp_layer_gn.assign(n_moe, 0);
     for (size_t m = 0; m < n_moe; ++m) {
         std::vector<int> off_e;
         off_e.reserve(NEXP);
+        pp_res_es[m].reserve(NEXP);
         for (int e = 0; e < NEXP; ++e) {
             const size_t g = m * NEXP + (size_t)e;
             ncx::ExpDesc d = h_tab_meta[g];
             const int r = tier.res[g];
             if (r >= 0 && r < tier.nhot_active) {
                 d.base = tier.d_pool + tier.slot_off[(size_t)r];
+                pp_res_es[m].push_back(e);
             } else {
                 d.base = nullptr;
                 off_e.push_back(e);
@@ -3467,6 +3471,7 @@ void Engine::pp_end() {
     d_lm_ids = nullptr;
     d_lm_wts = nullptr;
     pp_stg_groups.clear();
+    pp_res_es.clear();
     pp_on = false;
     pp_lm_on = false;
     pp_super_T = 0;
@@ -3657,9 +3662,10 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
     }
     // Step 1: inter-layer double-buffered staging runner across ALL MoE layers (zero host sync!)
     static const bool nocopy = std::getenv("NCX_PP_NOCOPY") != nullptr;
+    static const bool pp_bg = std::getenv("NCX_PP_BG") && std::atoi(std::getenv("NCX_PP_BG")) != 0;
     const int n_stg = (int)pp_stg_groups.size();
     int next_stg = 0;
-    auto issue_stg = [&]() {
+    auto issue_stg_sync = [&]() {
         if (next_stg >= n_stg) return;
         const int gi = next_stg++;
         const PPStgGroup& grp = pp_stg_groups[(size_t)gi];
@@ -3670,6 +3676,64 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
         tier.misses += grp.gs.size();
         tier.scratch_fetch += grp.gs.size();
         CK(cudaEventRecord(ev_cp[h], stc));
+    };
+    // Optional background prefetcher thread (NCX_PP_BG=1): hides blocking O_DIRECT/pageable reads
+    // inside fetch_experts_batch() behind GPU compute (dense/B1/B2_res/B2_stg/B3).
+    std::mutex bg_mu;
+    std::condition_variable bg_cv;
+    int bg_cp_seq = 0;            // number of groups with ev_cp[h] recorded on stc
+    int bg_comp_ready[2] = {1, 1}; // whether ev_comp[h] for the previous group on half h is recorded on st
+    bool bg_stop = false;
+    std::thread bg_thr;
+    auto bg_wait_cp = [&](int gi) {
+        if (!pp_bg) return;
+        std::unique_lock<std::mutex> lk(bg_mu);
+        bg_cv.wait(lk, [&] { return bg_cp_seq > gi; });
+    };
+    auto bg_done_comp = [&](int h) {
+        if (!pp_bg) return;
+        {
+            std::lock_guard<std::mutex> lk(bg_mu);
+            bg_comp_ready[h] = 1;
+        }
+        bg_cv.notify_all();
+    };
+    auto bg_join = [&]() {
+        if (!pp_bg || !bg_thr.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(bg_mu);
+            bg_stop = true;
+        }
+        bg_cv.notify_all();
+        bg_thr.join();
+    };
+    if (pp_bg && n_stg > 0) {
+        bg_thr = std::thread([&]() {
+            for (int gi = 0; gi < n_stg; ++gi) {
+                const PPStgGroup& grp = pp_stg_groups[(size_t)gi];
+                const int h = grp.half;
+                {
+                    std::unique_lock<std::mutex> lk(bg_mu);
+                    bg_cv.wait(lk, [&] { return bg_stop || bg_comp_ready[h] != 0; });
+                    if (bg_stop) return;
+                    bg_comp_ready[h] = 0;
+                }
+                if (gi >= 2 || pp_super_had_prev) CK(cudaStreamWaitEvent(stc, ev_comp[h], 0));
+                if (!nocopy) fetch_experts_batch(grp.gs.data(), grp.slots.data(), (int)grp.gs.size(), stc);
+                for (int s : grp.slots) if (s + 1 > pp_stg_used_hi) pp_stg_used_hi = s + 1;
+                tier.misses += grp.gs.size();
+                tier.scratch_fetch += grp.gs.size();
+                CK(cudaEventRecord(ev_cp[h], stc));
+                {
+                    std::lock_guard<std::mutex> lk(bg_mu);
+                    bg_cp_seq = gi + 1;
+                }
+                bg_cv.notify_all();
+            }
+        });
+    }
+    auto issue_stg = [&]() {
+        if (!pp_bg) issue_stg_sync();
     };
 #if !defined(STRATA_USE_HIP)
     issue_stg();
@@ -3754,24 +3818,47 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
         else if (lm_sync) { CK(cudaStreamSynchronize(st)); }
         // B2 = routed experts: resident first, then each off-card staging group ONCE across all S chunks!
 #if defined(STRATA_USE_HIP)
+        static const bool r2_moe_f16 = [] {
+            const char* v = std::getenv("NCX_R2_MOE_F16");
+            return v && std::atoi(v) != 0;
+        }();
+        int dm_c1 = 0, dm_c2 = 0;
         if (pack.is_gguf) {
             const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
-            ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
+            dm_c1 = dm.c1; dm_c2 = dm.c2;
+            ncx::set_gguf_iq_layer_codes(dm_c1, dm_c2);
         }
+        size_t mf16_cap = 0;
+        __half* mf16_scr = (r2_moe_f16 && pack.is_gguf) ? nc_r2_f16_get_scratch(&mf16_cap) : nullptr;
+        const bool use_mf16 = (mf16_scr != nullptr);
+#else
+        const bool use_mf16 = false;
 #endif
         const ncx::ExpDesc* d_tab_res = d_pp_res_tab + (size_t)l.moe_slot * NEXP;
         if (lm_prof) CK(cudaEventRecord(lme[1], st));
-        for (int c = 0; c < S; ++c) {
-            const int off = c * C;
-            const int Tc = std::min(C, M_tot - off);
-            ncx::launch_expert_prep(d_lm_latent + (size_t)off * LAT, Tc, xs, st);
-            ncx::set_expert_rows(Tc);
+        bool res_done_mf16 = false;
 #if defined(STRATA_USE_HIP)
-            ncx::set_gguf_iq_max_exp(512);
+        if (use_mf16) {
+            CK(cudaMemsetAsync(d_lm_zacc, 0, (size_t)M_tot * LAT * sizeof(float), st));
+            const auto& res_e = pp_res_es[(size_t)l.moe_slot];
+            res_done_mf16 = ncx::launch_moe_f16_r2(cb, mf16_scr, mf16_cap, d_tab_res, dm_c1, dm_c2,
+                                                   res_e.data(), (int)res_e.size(),
+                                                   d_lm_latent, d_lm_ids, d_lm_wts, M_tot, TOPK, CLAMP, d_lm_zacc, st);
+        }
 #endif
-            ncx::launch_expert_pairs(d_tab_res, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
-            ncx::launch_expert_combine_accum(d_tab_res, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
-                                             Tc, TOPK, d_lm_zacc + (size_t)off * LAT, true, st);
+        if (!res_done_mf16) {
+            for (int c = 0; c < S; ++c) {
+                const int off = c * C;
+                const int Tc = std::min(C, M_tot - off);
+                ncx::launch_expert_prep(d_lm_latent + (size_t)off * LAT, Tc, xs, st);
+                ncx::set_expert_rows(Tc);
+#if defined(STRATA_USE_HIP)
+                ncx::set_gguf_iq_max_exp(512);
+#endif
+                ncx::launch_expert_pairs(d_tab_res, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
+                ncx::launch_expert_combine_accum(d_tab_res, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
+                                                 Tc, TOPK, d_lm_zacc + (size_t)off * LAT, true, st);
+            }
         }
         if (lm_prof) { CK(cudaEventRecord(lme[2], st)); lm_t_res += ev_ms(lme[1], lme[2]); }
 #if defined(STRATA_USE_HIP)
@@ -3780,29 +3867,43 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
         const int g0 = pp_layer_g0[(size_t)l.moe_slot];
         const int gn = pp_layer_gn[(size_t)l.moe_slot];
         for (int gi = g0; gi < g0 + gn; ++gi) {
-            while (next_stg <= gi) issue_stg();
+            while (!pp_bg && next_stg <= gi) issue_stg();
             const int h = pp_stg_groups[(size_t)gi].half;
             if (lm_prof) CK(cudaEventRecord(lme[2], st));
+            bg_wait_cp(gi);
             CK(cudaStreamWaitEvent(st, ev_cp[h], 0));
             if (lm_prof) { CK(cudaEventRecord(lme[3], st)); lm_t_wait += ev_ms(lme[2], lme[3]); }
             const ncx::ExpDesc* d_tab_g = d_pp_stg_tabs + (size_t)gi * NEXP;
+            bool stg_done_mf16 = false;
 #if defined(STRATA_USE_HIP)
-            ncx::set_gguf_iq_max_exp((int)pp_stg_groups[(size_t)gi].gs.size());
+            if (res_done_mf16) {
+                const auto& grp = pp_stg_groups[(size_t)gi];
+                std::vector<int> local_es;
+                local_es.reserve(grp.gs.size());
+                for (int g : grp.gs) local_es.push_back(g % NEXP);
+                stg_done_mf16 = ncx::launch_moe_f16_r2(cb, mf16_scr, mf16_cap, d_tab_g, dm_c1, dm_c2,
+                                                       local_es.data(), (int)local_es.size(),
+                                                       d_lm_latent, d_lm_ids, d_lm_wts, M_tot, TOPK, CLAMP, d_lm_zacc, st);
+            }
+            if (!stg_done_mf16) ncx::set_gguf_iq_max_exp((int)pp_stg_groups[(size_t)gi].gs.size());
 #endif
-            for (int c = 0; c < S; ++c) {
-                const int off = c * C;
-                const int Tc = std::min(C, M_tot - off);
-                ncx::launch_expert_prep(d_lm_latent + (size_t)off * LAT, Tc, xs, st);
-                ncx::set_expert_rows(Tc);
-                ncx::launch_expert_pairs(d_tab_g, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
-                ncx::launch_expert_combine_accum(d_tab_g, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
-                                                 Tc, TOPK, d_lm_zacc + (size_t)off * LAT, false, st);
+            if (!stg_done_mf16) {
+                for (int c = 0; c < S; ++c) {
+                    const int off = c * C;
+                    const int Tc = std::min(C, M_tot - off);
+                    ncx::launch_expert_prep(d_lm_latent + (size_t)off * LAT, Tc, xs, st);
+                    ncx::set_expert_rows(Tc);
+                    ncx::launch_expert_pairs(d_tab_g, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
+                    ncx::launch_expert_combine_accum(d_tab_g, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
+                                                     Tc, TOPK, d_lm_zacc + (size_t)off * LAT, false, st);
+                }
             }
 #if defined(STRATA_USE_HIP)
             ncx::set_gguf_iq_max_exp(512);
 #endif
             if (lm_prof) { CK(cudaEventRecord(lme[4], st)); lm_t_stg += ev_ms(lme[3], lme[4]); }
             CK(cudaEventRecord(ev_comp[h], st));
+            bg_done_comp(h);
             issue_stg();  // inter-layer prefetch: immediately queues gi+2 (next group of this layer or layer l+1)
         }
         // B3 = up projection + shared expert + wide write for all S chunks
@@ -3839,6 +3940,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
                      mx_rtr + mx_gdp + mx_gdp_wo + mx_dsa + mx_dsa_wo + mx_dffn);
         for (int i = 0; i < 4; ++i) (void)cudaEventDestroy(mxe[i]);
     }
+    bg_join();
     d_streams = saved_streams;
     if (want_last_logits) {
         const int off = (S - 1) * C;

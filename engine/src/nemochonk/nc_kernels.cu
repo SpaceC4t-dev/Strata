@@ -1426,6 +1426,13 @@ bool nc_bf16_linear_strided_reuse_a(cublasHandle_t handle,
     return true;
 }
 
+__half* nc_r2_f16_get_scratch(size_t* cap_halfs) {
+    size_t cap = 0;
+    __half* p = r2_f16_gemm_scratch(cap);
+    if (cap_halfs) *cap_halfs = cap;
+    return p;
+}
+
 #endif
 
 // ============================================================================

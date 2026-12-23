@@ -6,6 +6,8 @@
 #include "../nc_pdl.cuh"
 #if !defined(STRATA_USE_HIP)
 #include <cooperative_groups.h>
+#else
+#include <cublas_v2.h>
 #endif
 
 #include <algorithm>
@@ -738,8 +740,18 @@ void set_gguf_iq_experts(bool on) { g_gguf_iq_experts = on ? 1 : 0; }
 #if defined(STRATA_USE_HIP)
 #include "ncx_hip_iq_repack.cuh"
 #include "ncx_hip_iq.cuh"
+#include "ncx_moe_f16_r2.cuh"
 void set_gguf_iq_layer_codes(int c1, int c2) { hipiq::set_layer_codes(c1, c2); }
 void set_gguf_iq_max_exp(int max_exp) { hipiq::set_max_exp(max_exp); }
+bool launch_moe_f16_r2(void* cublas_handle, __half* f16_scratch, size_t f16_cap_halfs,
+                       const ExpDesc* tab, int c1, int c2,
+                       const int* h_es, int n_es,
+                       const __nv_bfloat16* z_all, const int* ids_all, const float* wts_all,
+                       int M_tot, int K10, float clamp_scale, float* z_acc_all, cudaStream_t st) {
+    return r2moef16::run_moe_f16_cross_chunk(cublas_handle, f16_scratch, f16_cap_halfs,
+                                             tab, c1, c2, h_es, n_es, z_all, ids_all, wts_all,
+                                             M_tot, K10, clamp_scale, z_acc_all, st);
+}
 int hip_r4_code_for_iq(int code) { return hipiq::r4_code_for_iq(code); }
 int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st) {
     return hipiq::launch_repack_iq_to_r4(src_code, src, dst, total_blocks, st);

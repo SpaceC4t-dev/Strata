@@ -240,6 +240,11 @@ void set_gguf_iq_experts(bool on);
 #if defined(STRATA_USE_HIP)
 void set_gguf_iq_layer_codes(int c1, int c2);
 void set_gguf_iq_max_exp(int max_exp);
+bool launch_moe_f16_r2(void* cublas_handle, __half* f16_scratch, size_t f16_cap_halfs,
+                       const ExpDesc* tab, int c1, int c2,
+                       const int* h_es, int n_es,
+                       const __nv_bfloat16* z_all, const int* ids_all, const float* wts_all,
+                       int M_tot, int K10, float clamp_scale, float* z_acc_all, cudaStream_t st);
 int hip_r4_code_for_iq(int code);
 int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st);
 #else
