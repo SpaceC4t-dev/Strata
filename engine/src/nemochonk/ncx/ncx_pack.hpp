@@ -112,6 +112,7 @@ struct Pack {
     const uint8_t* map = nullptr;
     uint64_t size = 0;
     int fd = -1;
+    int fd_direct = -1;  // Linux opt-in NCX_DIRECT_IO=1 (O_DIRECT fd for zero-cache NVMe expert reads)
     void* win_file = nullptr;  // Windows: file HANDLE and mapping HANDLE (unused on POSIX)
     void* win_map = nullptr;
     uint16_t profile = 0;

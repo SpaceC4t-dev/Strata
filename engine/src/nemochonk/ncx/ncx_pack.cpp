@@ -238,6 +238,71 @@ static void* anon_alloc(uint64_t n) {
 static void anon_free(void* p, uint64_t n) { if (p) munmap(p, (size_t)n); }
 bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
     uint8_t* d = (uint8_t*)dst;
+#if defined(__linux__) && defined(O_DIRECT)
+    if (fd_direct >= 0 && n >= 65536) {
+        constexpr uint64_t ALN = 4096ull;
+        const uint64_t off_lo = off & ~(ALN - 1);
+        const uint64_t lead = off - off_lo;
+        const uint64_t end_raw = off + n;
+        const uint64_t end_hi = (end_raw + ALN - 1) & ~(ALN - 1);
+        // Only use O_DIRECT if aligned read stays within EOF (or OS pads tail, always safe to fall back for last page).
+        if (end_hi <= (size & ~(ALN - 1))) {
+            const uint64_t total = end_hi - off_lo;
+            if (lead == 0 && (n & (ALN - 1)) == 0 && (reinterpret_cast<uintptr_t>(d) & (ALN - 1)) == 0) {
+                uint64_t rem = n, cur_off = off;
+                uint8_t* cur_d = d;
+                while (rem > 0) {
+                    const size_t chunk = (size_t)std::min<uint64_t>(rem, 1ull << 30);
+                    const ssize_t r = ::pread(fd_direct, cur_d, chunk, (off_t)cur_off);
+                    if (r <= 0) break;
+                    cur_d += r;
+                    cur_off += (uint64_t)r;
+                    rem -= (uint64_t)r;
+                }
+                if (rem == 0) return true;
+            } else {
+                struct AlignedBuf {
+                    uint8_t* ptr = nullptr;
+                    size_t cap = 0;
+                    ~AlignedBuf() { if (ptr) std::free(ptr); }
+                    bool ensure(size_t need) {
+                        if (cap >= need) return true;
+                        const size_t ncap = (std::max<size_t>(need, 2u << 20) + 4095u) & ~size_t(4095u);
+                        void* p = nullptr;
+                        if (posix_memalign(&p, 4096, ncap) != 0 || !p) return false;
+                        if (ptr) std::free(ptr);
+                        ptr = (uint8_t*)p;
+                        cap = ncap;
+                        return true;
+                    }
+                };
+                thread_local AlignedBuf tl_buf;
+                if (tl_buf.ensure((size_t)std::min<uint64_t>(total, 8ull << 20))) {
+                    uint64_t rem = total, cur_off = off_lo;
+                    uint64_t copied = 0;
+                    bool ok = true;
+                    while (rem > 0) {
+                        const size_t want = (size_t)std::min<uint64_t>(rem, (uint64_t)tl_buf.cap);
+                        size_t got = 0;
+                        while (got < want) {
+                            const ssize_t r = ::pread(fd_direct, tl_buf.ptr + got, want - got, (off_t)(cur_off + got));
+                            if (r <= 0) { ok = false; break; }
+                            got += (size_t)r;
+                        }
+                        if (!ok) break;
+                        const uint64_t skip = (cur_off == off_lo) ? lead : 0;
+                        const uint64_t take = std::min<uint64_t>(n - copied, (uint64_t)got - skip);
+                        std::memcpy(d + copied, tl_buf.ptr + skip, (size_t)take);
+                        copied += take;
+                        cur_off += (uint64_t)got;
+                        rem -= (uint64_t)got;
+                    }
+                    if (ok && copied == n) return true;
+                }
+            }
+        }
+    }
+#endif
     while (n > 0) {
         ssize_t r = ::pread(fd, d, (size_t)std::min<uint64_t>(n, 1ull << 30), (off_t)off);
         if (r <= 0) return false;
@@ -303,6 +368,8 @@ void Pack::close() {
 #else
     if (map) munmap((void*)map, size);
     map = nullptr;
+    if (fd_direct >= 0) ::close(fd_direct);
+    fd_direct = -1;
     if (fd >= 0) ::close(fd);
     fd = -1;
 #endif
@@ -335,6 +402,12 @@ bool Pack::open(const std::string& p, std::string& err) {
     if (m == MAP_FAILED) { err = "mmap failed"; return false; }
     map = (const uint8_t*)m;
     posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#if defined(__linux__) && defined(O_DIRECT)
+    if (const char* dio = std::getenv("NCX_DIRECT_IO"); dio && std::atoi(dio) != 0) {
+        fd_direct = ::open(p.c_str(), O_RDONLY | O_DIRECT);
+        if (fd_direct >= 0) std::fprintf(stderr, "[ncx] pack direct I/O (O_DIRECT) active\n");
+    }
+#endif
 #endif
     if (size >= 32 && std::memcmp(map, "GGUF", 4) == 0) {
         return open_gguf(err);
