@@ -189,6 +189,7 @@ export NCX_R2_F16_GEMM=1
 export NCX_R2_MOE_F16=1
 export NCX_DIRECT_IO=1
 export NCX_PP_BG=1
+export NCX_SERVE_SUPER=1
 export NCX_CPU_MAX_PINNED=10
 export NCX_CPU_MAX_PAGEABLE=10
 export NCX_PROMO_BUDGET=1
@@ -225,13 +226,36 @@ model card and verified against Strata's `serve/nemochonk_kind.py`:
 Strata's `serve/server.py` automatically applies `temperature=1.0`, `top_p=1.0`,
 and `min_p=0.005` to requests that omit sampling parameters.
 
-### LAN Test Profile (`0.0.0.0`, no API key)
+### LAN Test Profile (`0.0.0.0:8080`, no API key)
 
-- Keep `build-nemochonk-gsq/start.sh` bound to `127.0.0.1` for normal use.
+- Keep `build-nemochonk-gsq/start.sh` bound to `127.0.0.1:8091` for normal use.
 - For trusted-LAN testing, use `build-nemochonk-gsq/start-lan.sh`, which passes
-  `--host 0.0.0.0 --port 8091 --no-api-key` with the full `p11` env flags.
+  `--host 0.0.0.0 --port 8080 --no-api-key` with the full `p11` env flags
+  (including `NCX_SERVE_SUPER=1`).
 - Warning: `--host 0.0.0.0 --no-api-key` exposes the server without
-  authentication; do not expose port `8091` to the public internet.
+  authentication; do not expose port `8080` to the public internet.
+
+## `--serve` Fixes Found in Live Pi Agent Session
+
+1. **Missing GPU temp / VRAM in the dashboard:**
+   - `strata.json` lacked `"backend": "hip"`, and `ncx_serve.inc` hardcoded
+     `backend=cuda` on its `INFO` line even on HIP builds.
+   - `serve/server.py` uses `backend == "hip"` to select `_Amd(0)` (Linux
+     `amdgpu` sysfs + `hwmon`) instead of `_Nvml(0)`.
+   - Fixed by adding `"backend": "hip"` to `strata.json` and emitting
+     `backend=hip` under `#if defined(STRATA_USE_HIP)` in `ncx_serve.inc`.
+2. **~700 tok/s prefill and 4× excessive SSD reads in `--serve`:**
+   - Live `engine.log` showed a `16,384`-token Pi agent prompt uploading
+     **`114.55 GiB` (`45,689` expert copies)** in `26.22 s` (`625 tok/s`)
+     instead of `27.56 GiB` (`10,993` copies).
+   - Cause: `ncx_serve.inc` sliced prompts at `4096`-token checkpoint
+     boundaries (`to4k`) and called `e.forward(4096)` 4 times, even though
+     `e.pp_begin()` had already allocated a `super=16384` arena. Each call
+     re-staged all off-card experts.
+   - Fix: opt-in **`NCX_SERVE_SUPER=1`** in `ncx_serve.inc` calls
+     `e.prefill_super()` directly with up to `std::max(e.pp_T, e.pp_super_T)`
+     tokens (keeping end-of-prompt, `pre_tail`, and super-batch checkpoints).
+   - Decode speed observed in the same live session: **~30 tok/s**.
 
 ## Remaining Bottlenecks & New Targets (`M=16384`, `S=4`, `--ctx 131072`)
 

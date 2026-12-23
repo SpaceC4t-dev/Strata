@@ -436,7 +436,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         std::fprintf(stderr, "[ncx] serve: host-RAM conversation cache ON (%d MiB, %d slots, min %d tokens)\n",
                      conv_cache_mib, conv_cache_slots, conv_min_tokens);
     }
+#if defined(STRATA_USE_HIP)
+    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=hip gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
+#else
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
+#endif
                 "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d\n",
                 VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
                 (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0,
@@ -776,17 +780,28 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (pt < n && pt > reused && pt >= 16) pre_tail = pt;
         }
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
+        static const bool serve_super = std::getenv("NCX_SERVE_SUPER") && std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0;
         const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        const int super_cap = (serve_super && !has_new_img_tokens && e.pp_on && e.pp_lm_on && !e.prof && !mtp_live)
+            ? std::max(e.pp_T, e.pp_super_T) : 0;
         while (o < n) {
-            int T = std::min(ppc, n - o);
-            if (pre_tail > o && o + T > pre_tail) T = pre_tail - o;
-            const int to4k = 4096 - (o % 4096);
-            if (to4k < T) T = to4k;
-            if (ppc > tmax && T <= 8 && o + T < n && o + T != pre_tail) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
-            e.forward(ids.data() + o, T);
-            if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
+            const int rem = (pre_tail > o) ? (pre_tail - o) : (n - o);
+            int T = (super_cap > 0 && rem > 8) ? std::min(super_cap, rem) : std::min(ppc, n - o);
+            bool used_super = false;
+            if (super_cap > 0 && T > 8) {
+                if (pre_tail > o && o + T > pre_tail) T = pre_tail - o;
+                e.prefill_super(ids.data() + o, T, o + T == n);
+                used_super = true;
+            } else {
+                if (pre_tail > o && o + T > pre_tail) T = pre_tail - o;
+                const int to4k = 4096 - (o % 4096);
+                if (to4k < T) T = to4k;
+                if (ppc > tmax && T <= 8 && o + T < n && o + T != pre_tail) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
+                e.forward(ids.data() + o, T);
+                if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
+            }
             o += T;
-            if (o == n) e.logits(T - 1, 1);
+            if (!used_super && o == n) e.logits(T - 1, 1);
             if (o < n && (o % 4096 == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
             const double nw = now_s();
             if (nw - last_pp > 0.25 || o == n) {
