@@ -208,20 +208,55 @@ Diagnostic flags (off by default): `NCX_LM_PROF=1`, `NCX_MIX_PROF=1`,
   --ids 16384,16384 --gen 0
 ```
 
-## Remaining Bottlenecks & Next Ideas
+## Recommended Sampling & Reasoning Parameters
 
-1. **GDP prefill (`3.85 s`, ~36% of pure GPU time):** largest single remaining
-   compute phase (conv1d vectorization, `D`+`B` concat, or larger chunk/WY math).
-2. **MoE FP16 padding & scheduling (`~3.3 s` `w1g+w2g` vs `~1.95 s` ideal):**
-   `eff` is `76.0%` at 16K (`24%` padding waste); tighter bucketing or
-   `B=4`-preferring selection for `M > 320` could recover ~0.4–0.7 s.
-3. **Cold NVMe burst wait (`1.07–1.84 s` `B2_wait_cp`):** `h_pin` (`14 GiB`)
-   duplicates `~6.42 GiB` of experts that remain resident in VRAM during prefill,
-   leaving `13.98 GiB` cold on NVMe. Skipping VRAM-resident experts when
-   populating `h_pin` (or using 3-deep staging) would cut cold NVMe bursts
-   without raising RAM usage.
-4. **DSA attention (`1.21 s`):** `mqa` (`751 ms`) and `idx` (`204 ms`) are the
-   main items left; `mqa` scales with context length up to 128K.
-5. **Not yet tested / not run:** `32K`/`64K`/`128K` full prompt scaling runs,
-   end-to-end HTTP server verification with `p11` flags, and CUDA/SYCL builds
-   (all new code is guarded by `#if defined(STRATA_USE_HIP)`).
+From the official **Mistral 5 Nano Preview (`mistralai/NemoChonk-Nano-95B-A7B-Preview`)**
+model card and verified against Strata's `serve/nemochonk_kind.py`:
+
+| Parameter | Recommended | Notes |
+|---|---:|---|
+| `temperature` | `1.0` | Same across all `reasoning_effort` levels. `0` switches to greedy decode. |
+| `top_p` | `1.0` | Keep unrestricted; filtering is done with `min_p`. |
+| `min_p` | `0.005` | Pass explicitly on clients/servers that do not default to it. |
+| `top_k` | `0` (off) | Not restricted by the model card. |
+| `repetition_penalty` / `frequency_penalty` / `presence_penalty` | **Do not use** | Crushes structural tokens (`[INST]`, `[THINK]`, `[TOOL_CALLS]`). Strata refuses penalties with HTTP 400. |
+| `reasoning_effort` | `high` (default) | Options in `chat_template.jinja`: `low`, `high`, `max` (or `none` in `strata.json` to skip thinking). |
+
+Strata's `serve/server.py` automatically applies `temperature=1.0`, `top_p=1.0`,
+and `min_p=0.005` to requests that omit sampling parameters.
+
+### LAN Test Profile (`0.0.0.0`, no API key)
+
+- Keep `build-nemochonk-gsq/start.sh` bound to `127.0.0.1` for normal use.
+- For trusted-LAN testing, use `build-nemochonk-gsq/start-lan.sh`, which passes
+  `--host 0.0.0.0 --port 8091 --no-api-key` with the full `p11` env flags.
+- Warning: `--host 0.0.0.0 --no-api-key` exposes the server without
+  authentication; do not expose port `8091` to the public internet.
+
+## Remaining Bottlenecks & New Targets (`M=16384`, `S=4`, `--ctx 131072`)
+
+Current `p11` baseline: **`13.28 s` clean wall (`1,233.9 tok/s`)**, **`12.52 s`
+pre-restore (`1,308.6 tok/s`)**, **`10.68 s` pure GPU ceiling (`1,534.1 tok/s`,
+`NCX_PP_NOCOPY=1`)**, `16.4 s` load.
+
+| Bottleneck | Measured (`p11` / `p8`) | Root Cause | Concrete Target |
+|---|---:|---|---|
+| **1. GDP prefill** (`32` layers) | `3,848 ms` (`36%` of pure GPU) | `conv1d` / prep / `C=16` WY scan overhead | **`~2.5–3.0 s`** (`-0.85 to -1.35 s`) via vectorized `conv1d`, fused `D+B` concat, or `C=32` WY scan |
+| **2. MoE FP16 `NN` GEMM + padding** (`28` layers) | `4,030 ms` `B2` (`~3.3 s` `w1g+w2g` vs `~1.95 s` peak) | `eff=76.0%` (`24%` padding waste) and `B=8` sub-optimal shapes for `M=320..640` | **`~2.7–3.1 s`** (`-0.9 to -1.3 s`) via tighter bucketing, preferring `B=4` where faster, and checking `W1_NN`/`W2_NN` tile cliffs |
+| **3. Cold NVMe burst wait (`B2_wait_cp`)** | `1.07 s` (`lm-prof`) / `~1.84 s` (unprofiled) | `h_pin` (`14 GiB`) duplicates `~6.42 GiB` kept resident in VRAM, leaving `13.98 GiB` cold on 970 EVO; 2-deep staging cannot absorb cold bursts | **`~0.0–0.4 s`** (`-0.7 to -1.4 s`) by skipping VRAM-resident experts when populating `h_pin` and/or 3-deep staging |
+| **4. DSA sparse attention** (`8` layers) | `1,207 ms` (`mqa=751 ms`, `idx=204 ms`, `topk=48 ms`) | `mqa` scales with context length up to 128K | **`~0.75–0.90 s`** at 16K (`-0.3 to -0.45 s`) via deeper `mqa` tiling / `f16` KV staging |
+| **5. `pp_end()` restore** | `781 ms` (`1,320 ms` incl. trailing `st` sync) | Restores `1,063` borrowed hot slots (`2.11 GiB`) sequentially after `prefill_super()` | **`~300–500 ms`** (`-0.3 to -0.5 s`) by restoring only overwritten slots / overlapping last layer |
+| **6. `B3` up + shared + `dffn` + `rtr`** | `~2.34 s` combined (`B3=1.31 s`, `rtr=0.54 s`, `dffn=0.48 s`) | Mostly near `rocBLAS` FP16 peak (`~24–28 TF/s`) | Low-priority (`~0.1–0.2 s` headroom) |
+
+### Overall Targets (RX 6800, 16K prefill @ 128K ctx)
+- **Next milestone (short term — deduplicated `h_pin` + 3-deep staging + tighter MoE `B=4`):**
+  - Pure GPU: **`~10.0 s` (`~1,640 tok/s`)**
+  - Clean wall (incl. restore): **`~10.8–11.5 s` (`~1,425–1,515 tok/s`)**
+- **Stretch target (with GDP + DSA improvements):**
+  - Pure GPU: **`~8.0–8.5 s` (`~1,930–2,050 tok/s`)**
+  - Clean wall (incl. restore): **`~8.8–9.5 s` (`~1,725–1,860 tok/s`)**
+
+### Not Yet Tested / Not Run
+- `32K` / `64K` / `128K` full prompt scaling runs.
+- End-to-end HTTP server test with `p11` (`start.sh` / `start-lan.sh`).
+- CUDA and SYCL builds (all new code is guarded by `#if defined(STRATA_USE_HIP)`).
