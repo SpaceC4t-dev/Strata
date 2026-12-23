@@ -816,6 +816,88 @@ __global__ void k_f32_to_bf16_cvt(const float* __restrict__ in, __nv_bfloat16* _
     if (i < n) out[i] = nc_f32_to_bf16_dev(in[i]);
 }
 
+#if defined(STRATA_USE_HIP)
+// Opt-in RDNA2 (gfx103x) FP16-GEMM helper: RDNA2 lacks native BF16 tensor ops (~5.6 TFLOP/s)
+// whereas packed FP16 with FP32 accumulate runs ~29.7 TFLOP/s (5.25x faster on RX 6800).
+__global__ void k_bf16_to_f16_clamp4(const __nv_bfloat16* __restrict__ in, __half* __restrict__ out, int64_t n) {
+    int64_t idx = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (idx + 3 < n) {
+        const uint2 v = *reinterpret_cast<const uint2*>(in + idx);
+        const uint16_t* b = reinterpret_cast<const uint16_t*>(&v);
+        auto cvt = [](uint16_t bits) -> __half {
+            uint32_t u = static_cast<uint32_t>(bits) << 16;
+            float f = __uint_as_float(u);
+            f = fmaxf(-65504.0f, fminf(65504.0f, f));
+            return __float2half(f);
+        };
+        __half2 h0 = __halves2half2(cvt(b[0]), cvt(b[1]));
+        __half2 h1 = __halves2half2(cvt(b[2]), cvt(b[3]));
+        uint2 o;
+        __builtin_memcpy(&o.x, &h0, 4);
+        __builtin_memcpy(&o.y, &h1, 4);
+        *reinterpret_cast<uint2*>(out + idx) = o;
+    } else {
+        for (int64_t i = idx; i < n; ++i) {
+            float f = nc_bf16_to_f32_dev(in[i]);
+            f = fmaxf(-65504.0f, fminf(65504.0f, f));
+            out[i] = __float2half(f);
+        }
+    }
+}
+
+__global__ void k_f16_to_bf16_vec4(const __half* __restrict__ in, __nv_bfloat16* __restrict__ out, int64_t n) {
+    int64_t idx = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (idx + 3 < n) {
+        const uint2 v = *reinterpret_cast<const uint2*>(in + idx);
+        const __half2* h = reinterpret_cast<const __half2*>(&v);
+        float2 f0 = __half22float2(h[0]);
+        float2 f1 = __half22float2(h[1]);
+        __nv_bfloat16 b[4] = {
+            nc_f32_to_bf16_dev(f0.x),
+            nc_f32_to_bf16_dev(f0.y),
+            nc_f32_to_bf16_dev(f1.x),
+            nc_f32_to_bf16_dev(f1.y),
+        };
+        uint2 o;
+        __builtin_memcpy(&o, b, sizeof(o));
+        *reinterpret_cast<uint2*>(out + idx) = o;
+    } else {
+        for (int64_t i = idx; i < n; ++i) out[i] = nc_f32_to_bf16_dev(__half2float(in[i]));
+    }
+}
+
+static bool r2_f16_gemm_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("NCX_R2_F16_GEMM");
+        if (!v || std::atoi(v) == 0) return false;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
+        const bool is_r2 = (std::strncmp(p.gcnArchName, "gfx103", 6) == 0);
+        if (is_r2) std::fprintf(stderr, "[ncx] RDNA2 FP16 GEMM active (hipblasGemmEx HIP_R_16F + FP32 acc)\n");
+        return is_r2;
+    }();
+    return on;
+}
+
+static __half* r2_f16_gemm_scratch(size_t& cap_halfs) {
+    static constexpr size_t CAP = 64ull * 1024ull * 1024ull;  // 128 MiB
+    static __half* buf = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        if (cudaMalloc(&buf, CAP * sizeof(__half)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            buf = nullptr;
+            std::fprintf(stderr, "[ncx] RDNA2 FP16 GEMM scratch alloc failed (128 MiB); falling back to BF16\n");
+        }
+    }
+    cap_halfs = buf ? CAP : 0;
+    return buf;
+}
+#endif
+
 // ============================================================================
 // 3. Vectorized BF16 GEMV (M=1 streaming fast path + templated M=2..6) + Multi-SM cuBLAS TC GEMM
 // ============================================================================
@@ -1026,6 +1108,40 @@ void nc_bf16_linear(cublasHandle_t handle,
     cublasSetStream(handle, stream);
     const float alpha = 1.0f, beta = 0.0f;
     const int sm = current_device_sm();
+#if defined(STRATA_USE_HIP)
+    if (M >= 16 && r2_f16_gemm_enabled()) {
+        size_t cap = 0;
+        __half* scr = r2_f16_gemm_scratch(cap);
+        const int64_t nw = (int64_t)N * K;
+        if (scr && nw + (int64_t)16 * (K + N) <= (int64_t)cap && (reinterpret_cast<uintptr_t>(A) & 7) == 0 && (reinterpret_cast<uintptr_t>(W) & 7) == 0 && (reinterpret_cast<uintptr_t>(C) & 7) == 0) {
+            __half* w_f16 = scr;
+            int64_t rem = (int64_t)cap - nw;
+            int m_tile = (int)std::min<int64_t>(M, rem / (int64_t)(K + N));
+            if (m_tile >= 64) m_tile &= ~63;
+            if (m_tile >= 16) {
+                __half* a_f16 = w_f16 + nw;
+                __half* c_f16 = a_f16 + (int64_t)m_tile * K;
+                k_bf16_to_f16_clamp4<<<(int)((((nw + 3) >> 2) + 255) / 256), 256, 0, stream>>>(W, w_f16, nw);
+                for (int m0 = 0; m0 < M; m0 += m_tile) {
+                    const int mc = std::min(m_tile, M - m0);
+                    const int64_t na = (int64_t)mc * K, nc = (int64_t)mc * N;
+                    k_bf16_to_f16_clamp4<<<(int)((((na + 3) >> 2) + 255) / 256), 256, 0, stream>>>(A + (int64_t)m0 * K, a_f16, na);
+                    nc_check_cublas(cublasGemmEx(handle,
+                                 CUBLAS_OP_T, CUBLAS_OP_N,
+                                 N, mc, K,
+                                 &alpha,
+                                 w_f16, CUDA_R_16F, K,
+                                 a_f16, CUDA_R_16F, K,
+                                 &beta,
+                                 c_f16, CUDA_R_16F, N,
+                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "nc_bf16_linear r2 f16");
+                    k_f16_to_bf16_vec4<<<(int)((((nc + 3) >> 2) + 255) / 256), 256, 0, stream>>>(c_f16, C + (int64_t)m0 * N, nc);
+                }
+                return;
+            }
+        }
+    }
+#endif
     if (sm >= 80) {
         nc_check_cublas(cublasGemmEx(handle,
                      CUBLAS_OP_T, CUBLAS_OP_N,
@@ -1095,6 +1211,38 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
     cublasSetStream(handle, stream);
     const float alpha = 1.0f, beta = 0.0f;
     const int sm = current_device_sm();
+#if defined(STRATA_USE_HIP)
+    if (M >= 16 && r2_f16_gemm_enabled()) {
+        size_t cap = 0;
+        __half* scr = r2_f16_gemm_scratch(cap);
+        const int64_t nw = (int64_t)N * K;
+        if (scr && nw + (int64_t)16 * K <= (int64_t)cap && (reinterpret_cast<uintptr_t>(A) & 7) == 0 && (reinterpret_cast<uintptr_t>(W) & 7) == 0) {
+            __half* w_f16 = scr;
+            int64_t rem = (int64_t)cap - nw;
+            int m_tile = (int)std::min<int64_t>(M, rem / (int64_t)K);
+            if (m_tile >= 64) m_tile &= ~63;
+            if (m_tile >= 16) {
+                __half* a_f16 = w_f16 + nw;
+                k_bf16_to_f16_clamp4<<<(int)((((nw + 3) >> 2) + 255) / 256), 256, 0, stream>>>(W, w_f16, nw);
+                for (int m0 = 0; m0 < M; m0 += m_tile) {
+                    const int mc = std::min(m_tile, M - m0);
+                    const int64_t na = (int64_t)mc * K;
+                    k_bf16_to_f16_clamp4<<<(int)((((na + 3) >> 2) + 255) / 256), 256, 0, stream>>>(A + (int64_t)m0 * K, a_f16, na);
+                    nc_check_cublas(cublasGemmEx(handle,
+                                 CUBLAS_OP_T, CUBLAS_OP_N,
+                                 N, mc, K,
+                                 &alpha,
+                                 w_f16, CUDA_R_16F, K,
+                                 a_f16, CUDA_R_16F, K,
+                                 &beta,
+                                 C + (int64_t)m0 * N, CUDA_R_32F, N,
+                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "nc_bf16_linear_f32 r2 f16");
+                }
+                return;
+            }
+        }
+    }
+#endif
     if (sm >= 80) {
         nc_check_cublas(cublasGemmEx(handle,
                      CUBLAS_OP_T, CUBLAS_OP_N,
@@ -1146,6 +1294,40 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
         }
     }
 }
+
+#if defined(STRATA_USE_HIP)
+// Direct FP16-weight GEMM for RDNA2 (skips W BF16->FP16 conversion after direct Q->FP16 dequant).
+bool nc_f16w_linear(cublasHandle_t handle,
+                    const __nv_bfloat16* A, const __half* W_f16,
+                    __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream) {
+    cublasSetStream(handle, stream);
+    const float alpha = 1.0f, beta = 0.0f;
+    size_t cap = 0;
+    __half* scr = r2_f16_gemm_scratch(cap);
+    if (!scr || M < 16 || (reinterpret_cast<uintptr_t>(A) & 7) != 0 || (reinterpret_cast<uintptr_t>(C) & 7) != 0) return false;
+    int m_tile = (int)std::min<int64_t>(M, (int64_t)cap / (int64_t)(K + N));
+    if (m_tile >= 64) m_tile &= ~63;
+    if (m_tile < 16) return false;
+    __half* a_f16 = scr;
+    __half* c_f16 = a_f16 + (int64_t)m_tile * K;
+    for (int m0 = 0; m0 < M; m0 += m_tile) {
+        const int mc = std::min(m_tile, M - m0);
+        const int64_t na = (int64_t)mc * K, nc = (int64_t)mc * N;
+        k_bf16_to_f16_clamp4<<<(int)((((na + 3) >> 2) + 255) / 256), 256, 0, stream>>>(A + (int64_t)m0 * K, a_f16, na);
+        nc_check_cublas(cublasGemmEx(handle,
+                     CUBLAS_OP_T, CUBLAS_OP_N,
+                     N, mc, K,
+                     &alpha,
+                     W_f16, CUDA_R_16F, K,
+                     a_f16, CUDA_R_16F, K,
+                     &beta,
+                     c_f16, CUDA_R_16F, N,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "nc_f16w_linear r2 f16");
+        k_f16_to_bf16_vec4<<<(int)((((nc + 3) >> 2) + 255) / 256), 256, 0, stream>>>(c_f16, C + (int64_t)m0 * N, nc);
+    }
+    return true;
+}
+#endif
 
 // ============================================================================
 // 3b. Native FP8-E4M3FN block-32 UE8M0 Linear (M=1 fast path + M<=4 + Prefill)

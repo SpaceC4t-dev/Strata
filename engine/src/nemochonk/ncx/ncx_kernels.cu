@@ -233,6 +233,48 @@ __global__ void k_decode_iq_mat(int code, const uint8_t* __restrict__ src, int n
             for (int k = 0; k < 8; ++k) v[k] = d * static_cast<float>(qs[k]);
             break;
         }
+#if defined(STRATA_USE_HIP)
+        case DC_Q2_K: {
+            const uint8_t scb = __ldg(sb + (lane >> 1));
+            const float dl = iq_fp16(iq_rd16(sb + 80)) * static_cast<float>(scb & 0x0Fu);
+            const float ml = iq_fp16(iq_rd16(sb + 82)) * static_cast<float>(scb >> 4);
+            const uint8_t* qp = sb + 16 + ((ib >> 2) << 5) + l * 8;
+            const int sh = (ib & 3) * 2;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) v[k] = fmaf(dl, static_cast<float>((__ldg(qp + k) >> sh) & 0x03u), -ml);
+            break;
+        }
+        case DC_Q6_K: {
+            const int half = ib >> 2;
+            const int plane = ib & 3;
+            const int lo_sh = (plane >= 2) ? 4 : 0;
+            const int hi_sh = plane * 2;
+            const uint8_t* ql = sb + 64 * half + 32 * (plane & 1) + l * 8;
+            const uint8_t* qh = sb + 128 + 32 * half + l * 8;
+            const float dl = iq_fp16(iq_rd16(sb + 208)) * static_cast<float>(static_cast<int8_t>(__ldg(sb + 192 + (lane >> 1))));
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int q = ((__ldg(ql + k) >> lo_sh) & 0x0Fu) | (((__ldg(qh + k) >> hi_sh) & 0x03u) << 4);
+                v[k] = dl * static_cast<float>(q - 32);
+            }
+            break;
+        }
+        case DC_GGUF_MXFP4: {
+            const uint8_t* blk = sb + ib * 17;
+            const uint32_t e = __ldg(blk);
+            const float d = (e >= 2u) ? __uint_as_float((e - 1u) << 23) : __uint_as_float(0x00200000u << e);
+            const uint8_t* qp = blk + 1 + (l & 1) * 8;
+            const int sh = (l >= 2) ? 4 : 0;
+            constexpr float kMag[8] = {0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f};
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const uint32_t q = (__ldg(qp + k) >> sh) & 0x0Fu;
+                const float m = kMag[q & 7u];
+                v[k] = d * ((q & 8u) ? -m : m);
+            }
+            break;
+        }
+#endif
         default:
             #pragma unroll
             for (int k = 0; k < 8; ++k) v[k] = 0.0f;
@@ -267,6 +309,17 @@ void launch_decode_bf16(int code, const uint8_t* src, int rows, int cols, bool f
     }
     k_decode_mat<__nv_bfloat16><<<rows, 128, 0, st>>>(code, src, rows, cols, fwht ? 1 : 0, e8p, out);
 }
+#if defined(STRATA_USE_HIP)
+void launch_decode_f16(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p,
+                       __half* out, cudaStream_t st) {
+    if (is_gguf_iq_code(code) && !fwht && (cols & 255) == 0) {
+        const int n_sb = (int)(((size_t)rows * (size_t)cols) >> 8);
+        k_decode_iq_mat<__half><<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, out);
+        return;
+    }
+    k_decode_mat<__half><<<rows, 128, 0, st>>>(code, src, rows, cols, fwht ? 1 : 0, e8p, out);
+}
+#endif
 void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p,
                        float* out, cudaStream_t st) {
 #if defined(STRATA_USE_HIP)
@@ -686,6 +739,7 @@ void set_gguf_iq_experts(bool on) { g_gguf_iq_experts = on ? 1 : 0; }
 #include "ncx_hip_iq_repack.cuh"
 #include "ncx_hip_iq.cuh"
 void set_gguf_iq_layer_codes(int c1, int c2) { hipiq::set_layer_codes(c1, c2); }
+void set_gguf_iq_max_exp(int max_exp) { hipiq::set_max_exp(max_exp); }
 int hip_r4_code_for_iq(int code) { return hipiq::r4_code_for_iq(code); }
 int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st) {
     return hipiq::launch_repack_iq_to_r4(src_code, src, dst, total_blocks, st);

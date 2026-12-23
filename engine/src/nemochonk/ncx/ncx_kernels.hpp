@@ -27,6 +27,10 @@ struct ExpertScratch {
 
 void launch_decode_bf16(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p,
                         __nv_bfloat16* out, cudaStream_t st);
+#if defined(STRATA_USE_HIP)
+void launch_decode_f16(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p,
+                       __half* out, cudaStream_t st);
+#endif
 void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p, float* out,
                        cudaStream_t st);
 void launch_gather_embed(const __nv_bfloat16* table, const int* d_ids, int T, int H, __nv_bfloat16* out, cudaStream_t st);
@@ -235,6 +239,7 @@ void launch_filter_logits(const float* logits, int vocab, const float* d_max_val
 void set_gguf_iq_experts(bool on);
 #if defined(STRATA_USE_HIP)
 void set_gguf_iq_layer_codes(int c1, int c2);
+void set_gguf_iq_max_exp(int max_exp);
 int hip_r4_code_for_iq(int code);
 int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st);
 #else

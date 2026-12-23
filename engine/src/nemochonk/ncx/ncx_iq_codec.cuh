@@ -3,6 +3,7 @@
 // Reuses Strata's canonical MIT-attributed block/codebook header (engine/include/strata/quant/strata-quant-common.h).
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -14,7 +15,6 @@
 #define GGML_COMMON_IMPL_CUDA
 #endif
 #else
-#include <cmath>
 #ifndef GGML_COMMON_IMPL_CPP
 #define GGML_COMMON_IMPL_CPP
 #endif
@@ -39,6 +39,9 @@ enum : int {
     DC_R4_IQ1_32    = 44,  // 256 elems, 144 B lossless R4 repack (IQ1_S, 8x32)
     DC_R4_IQ2_16    = 45,  // 256 elems, 144 B lossless R4 repack (IQ2_XS/S, 16x16)
     DC_R4_IQ1_16    = 46,  // 256 elems, 144 B lossless R4 repack (IQ1_M, 16x16)
+    DC_Q2_K          = 47,
+    DC_Q6_K          = 48,
+    DC_GGUF_MXFP4    = 49,
 };
 
 #if defined(__CUDACC__) || defined(STRATA_USE_HIP)
@@ -52,10 +55,11 @@ NCX_HD_INLINE bool is_r4_iq_code(int code) {
 }
 
 NCX_HD_INLINE bool is_gguf_iq_code(int code) {
+    if (code >= DC_Q2_K && code <= DC_GGUF_MXFP4) return true;
     return code >= DC_IQ1_M && code <= DC_R4_IQ1_16;
 }
 
-NCX_HD_INLINE int iq_sb_bytes(int code) {
+NCX_HD_INLINE constexpr int iq_sb_bytes(int code) {
     switch (code) {
         case DC_IQ1_M:   return 56;
         case DC_IQ2_XXS: return 66;
@@ -65,6 +69,9 @@ NCX_HD_INLINE int iq_sb_bytes(int code) {
         case DC_IQ3_S:   return 110;
         case DC_IQ4_XS:  return 136;
         case DC_Q4_K:    return 144;
+        case DC_Q2_K:    return 84;
+        case DC_Q6_K:    return 210;
+        case DC_GGUF_MXFP4: return 136;
         case DC_Q8_0:    return 272;  // 8 x 34 B (8 blocks of 32 = 256 elems)
         case DC_R4_IQ3S_32:
         case DC_R4_IQ3XXS_32:
@@ -75,6 +82,61 @@ NCX_HD_INLINE int iq_sb_bytes(int code) {
             return 144;
         default:         return 0;
     }
+}
+
+// The routed and trunk HIP kernels consume eight adjacent signed values per lane.
+struct GgufMixedGroup {
+    int8_t quants[8]{};
+    uint16_t scale_bits = 0;
+    uint16_t minimum_bits = 0;
+    int scale = 1;
+    int minimum = 0;
+};
+
+template <int CODE>
+NCX_HD_INLINE GgufMixedGroup gguf_mixed_group(const uint8_t* block, int lane) {
+    GgufMixedGroup group;
+    const int first = lane * 8;
+    const int half = first / 128;
+    const int plane = (first / 32) % 4;
+    const int column = first % 32;
+    if constexpr (CODE == DC_Q2_K) {
+        const uint8_t scales = block[first / 16];
+        group.scale_bits = uint16_t(block[80]) | (uint16_t(block[81]) << 8);
+        group.minimum_bits = uint16_t(block[82]) | (uint16_t(block[83]) << 8);
+        group.scale = scales & 15;
+        group.minimum = scales >> 4;
+        for (int i = 0; i < 8; ++i) {
+            group.quants[i] = (block[16 + 32 * half + column + i] >> (2 * plane)) & 3;
+        }
+    } else if constexpr (CODE == DC_Q6_K) {
+        group.scale_bits = uint16_t(block[208]) | (uint16_t(block[209]) << 8);
+        group.scale = static_cast<int8_t>(block[192 + first / 16]);
+        for (int i = 0; i < 8; ++i) {
+            const uint8_t low = block[64 * half + 32 * (plane & 1) + column + i];
+            const uint8_t high = block[128 + 32 * half + column + i];
+            group.quants[i] = ((low >> (4 * (plane / 2))) & 15) + 16 * ((high >> (2 * plane)) & 3) - 32;
+        }
+    } else {
+        static_assert(CODE == DC_GGUF_MXFP4);
+        const uint8_t* subblock = block + (first / 32) * 17;
+        group.scale_bits = subblock[0];
+        constexpr int8_t magnitudes[] = {0, 1, 2, 3, 4, 6, 8, 12};
+        for (int i = 0; i < 8; ++i) {
+            const int position = column + i;
+            const int code = (subblock[1 + (position % 16)] >> (4 * (position / 16))) & 15;
+            group.quants[i] = (code & 8) ? -magnitudes[code & 7] : magnitudes[code & 7];
+        }
+    }
+    return group;
+}
+
+template <int CODE, typename HalfToFloat>
+NCX_HD_INLINE float gguf_mixed_scale(const GgufMixedGroup& group, HalfToFloat half_to_float) {
+    if constexpr (CODE == DC_GGUF_MXFP4) {
+        return ldexpf(1.0f, int(group.scale_bits) - 128);
+    }
+    return half_to_float(group.scale_bits) * group.scale;
 }
 
 namespace iqtab {
@@ -127,12 +189,26 @@ __device__ __forceinline__ void iq_k4_sc_min(int j, const uint8_t* sc12, uint8_t
     }
 }
 
+#if defined(STRATA_USE_HIP)
+template <int CODE>
+__device__ __forceinline__ float gguf_mixed_dec_dev(const uint8_t* block, int t) {
+    const auto group = gguf_mixed_group<CODE>(block, t / 8);
+    const float scale = gguf_mixed_scale<CODE>(group, [](uint16_t bits) { return iq_fp16(bits); });
+    return scale * group.quants[t % 8] - iq_fp16(group.minimum_bits) * group.minimum;
+}
+#endif
+
 // Decode element t (0..255) of one 256-weight GGUF block on device
 __device__ __forceinline__ float iq_sb_dec_dev(int code, const uint8_t* sb, int t) {
     const int ib = t >> 5;       // 0..7 (32-weight group)
     const int l  = (t >> 3) & 3; // 0..3 (8-weight sub-group)
     const int j  = t & 7;        // 0..7
     switch (code) {
+#if defined(STRATA_USE_HIP)
+        case DC_Q2_K: return gguf_mixed_dec_dev<DC_Q2_K>(sb, t);
+        case DC_Q6_K: return gguf_mixed_dec_dev<DC_Q6_K>(sb, t);
+        case DC_GGUF_MXFP4: return gguf_mixed_dec_dev<DC_GGUF_MXFP4>(sb, t);
+#endif
         case DC_IQ1_M: {
             const uint8_t* qs = sb;
             const uint8_t* qh = sb + 32;
@@ -711,9 +787,26 @@ inline void iq_k4_sc_min_h(int j, const uint8_t* sc12, uint8_t& sc, uint8_t& mn)
     else { sc = (sc12[j + 4] & 0x0Fu) | ((sc12[j - 4] >> 6) << 4); mn = (sc12[j + 4] >> 4) | ((sc12[j] >> 6) << 4); }
 }
 
+template <int CODE>
+inline float gguf_mixed_dot_host(const uint8_t* block, const float* x) {
+    float result = 0.0f;
+    for (int lane = 0; lane < 32; ++lane) {
+        const auto group = gguf_mixed_group<CODE>(block, lane);
+        const float scale = gguf_mixed_scale<CODE>(group, iq_fp16_h);
+        const float minimum = iq_fp16_h(group.minimum_bits) * group.minimum;
+        for (int i = 0; i < 8; ++i) {
+            result += (scale * group.quants[i] - minimum) * x[lane * 8 + i];
+        }
+    }
+    return result;
+}
+
 inline float iq_dot_sb_host(int code, const uint8_t* sb, const float* x) noexcept {
     float acc = 0.0f;
     switch (code) {
+        case DC_Q2_K: return gguf_mixed_dot_host<DC_Q2_K>(sb, x);
+        case DC_Q6_K: return gguf_mixed_dot_host<DC_Q6_K>(sb, x);
+        case DC_GGUF_MXFP4: return gguf_mixed_dot_host<DC_GGUF_MXFP4>(sb, x);
         case DC_IQ1_M: {
             const uint8_t* qs = sb;
             const uint8_t* qh = sb + 32;

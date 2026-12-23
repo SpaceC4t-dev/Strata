@@ -119,6 +119,12 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
                         float* C, int M, int N, int K, cudaStream_t stream,
                         __nv_bfloat16* sm75_scratch = nullptr);
 
+#if defined(STRATA_USE_HIP)
+bool nc_f16w_linear(cublasHandle_t handle,
+                    const __nv_bfloat16* A, const __half* W_f16,
+                    __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream);
+#endif
+
 // Unified dense linear weight: supports BF16, FP8-E4M3 block-32, F16, F32, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K
 struct NcLinearWeight {
     NcQuantType    qtype  = NcQuantType::BF16;

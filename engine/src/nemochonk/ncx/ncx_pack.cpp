@@ -188,6 +188,9 @@ uint64_t matrix_bytes(int code, uint64_t rows, uint64_t cols) {
         case C_IQ4_XS:  return n / 256 * 136;
         case C_Q4_K:    return n / 256 * 144;
         case C_Q8_0:    return n / 32 * 34;
+        case C_Q2_K:    return n / 256 * 84;
+        case C_Q6_K:    return n / 256 * 210;
+        case C_GGUF_MXFP4: return n / 32 * 17;
 #if defined(STRATA_USE_HIP)
         case C_R4_IQ3S:
         case C_R4_IQ3XXS:
@@ -477,6 +480,11 @@ static int gguf_type_to_ncx_code(uint32_t gt) {
     switch (gt) {
         case 0:  return C_F32;
         case 8:  return C_Q8_0;
+#if defined(STRATA_USE_HIP)
+        case 10: return C_Q2_K;
+        case 14: return C_Q6_K;
+        case 39: return C_GGUF_MXFP4;
+#endif
         case 12: return C_Q4_K;
         case 16: return C_IQ2_XXS;
         case 17: return C_IQ2_XS;
@@ -495,6 +503,9 @@ static const char* ncx_code_name(int c) {
         case C_F32: return "F32";
         case C_BF16: return "BF16";
         case C_Q8_0: return "Q8_0";
+        case C_Q2_K: return "Q2_K";
+        case C_Q6_K: return "Q6_K";
+        case C_GGUF_MXFP4: return "MXFP4";
         case C_Q4_K: return "Q4_K";
         case C_IQ1_M: return "IQ1_M";
         case C_IQ2_XXS: return "IQ2_XXS";

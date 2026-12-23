@@ -365,9 +365,11 @@ __global__ void __launch_bounds__(256) k_expert_act_q8_hip(
     const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
     const float* __restrict__ h, float clamp_scale, int8_t* __restrict__ aq, float* __restrict__ asc) {
     const int p = pl ? pl[blockIdx.y] : blockIdx.y;
+    const ExpDesc d = tab[ids[p]];
+    if (d.base == nullptr) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int ch = blockIdx.x * 8 + warp;  // 0..31
-    const bool fw = (tab[ids[p]].flags & 2) != 0;
+    const bool fw = (d.flags & 2) != 0;
     const float4 hv = *reinterpret_cast<const float4*>(h + (size_t)p * 4096 + ch * 128 + lane * 4);
     float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale), act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
     if (fw) warp_fwht128(v, lane);
@@ -376,6 +378,34 @@ __global__ void __launch_bounds__(256) k_expert_act_q8_hip(
     sm86q::quant128<false>(v, sc, wh, wl);
     *reinterpret_cast<uint32_t*>(aq + (size_t)p * 4096 + ch * 128 + lane * 4) = wh;
     if (lane == 0) asc[(size_t)p * 32 + ch] = sc;
+}
+
+// Compact grouped activation + optional FWHT128 + int8 quantize: processes ONLY active pairs in order[s0..s0+cnt).
+// Skips the 70-81% absent pairs in resident/staging tables with zero extra grouper launch!
+__global__ void __launch_bounds__(256) k_expert_act_q8_grp_hip(
+    const ExpDesc* __restrict__ tab, const int* __restrict__ order,
+    const int* __restrict__ wl_e, const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
+    const float* __restrict__ h, float clamp_scale, int8_t* __restrict__ aq, float* __restrict__ asc) {
+    const int it = static_cast<int>(blockIdx.y);
+    if (it >= *ng) return;
+    const ExpDesc d = tab[wl_e[it]];
+    if (d.base == nullptr) return;
+    const int cnt = wl_c[it], s0 = wl_s[it];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int ch = static_cast<int>(blockIdx.x) * 8 + warp;  // 0..31
+    const bool fw = (d.flags & 2) != 0;
+    #pragma unroll 1
+    for (int q = 0; q < cnt; ++q) {
+        const int p = order[s0 + q];
+        const float4 hv = *reinterpret_cast<const float4*>(h + static_cast<size_t>(p) * 4096 + ch * 128 + lane * 4);
+        float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale), act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
+        if (fw) warp_fwht128(v, lane);
+        float sc;
+        uint32_t wh, wl;
+        sm86q::quant128<false>(v, sc, wh, wl);
+        *reinterpret_cast<uint32_t*>(aq + static_cast<size_t>(p) * 4096 + ch * 128 + lane * 4) = wh;
+        if (lane == 0) asc[static_cast<size_t>(p) * 32 + ch] = sc;
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
