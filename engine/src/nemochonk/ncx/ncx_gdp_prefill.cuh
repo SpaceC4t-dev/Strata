@@ -1123,7 +1123,7 @@ __global__ void __launch_bounds__(256, 2) k_gdp_wy_prep_c16_r2(
 
     __shared__ __align__(16) _Float16 sKQ[64][128];
     __shared__ __align__(16) _Float16 sG[64][48];
-    __shared__ float sM[48][48];
+    __shared__ __align__(16) _Float16 sM[48][48];
     __shared__ float s_beta[48], s_gp[16], s_ge[16], s_gr[16][16];
 
     const float neg_exp_a = -expf(A_log[h]), bias_h = dt_bias[h], q_scale = rsqrtf(128.0f);
@@ -1193,9 +1193,17 @@ __global__ void __launch_bounds__(256, 2) k_gdp_wy_prep_c16_r2(
     }
     __syncthreads();
 
+    for (int idx = tid; idx < 48 * 64; idx += 256) {
+        const int i = idx >> 6, dk2 = (idx & 63) * 2;
+        const float sc = (i < mc) ? (s_beta[i] * s_gp[i / 3]) : 0.0f;
+        f16x2_t v = *reinterpret_cast<f16x2_t*>(&sKQ[i][dk2]);
+        v[0] = f2h(h2f(v[0]) * sc);
+        v[1] = f2h(h2f(v[1]) * sc);
+        *reinterpret_cast<f16x2_t*>(&sKQ[i][dk2]) = v;
+    }
     for (int idx = tid; idx < 48 * 48; idx += 256) {
         const int i = idx / 48, j = idx % 48;
-        sM[i][j] = (i == j) ? 1.0f : 0.0f;
+        sM[i][j] = f2h((i == j) ? 1.0f : 0.0f);
     }
     __syncthreads();
     if (tid < 48) {
@@ -1203,8 +1211,8 @@ __global__ void __launch_bounds__(256, 2) k_gdp_wy_prep_c16_r2(
         for (int r = c + 1; r < 8; ++r) {
             const int row = b0 + r;
             float s = 0.0f;
-            for (int k = c; k < r; ++k) s = fmaf(-h2f(sG[row][b0 + k]), sM[b0 + k][col], s);
-            sM[row][col] = s;
+            for (int k = c; k < r; ++k) s = fmaf(-h2f(sG[row][b0 + k]), h2f(sM[b0 + k][col]), s);
+            sM[row][col] = f2h(s);
         }
     }
     __syncthreads();
@@ -1215,8 +1223,8 @@ __global__ void __launch_bounds__(256, 2) k_gdp_wy_prep_c16_r2(
             const int bj = idx >> 6, rc = idx & 63, r = rc >> 3, c = rc & 7;
             const int row = r0 + r, col = bj * 8 + c;
             float s = 0.0f;
-            for (int k = col; k < r0; ++k) s = fmaf(-h2f(sG[row][k]), sM[k][col], s);
-            sM[row][col] = s;
+            for (int k = col; k < r0; ++k) s = fmaf(-h2f(sG[row][k]), h2f(sM[k][col]), s);
+            sM[row][col] = f2h(s);
         }
         __syncthreads();
         float v0 = 0.0f, v1 = 0.0f;
@@ -1226,7 +1234,7 @@ __global__ void __launch_bounds__(256, 2) k_gdp_wy_prep_c16_r2(
                 const int bj = idx >> 6, rc = idx & 63, r = rc >> 3, c = rc & 7;
                 const int row = r0 + r, col = bj * 8 + c;
                 float s = 0.0f;
-                for (int k = 0; k <= r; ++k) s = fmaf(sM[row][r0 + k], sM[r0 + k][col], s);
+                for (int k = 0; k <= r; ++k) s = fmaf(h2f(sM[row][r0 + k]), h2f(sM[r0 + k][col]), s);
                 if (p == 0) v0 = s; else v1 = s;
             }
         }
@@ -1235,30 +1243,49 @@ __global__ void __launch_bounds__(256, 2) k_gdp_wy_prep_c16_r2(
             const int idx = tid + p * 256;
             if (idx < n_elem) {
                 const int bj = idx >> 6, rc = idx & 63, r = rc >> 3, c = rc & 7;
-                sM[r0 + r][bj * 8 + c] = (p == 0) ? v0 : v1;
+                sM[r0 + r][bj * 8 + c] = f2h((p == 0) ? v0 : v1);
             }
         }
         __syncthreads();
     }
-
-    for (int idx = tid; idx < 48 * 128; idx += 256) {
-        const int i = idx >> 7, dk = idx & 127;
-        float w = 0.0f;
-        if (i < mc) {
-            for (int k = 0; k <= i; ++k) w = fmaf(sM[i][k], s_beta[k] * s_gp[k / 3] * h2f(sKQ[k][dk]), w);
+    // P = AQ @ M stored in sG[48..63][0..47] so Qeff and O0 read K_s / V_s directly with zero global re-read.
+    {
+        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f;
+        for (int t = 0; t < 3; ++t) {
+            const int idx = tid + t * 256;
+            const int q = idx / 48, c = idx % 48;
+            float s = 0.0f;
+            if (q < tc && c < mc) {
+                const int jend = 3 * (q + 1);
+                for (int k = c; k < jend; ++k) s = fmaf(h2f(sG[48 + q][k]), h2f(sM[k][c]), s);
+            }
+            if (t == 0) p0 = s; else if (t == 1) p1 = s; else p2 = s;
         }
-        ws_W[idx] = f2h(w);
+        __syncthreads();
+        for (int t = 0; t < 3; ++t) {
+            const int idx = tid + t * 256;
+            sG[48 + idx / 48][idx % 48] = f2h(t == 0 ? p0 : (t == 1 ? p1 : p2));
+        }
     }
     __syncthreads();
-    for (int idx = tid; idx < 16 * 128; idx += 256) {
-        const int q = idx >> 7, dk = idx & 127;
-        float qe = 0.0f;
-        if (q < tc) {
-            qe = s_gp[q] * h2f(sKQ[48 + q][dk]);
-            const int jend = 3 * (q + 1);
-            for (int j = 0; j < jend; ++j) qe = fmaf(-h2f(sG[48 + q][j]), h2f(ws_W[j * 128 + dk]), qe);
+
+    for (int idx = tid; idx < 64 * 128; idx += 256) {
+        const int i = idx >> 7, dk = idx & 127;
+        float acc = 0.0f;
+        if (i < 48) {
+            if (i < mc) {
+                for (int k = 0; k <= i; ++k) acc = fmaf(h2f(sM[i][k]), h2f(sKQ[k][dk]), acc);
+            }
+            ws_W[idx] = f2h(acc);
+        } else {
+            const int q = i - 48;
+            if (q < tc) {
+                acc = s_gp[q] * h2f(sKQ[i][dk]);
+                const int jend = 3 * (q + 1);
+                for (int k = 0; k < jend; ++k) acc = fmaf(-h2f(sG[i][k]), h2f(sKQ[k][dk]), acc);
+            }
+            ws_Qeff[(i - 48) * 128 + dk] = f2h(acc);
         }
-        ws_Qeff[idx] = f2h(qe);
     }
     __syncthreads();
     for (int idx = tid; idx < 48 * 64; idx += 256) {
@@ -1271,23 +1298,22 @@ __global__ void __launch_bounds__(256, 2) k_gdp_wy_prep_c16_r2(
         sKQ[i][dv] = f2h(v);
     }
     __syncthreads();
-    for (int idx = tid; idx < 48 * 64; idx += 256) {
+    for (int idx = tid; idx < 64 * 64; idx += 256) {
         const int i = idx >> 6, dv = idx & 63;
-        float u = 0.0f;
-        if (i < mc) {
-            for (int k = 0; k <= i; ++k) u = fmaf(sM[i][k], h2f(sKQ[k][dv]), u);
+        float acc = 0.0f;
+        if (i < 48) {
+            if (i < mc) {
+                for (int k = 0; k <= i; ++k) acc = fmaf(h2f(sM[i][k]), h2f(sKQ[k][dv]), acc);
+            }
+            ws_U0[idx] = f2h(acc);
+        } else {
+            const int q = i - 48;
+            if (q < tc) {
+                const int jend = 3 * (q + 1);
+                for (int k = 0; k < jend; ++k) acc = fmaf(h2f(sG[i][k]), h2f(sKQ[k][dv]), acc);
+            }
+            ws_O0[(i - 48) * 64 + dv] = f2h(acc);
         }
-        ws_U0[idx] = f2h(u);
-    }
-    __syncthreads();
-    for (int idx = tid; idx < 16 * 64; idx += 256) {
-        const int q = idx >> 6, dv = idx & 63;
-        float o = 0.0f;
-        if (q < tc) {
-            const int jend = 3 * (q + 1);
-            for (int j = 0; j < jend; ++j) o = fmaf(h2f(sG[48 + q][j]), h2f(ws_U0[j * 64 + dv]), o);
-        }
-        ws_O0[idx] = f2h(o);
     }
     if (tid == 0) *ws_gtot = s_gp[tc - 1];
 #endif
