@@ -1314,15 +1314,39 @@ bool nc_f16w_linear(cublasHandle_t handle,
         const int mc = std::min(m_tile, M - m0);
         const int64_t na = (int64_t)mc * K, nc = (int64_t)mc * N;
         k_bf16_to_f16_clamp4<<<(int)((((na + 3) >> 2) + 255) / 256), 256, 0, stream>>>(A + (int64_t)m0 * K, a_f16, na);
-        nc_check_cublas(cublasGemmEx(handle,
-                     CUBLAS_OP_T, CUBLAS_OP_N,
-                     N, mc, K,
-                     &alpha,
-                     W_f16, CUDA_R_16F, K,
-                     a_f16, CUDA_R_16F, K,
-                     &beta,
-                     c_f16, CUDA_R_16F, N,
-                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "nc_f16w_linear r2 f16");
+        // Work around catastrophic rocBLAS gfx1030 kernel selection for large K (e.g. M=4096, N=3072, K=12288: 79.8 ms vs 12.5 ms split-2).
+        if (K >= 8192 && (K & 1) == 0 && N <= 4096 && mc >= 1024) {
+            const int kh = K >> 1;
+            const float beta1 = 1.0f;
+            nc_check_cublas(cublasGemmEx(handle,
+                         CUBLAS_OP_T, CUBLAS_OP_N,
+                         N, mc, kh,
+                         &alpha,
+                         W_f16, CUDA_R_16F, K,
+                         a_f16, CUDA_R_16F, K,
+                         &beta,
+                         c_f16, CUDA_R_16F, N,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "nc_f16w_linear r2 f16 k0");
+            nc_check_cublas(cublasGemmEx(handle,
+                         CUBLAS_OP_T, CUBLAS_OP_N,
+                         N, mc, kh,
+                         &alpha,
+                         W_f16 + kh, CUDA_R_16F, K,
+                         a_f16 + kh, CUDA_R_16F, K,
+                         &beta1,
+                         c_f16, CUDA_R_16F, N,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "nc_f16w_linear r2 f16 k1");
+        } else {
+            nc_check_cublas(cublasGemmEx(handle,
+                         CUBLAS_OP_T, CUBLAS_OP_N,
+                         N, mc, K,
+                         &alpha,
+                         W_f16, CUDA_R_16F, K,
+                         a_f16, CUDA_R_16F, K,
+                         &beta,
+                         c_f16, CUDA_R_16F, N,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "nc_f16w_linear r2 f16");
+        }
         k_f16_to_bf16_vec4<<<(int)((((nc + 3) >> 2) + 255) / 256), 256, 0, stream>>>(c_f16, C + (int64_t)m0 * N, nc);
     }
     return true;

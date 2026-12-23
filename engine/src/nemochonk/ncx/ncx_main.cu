@@ -3678,10 +3678,13 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
     float* const saved_streams = d_streams;
     const int nl = (int)L.size();
     static const bool lm_prof = std::getenv("NCX_LM_PROF") && std::atoi(std::getenv("NCX_LM_PROF")) != 0;
+    static const bool mix_prof = std::getenv("NCX_MIX_PROF") && std::atoi(std::getenv("NCX_MIX_PROF")) != 0;
     static const bool lm_sync = std::getenv("NCX_LM_SYNC") && std::atoi(std::getenv("NCX_LM_SYNC")) != 0;
     double lm_t_b1 = 0, lm_t_res = 0, lm_t_wait = 0, lm_t_stg = 0, lm_t_b3 = 0, lm_t_dense = 0;
-    cudaEvent_t lme[6] = {};
+    double mx_rtr = 0, mx_gdp = 0, mx_gdp_wo = 0, mx_dsa = 0, mx_dsa_wo = 0, mx_dffn = 0;
+    cudaEvent_t lme[6] = {}, mxe[4] = {};
     if (lm_prof) for (int i = 0; i < 6; ++i) CK(cudaEventCreate(&lme[i]));
+    if (mix_prof) for (int i = 0; i < 4; ++i) CK(cudaEventCreate(&mxe[i]));
     auto ev_ms = [&](cudaEvent_t a, cudaEvent_t b) {
         float ms = 0;
         CK(cudaEventSynchronize(b));
@@ -3697,16 +3700,25 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
                 const int Tc = std::min(C, M_tot - off);
                 d_streams = d_lm_streams + (size_t)off * R * H;
                 if (l.mixer) {
+                    if (mix_prof) CK(cudaEventRecord(mxe[0], st));
                     nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
                     if (l.mixer == 1) run_gdp(l, Tc, true);
                     else run_dsa(l.dsa, pos + off, Tc, true);
+                    if (mix_prof) CK(cudaEventRecord(mxe[1], st));
                     qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
+                    if (mix_prof) {
+                        CK(cudaEventRecord(mxe[2], st));
+                        if (l.mixer == 1) { mx_gdp += ev_ms(mxe[0], mxe[1]); mx_gdp_wo += ev_ms(mxe[1], mxe[2]); }
+                        else { mx_dsa += ev_ms(mxe[0], mxe[1]); mx_dsa_wo += ev_ms(mxe[1], mxe[2]); }
+                    }
                 }
                 if (l.ffn == 1) {
+                    if (mix_prof) CK(cudaEventRecord(mxe[0], st));
                     nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
                     qlin(l.d_w1, d_ffn_in, Tc, d_dense_inter);
                     nc_clamped_relu2_inplace(d_dense_inter, (int64_t)Tc * 12288, CLAMP, st);
                     qlin_write(l.d_w2, d_dense_inter, Tc, false, l.f_write, l.f_ret, d_ffn_out, nullptr);
+                    if (mix_prof) { CK(cudaEventRecord(mxe[1], st)); mx_dffn += ev_ms(mxe[0], mxe[1]); }
                 }
             }
             if (lm_prof) { CK(cudaEventRecord(lme[1], st)); lm_t_dense += ev_ms(lme[0], lme[1]); }
@@ -3718,15 +3730,24 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
             const int off = c * C;
             const int Tc = std::min(C, M_tot - off);
             d_streams = d_lm_streams + (size_t)off * R * H;
+            if (mix_prof) CK(cudaEventRecord(mxe[0], st));
             nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
             nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, Tc, NEXP, H, st);
             nc_moe_router_topk(d_router, l.router_bias, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK, Tc, NEXP, TOPK, ROUTED_SCALE, true, st);
             nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st);
+            if (mix_prof) { CK(cudaEventRecord(mxe[1], st)); mx_rtr += ev_ms(mxe[0], mxe[1]); }
             if (l.mixer) {
+                if (mix_prof) CK(cudaEventRecord(mxe[0], st));
                 nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
                 if (l.mixer == 1) run_gdp(l, Tc, true);
                 else run_dsa(l.dsa, pos + off, Tc, true);
+                if (mix_prof) CK(cudaEventRecord(mxe[1], st));
                 qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
+                if (mix_prof) {
+                    CK(cudaEventRecord(mxe[2], st));
+                    if (l.mixer == 1) { mx_gdp += ev_ms(mxe[0], mxe[1]); mx_gdp_wo += ev_ms(mxe[1], mxe[2]); }
+                    else { mx_dsa += ev_ms(mxe[0], mxe[1]); mx_dsa_wo += ev_ms(mxe[1], mxe[2]); }
+                }
             }
         }
         if (lm_prof) { CK(cudaEventRecord(lme[1], st)); lm_t_b1 += ev_ms(lme[0], lme[1]); }
@@ -3811,6 +3832,12 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
         std::fprintf(stderr, "[lm-prof]   B2_stg_exp : %7.3f ms/tok (%4.1f%%)\n", lm_t_stg / d_tok, 100.0 * lm_t_stg / tot);
         std::fprintf(stderr, "[lm-prof]   B3_up+sh   : %7.3f ms/tok (%4.1f%%)\n", lm_t_b3 / d_tok, 100.0 * lm_t_b3 / tot);
         for (int i = 0; i < 6; ++i) (void)cudaEventDestroy(lme[i]);
+    }
+    if (mix_prof) {
+        std::fprintf(stderr, "[mix-prof] rtr+dn=%.1fms gdp=%.1fms gdp_wo=%.1fms dsa=%.1fms dsa_wo=%.1fms dffn=%.1fms (sum=%.1fms)\n",
+                     mx_rtr, mx_gdp, mx_gdp_wo, mx_dsa, mx_dsa_wo, mx_dffn,
+                     mx_rtr + mx_gdp + mx_gdp_wo + mx_dsa + mx_dsa_wo + mx_dffn);
+        for (int i = 0; i < 4; ++i) (void)cudaEventDestroy(mxe[i]);
     }
     d_streams = saved_streams;
     if (want_last_logits) {
@@ -4655,6 +4682,12 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
 }
 
 void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
+    static const bool dsa_prof = std::getenv("NCX_DSA_SUBPROF") && std::atoi(std::getenv("NCX_DSA_SUBPROF")) != 0;
+    static double dp_proj = 0, dp_idx = 0, dp_topk = 0, dp_mqa = 0;
+    static int dp_n = 0;
+    cudaEvent_t de[5] = {};
+    if (dsa_prof) for (int i = 0; i < 5; ++i) CK(cudaEventCreate(&de[i]));
+    if (dsa_prof) CK(cudaEventRecord(de[0], st));
     qlin(d.wq, d_normed, T, d_dsa_q);
     bf16_linear(d_normed, d.wk, d_dsa_k, T, ATT_HD, H);
     bf16_linear(d_normed, d.wv, d_dsa_v, T, ATT_HD, H);
@@ -4662,6 +4695,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, kv_type);
     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
     nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
+    if (dsa_prof) CK(cudaEventRecord(de[1], st));
     const int32_t* sparse = nullptr;
     if (p0 + T > DSA_TOPK) {
         bf16_linear(d_normed, d.idx_wp, d_idx_w, T, IDX_HEADS, H);
@@ -4688,15 +4722,18 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
                                     d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
                                     smv >= 80, det_topk);
             }
+            if (dsa_prof) { CK(cudaEventRecord(de[2], st)); CK(cudaEventSynchronize(de[2])); float m=0; CK(cudaEventElapsedTime(&m, de[1], de[2])); dp_idx += m; }
             if (det_topk) {
                 if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
                 else ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
             }
+            if (dsa_prof) { CK(cudaEventRecord(de[3], st)); CK(cudaEventSynchronize(de[3])); float m=0; CK(cudaEventElapsedTime(&m, de[2], de[3])); dp_topk += m; CK(cudaEventRecord(de[1], st)); }
         }
         if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);
         sparse = d_idx_topk;
     }
     pmark("dsa_idx");
+    if (dsa_prof) CK(cudaEventRecord(de[3], st));
     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
     static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
     if (!(mqa_wr && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
@@ -4708,6 +4745,22 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
         }
         nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
                          kv_type, nc_device_sm_version(0) >= 80);
+    }
+    if (dsa_prof) {
+        CK(cudaEventRecord(de[4], st));
+        CK(cudaEventSynchronize(de[4]));
+        float m0=0, m3=0;
+        CK(cudaEventElapsedTime(&m0, de[0], de[1]));
+        CK(cudaEventElapsedTime(&m3, de[3], de[4]));
+        if (p0 + T <= DSA_TOPK) dp_proj += m0;
+        dp_mqa += m3;
+        ++dp_n;
+        for (int i = 0; i < 5; ++i) (void)cudaEventDestroy(de[i]);
+        if ((dp_n % 32) == 0) {
+            std::fprintf(stderr, "[dsa-sub] n=%d: proj_s=%.1fms idx=%.1fms topk=%.1fms mqa=%.1fms\n",
+                         dp_n, dp_proj, dp_idx, dp_topk, dp_mqa);
+            dp_proj = dp_idx = dp_topk = dp_mqa = 0;
+        }
     }
     pmark("dsa_mqa");
     if (sub_cb) sub_cb("dsa_o", d_dsa_o, (size_t)T * ATT_HEADS * ATT_HD * 2);

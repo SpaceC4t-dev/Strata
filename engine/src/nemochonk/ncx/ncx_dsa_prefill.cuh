@@ -669,6 +669,193 @@ __global__ void __launch_bounds__(512, 2) k_mqa_prefill_whole_row_portable(
     *reinterpret_cast<uint4*>(out + (size_t)th * 256 + lane * 8) = *reinterpret_cast<const uint4*>(ob);
 }
 
+#if defined(STRATA_USE_HIP)
+namespace dsa_r2 {
+using f16x2_t = __attribute__((ext_vector_type(2))) _Float16;
+__device__ __forceinline__ float wsum16(float v) {
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+#endif
+    return v;
+}
+__device__ __forceinline__ float wsum32(float v) {
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+#endif
+    return v;
+}
+__device__ __forceinline__ f16x2_t bf2_u32_to_f16x2(uint32_t u) {
+    const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(&u);
+    auto cl = [](float v) { return (_Float16)fminf(fmaxf(v, -65504.0f), 65504.0f); };
+    f16x2_t r = {cl(__bfloat162float(p[0])), cl(__bfloat162float(p[1]))};
+    return r;
+}
+__device__ __forceinline__ uint4 bf16_u4_to_f16_u4(uint4 u) {
+    f16x2_t h0 = bf2_u32_to_f16x2(u.x), h1 = bf2_u32_to_f16x2(u.y);
+    f16x2_t h2 = bf2_u32_to_f16x2(u.z), h3 = bf2_u32_to_f16x2(u.w);
+    return make_uint4(*reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1),
+                      *reinterpret_cast<uint32_t*>(&h2), *reinterpret_cast<uint32_t*>(&h3));
+}
+
+// 32Q x 64K tiled fdot2 DSA indexer score kernel for RDNA2 (0 spills, 16 waves/SIMD, cos=1.00000000).
+template <int MAX_H>
+__global__ void __launch_bounds__(256, 2) k_dsa_indexer_scores_r2(
+    const __nv_bfloat16* __restrict__ q_idx,
+    const __nv_bfloat16* __restrict__ w_idx,
+    const __nv_bfloat16* __restrict__ idx_k_cache,
+    float* __restrict__ scores,
+    int pos_start, int T, int max_kv, int idx_heads, float w_scale) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
+    const int k0 = blockIdx.x * 64;
+    const int t0 = blockIdx.y * 32;
+    if (k0 > pos_start + min(t0 + 31, T - 1)) return;
+    const int tid = threadIdx.x, hw = tid >> 4, hl = tid & 15;
+    __shared__ __align__(16) _Float16 sK[64][128];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int kr = hw + r * 16, j = k0 + kr;
+        uint4 dst_u = make_uint4(0u, 0u, 0u, 0u);
+        if (j < max_kv) {
+            dst_u = bf16_u4_to_f16_u4(__ldg(reinterpret_cast<const uint4*>(idx_k_cache + (int64_t)j * 128) + hl));
+        }
+        *reinterpret_cast<uint4*>(&sK[kr][hl * 8]) = dst_u;
+    }
+    __syncthreads();
+    const int k_max_out = min(64, max_kv - k0);
+    for (int qt = 0; qt < 2; ++qt) {
+        const int t = t0 + hw + qt * 16;
+        if (t >= T) break;
+        const int q_pos = pos_start + t;
+        const int jend = min(64, max(0, min(max_kv - k0, q_pos - k0 + 1)));
+        float* out_row = scores + (int64_t)t * max_kv + k0;
+        if (jend > 0) {
+            f16x2_t qv[MAX_H][4];
+            float wv[MAX_H];
+            const __nv_bfloat16* q_tok = q_idx + (int64_t)t * idx_heads * 128;
+            const __nv_bfloat16* w_tok = w_idx + (int64_t)t * idx_heads;
+            #pragma unroll
+            for (int h = 0; h < MAX_H; ++h) {
+                if (h < idx_heads) {
+                    const uint4 qb = __ldg(reinterpret_cast<const uint4*>(q_tok + (int64_t)h * 128) + hl);
+                    qv[h][0] = bf2_u32_to_f16x2(qb.x);
+                    qv[h][1] = bf2_u32_to_f16x2(qb.y);
+                    qv[h][2] = bf2_u32_to_f16x2(qb.z);
+                    qv[h][3] = bf2_u32_to_f16x2(qb.w);
+                    wv[h] = __bfloat162float(w_tok[h]) * w_scale;
+                } else {
+                    wv[h] = 0.0f;
+                }
+            }
+            for (int kr = 0; kr < jend; ++kr) {
+                const uint4 ku = *reinterpret_cast<const uint4*>(&sK[kr][hl * 8]);
+                const f16x2_t* kv = reinterpret_cast<const f16x2_t*>(&ku);
+                float tot = 0.0f;
+                #pragma unroll
+                for (int h = 0; h < MAX_H; ++h) {
+                    float acc = 0.0f;
+                    acc = __builtin_amdgcn_fdot2(qv[h][0], kv[0], acc, false);
+                    acc = __builtin_amdgcn_fdot2(qv[h][1], kv[1], acc, false);
+                    acc = __builtin_amdgcn_fdot2(qv[h][2], kv[2], acc, false);
+                    acc = __builtin_amdgcn_fdot2(qv[h][3], kv[3], acc, false);
+                    const float dot = wsum16(acc);
+                    if (h < idx_heads && hl == 0) tot = fmaf(wv[h], fmaxf(0.0f, dot), tot);
+                }
+                if (hl == 0) out_row[kr] = tot;
+            }
+        }
+        for (int kr = max(0, jend) + hl; kr < k_max_out; kr += 16) out_row[kr] = -3.402823466e+38f;
+    }
+#endif
+}
+
+// 16-warp shared-KV whole-row MQA for RDNA2: f16 LDS + fdot2 + batched exp2f online softmax per 8-token tile.
+__global__ void __launch_bounds__(512, 2) k_mqa_prefill_whole_row_r2(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k_cache,
+    const __nv_bfloat16* __restrict__ v_cache,
+    const int32_t* __restrict__ sparse_idx,
+    int topk, __nv_bfloat16* __restrict__ out,
+    int pos_start, int n_heads) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
+    const int t = blockIdx.x, tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int th = t * n_heads + wid;
+    const int kv_len = sparse_idx ? topk : (pos_start + t + 1);
+    const int32_t* sp_row = sparse_idx ? (sparse_idx + (size_t)t * topk) : nullptr;
+    constexpr float SCALE_LOG2 = 0.0625f * 1.4426950408889634f;
+    __shared__ __align__(16) uint4 s_k[8][32], s_v[8][32];
+    __shared__ int s_pos[8];
+
+    const uint4 qhu = bf16_u4_to_f16_u4(__ldg(reinterpret_cast<const uint4*>(q + (size_t)th * 256) + lane));
+    const f16x2_t* qh = reinterpret_cast<const f16x2_t*>(&qhu);
+    float a[8] = {}, m_max = -3.402823466e+38f, l_sum = 0.0f;
+    const int is_v = tid >> 8, ld_tk = (tid >> 5) & 7, ld_d8 = tid & 31;
+
+    for (int base = 0; base < kv_len; base += 8) {
+        const int cnt = min(8, kv_len - base);
+        if (tid < 8) s_pos[tid] = (tid < cnt) ? (sp_row ? sp_row[base + tid] : (base + tid)) : -1;
+        __syncthreads();
+        const int p = s_pos[ld_tk];
+        if (p >= 0) {
+            if (!is_v) s_k[ld_tk][ld_d8] = bf16_u4_to_f16_u4(__ldg(reinterpret_cast<const uint4*>(k_cache + (size_t)p * 256) + ld_d8));
+            else       s_v[ld_tk][ld_d8] = bf16_u4_to_f16_u4(__ldg(reinterpret_cast<const uint4*>(v_cache + (size_t)p * 256) + ld_d8));
+        }
+        __syncthreads();
+        float dots[8];
+        float tmax = m_max;
+        #pragma unroll
+        for (int tk = 0; tk < 8; ++tk) {
+            if (tk < cnt && s_pos[tk] >= 0) {
+                const uint4 ku = s_k[tk][lane];
+                const f16x2_t* kh = reinterpret_cast<const f16x2_t*>(&ku);
+                float dot = 0.0f;
+                dot = __builtin_amdgcn_fdot2(qh[0], kh[0], dot, false);
+                dot = __builtin_amdgcn_fdot2(qh[1], kh[1], dot, false);
+                dot = __builtin_amdgcn_fdot2(qh[2], kh[2], dot, false);
+                dot = __builtin_amdgcn_fdot2(qh[3], kh[3], dot, false);
+                dots[tk] = wsum32(dot) * SCALE_LOG2;
+                tmax = fmaxf(tmax, dots[tk]);
+            } else {
+                dots[tk] = -3.402823466e+38f;
+            }
+        }
+        const float alpha = (m_max <= -3.0e38f) ? 0.0f : exp2f(m_max - tmax);
+        l_sum *= alpha;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) a[i] *= alpha;
+        #pragma unroll
+        for (int tk = 0; tk < 8; ++tk) {
+            if (tk < cnt && s_pos[tk] >= 0) {
+                const float pr = exp2f(dots[tk] - tmax);
+                l_sum += pr;
+                const uint4 vu = s_v[tk][lane];
+                const f16x2_t* vh = reinterpret_cast<const f16x2_t*>(&vu);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    a[i * 2 + 0] = fmaf(pr, static_cast<float>(vh[i][0]), a[i * 2 + 0]);
+                    a[i * 2 + 1] = fmaf(pr, static_cast<float>(vh[i][1]), a[i * 2 + 1]);
+                }
+            }
+        }
+        m_max = tmax;
+        __syncthreads();
+    }
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    __nv_bfloat16 ob[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) ob[i] = __float2bfloat16_rn(a[i] * inv_l);
+    *reinterpret_cast<uint4*>(out + (size_t)th * 256 + lane * 8) = *reinterpret_cast<const uint4*>(ob);
+#endif
+}
+}  // namespace dsa_r2
+#endif
+
 static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                                                 const __nv_bfloat16* idx_k_cache, float* scores,
                                                 int pos_start, int T, int idx_heads, int idx_dim, int sm_ver, cudaStream_t st) {
@@ -681,8 +868,18 @@ static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, cons
         return true;
     }
 #else
-    (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)scores;
-    (void)pos_start; (void)T; (void)idx_heads; (void)idx_dim; (void)sm_ver; (void)st;
+    (void)sm_ver;
+    static const bool r2_dsa = [] {
+        const char* v = std::getenv("NCX_R2_DSA");
+        return v && std::atoi(v) != 0;
+    }();
+    if (r2_dsa && T >= 16 && idx_dim == 128 && idx_heads <= 4) {
+        const int max_kv = pos_start + T;
+        const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
+        dim3 grid((max_kv + 63) / 64, (T + 31) / 32);
+        dsa_r2::k_dsa_indexer_scores_r2<4><<<grid, 256, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, idx_heads, w_scale);
+        return true;
+    }
 #endif
     return false;
 }
@@ -707,6 +904,14 @@ static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const __nv
     }
 #else
     (void)sm_ver;
+    static const bool r2_dsa = [] {
+        const char* v = std::getenv("NCX_R2_DSA");
+        return v && std::atoi(v) != 0;
+    }();
+    if (r2_dsa) {
+        dsa_r2::k_mqa_prefill_whole_row_r2<<<T, 512, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads);
+        return true;
+    }
 #endif
     k_mqa_prefill_whole_row_portable<<<T, 512, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads);
     return true;
