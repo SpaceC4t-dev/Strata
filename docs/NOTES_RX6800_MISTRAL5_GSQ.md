@@ -163,6 +163,15 @@ inside the RX 6800's 128 MiB Infinity Cache, and reuses the existing 128 MiB
 
 ## Disproven / Abandoned Experiments (Do Not Retry)
 
+- `NCX_RR_LAYERS=1` with `mmap` `HOME_PACK` decode: regressed live decode to
+  `19.79 tok/s` (`p99=467.7 ms`, `max=755.4 ms`) and warm repeat to
+  `13.75 tok/s` (`p90=175.8 ms`, `p99=576.0 ms`, `max=842.1 ms`, `42` spikes
+  `>80 ms`), drove **`MAJFLT=204,741`** (`RSS=28.98 GiB` / `31.2 GiB`), and
+  slowed `pp_end()` restore from `759 ms` to `2,029 ms`. Root cause:
+  `ncx_main.cu:4424` reads `HOME_PACK` decode misses via `mmap`
+  (`pack.map + x.off`), not `O_DIRECT`; scattering cold experts across all
+  28 layers amplified page faults and kernel direct-reclaim stalls. Removed
+  from `start.sh` and `start-lan.sh`.
 - `NCX_KEEP_CACHE=1`: slowed `restore` (`638 ms → 5.36 s`) and warm wall
   (`30.13 → 46.03 s`).
 - `W1 GM=16 RW=2` + W2 per-lane zero skip: regressed `B2` by `-3.1%`.
@@ -281,13 +290,18 @@ pre-restore (`1,308.6 tok/s`)**, **`10.68 s` pure GPU ceiling (`1,534.1 tok/s`,
   - Clean wall (incl. restore): **`~8.8–9.5 s` (`~1,725–1,860 tok/s`)**
 
 ### Not Yet Tested / Not Run
-- `NCX_RR_LAYERS=1` benchmark (built & deployed; live server was left running).
-- `NCX_SERVE_SUPER=1` live verification on a single 16K Pi agent request (saw `82.70 GiB` = 3× super-batches on an unlogged-length prompt, `27.09 GiB` on 4,159 tok, `26.33 GiB` on 2,404 tok).
+- Live decode A/B **without** `NCX_RR_LAYERS=1` after restart (compare against
+  `19.79 / 13.75 tok/s` and `MAJFLT=204,741` above).
+- Replacing `mmap` (`pack.map + x.off`) for `HOME_PACK` decode misses with
+  `pread_expert()` (using `O_DIRECT` or a small reusable scratch buffer) so
+  cold decode misses never trigger `mmap` major page faults or push RSS toward
+  the 31.2 GiB ceiling.
+- `NCX_SERVE_SUPER=1` single-16K-request confirmation (saw `55.13 GiB` = 2×
+  batches in `27.51 s` on an unlogged-length prompt, `27.09 GiB` on 4,159 tok,
+  `26.33 GiB` on 2,404 tok).
 - `32K` / `64K` / `128K` full prompt scaling runs.
 - CUDA and SYCL builds (all new code is guarded by `#if defined(STRATA_USE_HIP)`).
 
 *Note:* `ram_order` in `ncx_main.cu:2800-2809` already places non-VRAM experts
 ahead of VRAM-resident experts, so only `~5.52 GiB` of the `33.98 GiB` model is
 cold on NVMe (`8.46` VRAM + `14.00` pinned + `6.00` pageable = `28.46 GiB`).
-`NCX_RR_LAYERS=1` addresses the concentration of those `~5.52 GiB` into the
-largest `IQ3_XXS`/`IQ3_S` layers caused by uniform `p_hit` (`ncx_pack.cpp:855`).
