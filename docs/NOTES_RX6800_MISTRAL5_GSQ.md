@@ -576,3 +576,52 @@ NVMe thrashing.
    in host miss classification (`ncx_main.cu:4365–4410`, `115 µs/layer`).
 3. **Prefill (`1,234 → ~1,400–1,534 t/s` GPU ceiling):** GDP scan (`3.85 s`),
    MoE `NN` padding (`eff=76%`), and 3-deep staging (`B2_wait_cp=1.07 s`).
+
+## Fused 6-Way GDP `g_in` & Zero-Alloc Host Miss Classification (RX 6800, `128K` ctx)
+
+Two changes targeting non-speculative `T=1` decode overhead:
+
+1. **Zero-alloc, `pp.touched`-only host miss classification (`ncx_main.cu`):**
+   Reuses persistent scratch vectors on `PoolPending` (`resident`, `missing`,
+   `cpu_list`, `non_pinned`, `pinned_miss`, `protect`, `protect_used`) to
+   eliminate 168 heap allocations per token, iterates only `pp.touched` (~10
+   experts, sorted for determinism) instead of scanning all 512 experts, and
+   skips `pinned_miss` sorting when `<= cpu_max_pinned`.
+2. **Opt-in `NCX_GDP_IN_FUSE=1` + `NCX_HIP_M1_FAST=1` (`ncx_hip_iq.cuh`):**
+   - `k_gdp_in_q8q6_bf16_m1<RW>` fuses all 6 GDP input projections (`attn_q`,
+     `attn_k`, `attn_v`, `attn_gate`, `ssm_alpha`, `ssm_beta` — 100% `Q8_0` /
+     `Q6_K` / `BF16` across all 32 GDP layers, `1,770 MB` total) into **one**
+     kernel launch per layer (`192 → 32` launches/tok), quantizing `d_normed`
+     once into `4.5 KiB` LDS with **1** `__syncthreads()` and computing the
+     `N=24`/`72` BF16 rows directly without tiny `rocBLAS` launches.
+   - `k_gemv_iq_hip_m1<CODE, RW, ACT, OutT>` applies the same single-barrier
+     LDS quantization to all other `M=1` IQ/Q8/Q6 trunk GEMVs (`K <= 4096`).
+   - `NCX_HIP_M1_RW` tunes rows per warp (`RW=2` optimal; `RW=4` regresses).
+
+### Profiled sweep (`bench-prompts.json` p1, `512p → 256g`, `NCX_PROF=1 NCX_HT=1`, `2048 MiB` cache)
+
+| Variant | `g_in` | `host` post-sync | `D2H+sync` | `total GPU-timed` | Decode |
+|---|---:|---:|---:|---:|---:|
+| Baseline (`428e3539f`) | `5.485 ms` | `118.5 µs/l` | `307.8 µs/l` | `29.842 ms` | `31.70 t/s` |
+| Zero-alloc classify only | `5.506 ms` | `115.6 µs/l` | `307.1 µs/l` | `29.866 ms` | `31.67 t/s` |
+| `+ NCX_GDP_IN_FUSE=1` (`RW=2`) | **`4.220 ms` (`-23.4%`)** | `107.7 µs/l` | `289.5 µs/l` | `28.900 ms` | `32.69 t/s` |
+| **`+ NCX_HIP_M1_FAST=1` (`RW=2`)** | **`4.231 ms` (`-23.2%`)** | **`101.6 µs/l` (`-14.3%`)** | **`286.3 µs/l` (`-7.0%`)** | **`28.784 ms`** | **`32.80 t/s`** |
+| `+ NCX_HIP_M1_FAST=1` (`RW=4`) | `4.787 ms` | `100.7 µs/l` | `305.1 µs/l` | `29.241 ms` | `32.00 t/s` |
+
+`g_in` jumped from **`322 GB/s` → `421 GB/s`** (`82%` of RX 6800's `512 GB/s`
+VRAM peak). All runs had identical `expert_hit_rate = 0.3559` and `241` SSD
+reads.
+
+### Unprofiled off/on/on/off & parity (`512p → 256g`, `128K` ctx, `2048 MiB` cache)
+
+| Run | Mode | Decode (`256` tok) | `hit_rate` / `SSD` |
+|---|---|---:|---:|
+| 1 | Default | `33.41 t/s` (`7.66 s`) | `0.3567` / `244` |
+| 2 | `NCX_GDP_IN_FUSE=1 NCX_HIP_M1_FAST=1` | **`34.88 t/s` (`7.34 s`)** | `0.3567` / `244` |
+| 3 | `NCX_GDP_IN_FUSE=1 NCX_HIP_M1_FAST=1` | **`34.96 t/s` (`7.32 s`)** | `0.3567` / `244` |
+| 4 | Default | `33.94 t/s` (`7.54 s`) | `0.3567` / `244` |
+
+- Mean gain: **`33.67 → 34.92 tok/s` (`+1.25 tok/s`, `+3.7%`, `-1.06 ms/tok`)**.
+- Greedy parity (`gen`, prompt 0, 256 tokens): **`256/256` exact match**.
+- Deployed to `build-nemochonk-gsq/strata-nemochonk` and enabled in
+  `start.sh` and `start-lan.sh` (default path in binary remains opt-in).

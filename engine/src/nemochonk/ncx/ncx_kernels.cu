@@ -2235,6 +2235,12 @@ void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const i
                        const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
     iqtrunk::launch_gdp_in_iq6_impl(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
 }
+#else
+bool launch_gdp_in_hip_m1(const int codes[4], const uint8_t* const raws[4], const int ns[4],
+                          const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
+                          const __nv_bfloat16* x, int K, __nv_bfloat16* dst, cudaStream_t st) {
+    return hipiq::launch_gdp_in_hip_m1(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, K, dst, st);
+}
 #endif
 
 __global__ void k_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1, int n1,

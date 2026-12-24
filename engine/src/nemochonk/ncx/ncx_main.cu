@@ -770,7 +770,14 @@ struct Engine {
     cudaStream_t stc = nullptr;
     cudaEvent_t ev_copy = nullptr, ev_ids = nullptr;
     cudaEvent_t ev_cp[2] = {}, ev_comp[2] = {};  // prefill pipeline: copy of group i+1 overlaps the compute of group i
-    struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> touched, grp, cpair, res_list, tmp_scratch; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; bool early = false; bool redo = false; } pp;
+    struct PoolPending {
+        std::vector<std::vector<int>> by_e;
+        std::vector<int> touched, grp, cpair, res_list, tmp_scratch;
+        std::vector<int> resident, missing, cpu_list, non_pinned, pinned_miss, protect_used;
+        std::vector<char> protect;
+        std::vector<ncx::NcxCpuExpertJob> cjobs;
+        int base_g = 0; bool active = false; bool early = false; bool redo = false;
+    } pp;
     std::unique_ptr<ncx::NcxCpuExpertPool> cpool;
     // two-GPU expert parallelism (ncx_peer): peer_dev >= 0 splits the routed experts over device 0 and peer_dev
     std::unique_ptr<ncx::PeerExperts> peer;
@@ -4379,20 +4386,25 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
         for (int e : pp.touched) tier.heat[(size_t)(base_g + e)] += 1.0f;
     }
-    std::vector<int> resident, missing, cpu_list;
+    auto& resident = pp.resident; resident.clear();
+    auto& missing = pp.missing; missing.clear();
+    auto& cpu_list = pp.cpu_list; cpu_list.clear();
+    if (pp.touched.size() > 1) std::sort(pp.touched.begin(), pp.touched.end());
     if (use_cpu && async_promo) {
-        std::vector<int> non_pinned, pinned_miss;
-        for (int e = 0; e < NEXP; ++e) {
-            if (by_e[(size_t)e].empty()) continue;
+        auto& non_pinned = pp.non_pinned; non_pinned.clear();
+        auto& pinned_miss = pp.pinned_miss; pinned_miss.clear();
+        for (int e : pp.touched) {
             const int g = base_g + e;
             if (tier.res[(size_t)g] >= 0) { resident.push_back(e); continue; }
             if (source_home(g) == HOME_PINNED) pinned_miss.push_back(e);
             else non_pinned.push_back(e);
         }
         // Coldest misses compute in place on CPU (zero PCIe stall); overflow hottest misses (if any) go to GPU copy+compute.
-        std::sort(pinned_miss.begin(), pinned_miss.end(), [&](int a, int b) {
-            return tier.heat[(size_t)(base_g + a)] < tier.heat[(size_t)(base_g + b)];
-        });
+        if ((int)pinned_miss.size() > cpu_max_pinned) {
+            std::sort(pinned_miss.begin(), pinned_miss.end(), [&](int a, int b) {
+                return tier.heat[(size_t)(base_g + a)] < tier.heat[(size_t)(base_g + b)];
+            });
+        }
         for (int e : non_pinned) {
             if ((int)cpu_list.size() < cpu_max_pageable) { cpu_list.push_back(e); ++tier.miss_heat[(size_t)(base_g + e)]; }
             else missing.push_back(e);
@@ -4403,8 +4415,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             else missing.push_back(e);
         }
     } else {
-        for (int e = 0; e < NEXP; ++e) {
-            if (by_e[(size_t)e].empty()) continue;
+        for (int e : pp.touched) {
             if (tier.res[(size_t)(base_g + e)] >= 0) { resident.push_back(e); continue; }
             // a miss: computed in place on the CPU from the RAM slab; an expert that keeps missing is promoted into VRAM
             if (use_cpu && ++tier.miss_heat[(size_t)(base_g + e)] < cpu_admit) cpu_list.push_back(e);
@@ -4546,8 +4557,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     if (phase == 3 && decode_like) {
         // decode with copy overlap: missed experts on GPU are admitted into the hot region (or scratch if cold) and copied on stc
         // while CPU-computed misses run in parallel and hot CPU misses promote asynchronously in the background on stc.
-        std::vector<char> protect((size_t)tier.nslots, 0);
-        for (int e : resident) protect[(size_t)tier.res[(size_t)(base_g + e)]] = 1;
+        auto& protect = pp.protect;
+        if (protect.size() != (size_t)tier.nslots) protect.assign((size_t)tier.nslots, 0);
+        else { for (int s_u : pp.protect_used) protect[(size_t)s_u] = 0; }
+        pp.protect_used.clear();
+        for (int e : resident) { const int s_u = tier.res[(size_t)(base_g + e)]; protect[(size_t)s_u] = 1; pp.protect_used.push_back(s_u); }
         pp.grp.clear();
         pp.tmp_scratch.clear();
         for (int e : missing) {
@@ -4586,6 +4600,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 }
             }
             protect[(size_t)s] = 1;
+            pp.protect_used.push_back(s);
             const int gv = tier.slot_g[(size_t)s];
             if (gv >= 0) {
                 tier.res[(size_t)gv] = -1;
@@ -4788,6 +4803,20 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
             } else
 #endif
             if (T == 1) {
+#if defined(STRATA_USE_HIP)
+                static const bool gdp_in_fuse = [] {
+                    const char* v = std::getenv("NCX_GDP_IN_FUSE");
+                    return v && std::atoi(v) != 0;
+                }();
+                if (gdp_in_fuse && g.w_in_parts[0].is_iq() && g.w_in_parts[1].is_iq() &&
+                    g.w_in_parts[2].is_iq() && g.w_in_parts[3].is_iq() &&
+                    g.w_in_parts[4].bf && g.w_in_parts[5].bf) {
+                    const int codes[4] = {g.w_in_parts[0].code, g.w_in_parts[1].code, g.w_in_parts[2].code, g.w_in_parts[3].code};
+                    const uint8_t* raws[4] = {g.w_in_parts[0].raw, g.w_in_parts[1].raw, g.w_in_parts[2].raw, g.w_in_parts[3].raw};
+                    const int ns[4] = {DQ, DK, DV, DG};
+                    if (ncx::launch_gdp_in_hip_m1(codes, raws, ns, g.w_in_parts[4].bf, DD, g.w_in_parts[5].bf, DB, d_normed, H, dst, st)) return;
+                }
+#endif
                 qlin(g.w_in_parts[0], d_normed, 1, dst);
                 qlin(g.w_in_parts[1], d_normed, 1, dst + DQ);
                 qlin(g.w_in_parts[2], d_normed, 1, dst + DQ + DK);
