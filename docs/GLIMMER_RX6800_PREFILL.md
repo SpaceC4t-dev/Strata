@@ -26,3 +26,27 @@ With automatic FP16 KV, the two runs took 4.5206 and 4.5235 seconds
 (453 prompt tokens/s). Using IDs 1000 through 5095 took 9.8419 seconds
 (416 prompt tokens/s, one run). These synthetic tests measure throughput.
 They do not measure perplexity or long-context quality.
+
+## Optional fused weight unpacking
+
+Set `GLIMMER_RDNA2_FUSE_RP128=1` with `GLIMMER_RDNA2_PREFILL_G=128` to
+combine unpacking and regrouping for repacked types 50 through 53.
+This avoids writing and reading an intermediate weight panel. Other
+types keep the separate repack. The fusion switch defaults to off.
+
+On the same RX 6800, repeating the command above in baseline, fused,
+fused, baseline order took 4.5160, 4.4663, 4.4708 and 4.5307 seconds
+for prompt processing. This gives 453 and 458 tokens/s respectively.
+The 32 output IDs matched across the four runs. For a 512-token check
+with profiling enabled, weight preparation took 141.2 ms fused and
+194.1 ms baseline. That comparison has one sample per build.
+
+Build the standalone test from the repository root on the same HIP host.
+It compares the packed weights and each scale consumed by the grouped
+matrix kernel against the two-pass implementation.
+
+```bash
+hipcc -std=c++20 -O3 -Wno-unused-value --offload-arch=gfx1030 \
+  engine/src/glimmer/tests/glimmer_rp128_test.cu -o /tmp/glimmer-rp128-test -lamdhip64
+/tmp/glimmer-rp128-test
+```

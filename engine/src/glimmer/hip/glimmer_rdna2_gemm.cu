@@ -335,7 +335,33 @@ __device__ __forceinline__ void store_f16_p16(int8_t* dst_q, __half* dst_s, floa
     if (l16 == 0) dst_s[s_idx] = __float2half_rn(d);
 }
 
+// Each half-wave owns 128 weights. Round the original scale to FP16
+// exactly as the separate unpack and repack passes do.
+__device__ __forceinline__ int2 repack_rp128(int2 packed, float dl, __half* ws, int64_t sb, int lane) {
+    const float scale = __half2float(__float2half_rn(dl));
+    float values[8];
+    float peak = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        values[i] = static_cast<float>(reinterpret_cast<const int8_t*>(&packed)[i]) * scale;
+        peak = fmaxf(peak, fabsf(values[i]));
+    }
+    #pragma unroll
+    for (int off = 8; off; off >>= 1)
+        peak = fmaxf(peak, __shfl_xor(peak, off, 16));
+    const float inv = peak > 0.0f ? 127.0f / peak : 0.0f;
+    int2 result;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int q = __float2int_rn(values[i] * inv);
+        reinterpret_cast<int8_t*>(&result)[i] = static_cast<int8_t>(max(-127, min(127, q)));
+    }
+    if ((lane & 15) == 0) ws[sb * 16 + (lane >> 4) * 8] = __float2half_rn(peak * (1.0f / 127.0f));
+    return result;
+}
+
 // Direct exact p16 unpackers: ZERO rounding loss for RP_Q4_*, RP_Q3, RP_Q2, Q3_K, IQ4_XS, Q8_0, Q2_0!
+template <bool Fuse>
 __global__ void __launch_bounds__(128)
 k_deq_i8p16_rp_q4_iq3s(const uint8_t* __restrict__ src, int8_t* __restrict__ wq, __half* __restrict__ ws,
                        int row0, int n_rows, int K) {
@@ -362,11 +388,18 @@ k_deq_i8p16_rp_q4_iq3s(const uint8_t* __restrict__ src, int8_t* __restrict__ wq,
     const int w1 = hip_dev::vsub4(static_cast<int>(((u1 >> rsh) & 0x0F0F0F0Fu) << 1), 0x0F0F0F0F);
 
     int8_t* out = wq + sb_global * 256 + ib * 32 + hi_nib * 16 + sub8 * 8;
-    *reinterpret_cast<int*>(out + 0) = w0;
-    *reinterpret_cast<int*>(out + 4) = w1;
-    if (sub8 == 0) ws[sb_global * 16 + ib * 2 + hi_nib] = __float2half_rn(dl);
+    if constexpr (Fuse) {
+        const int2 q128 = repack_rp128(make_int2(w0, w1), dl, ws, sb_global, lane);
+        *reinterpret_cast<int*>(out) = q128.x;
+        *reinterpret_cast<int*>(out + 4) = q128.y;
+    } else {
+        *reinterpret_cast<int*>(out + 0) = w0;
+        *reinterpret_cast<int*>(out + 4) = w1;
+        if (sub8 == 0) ws[sb_global * 16 + ib * 2 + hi_nib] = __float2half_rn(dl);
+    }
 }
 
+template <bool Fuse>
 __global__ void __launch_bounds__(128)
 k_deq_i8p16_rp_q4_iq3xxs(const uint8_t* __restrict__ src, int8_t* __restrict__ wq, __half* __restrict__ ws,
                          int row0, int n_rows, int K) {
@@ -386,15 +419,22 @@ k_deq_i8p16_rp_q4_iq3xxs(const uint8_t* __restrict__ src, int8_t* __restrict__ w
     const uint32_t q = __ldg(reinterpret_cast<const uint32_t*>(p + ib * 16 + l * 4));
     const int2 v = hip_dev::iq3xxs_lut16(q);
     int8_t* out = wq + sb_global * 256 + ib * 32;
-    *reinterpret_cast<int*>(out + l * 4) = v.x;
-    *reinterpret_cast<int*>(out + 16 + l * 4) = v.y;
-    if (l == 0) {
-        const __half dh = __float2half_rn(dl);
-        ws[sb_global * 16 + ib * 2 + 0] = dh;
-        ws[sb_global * 16 + ib * 2 + 1] = dh;
+    if constexpr (Fuse) {
+        const int2 q128 = repack_rp128(v, dl, ws, sb_global, lane);
+        *reinterpret_cast<int*>(out + l * 4) = q128.x;
+        *reinterpret_cast<int*>(out + 16 + l * 4) = q128.y;
+    } else {
+        *reinterpret_cast<int*>(out + l * 4) = v.x;
+        *reinterpret_cast<int*>(out + 16 + l * 4) = v.y;
+        if (l == 0) {
+            const __half dh = __float2half_rn(dl);
+            ws[sb_global * 16 + ib * 2 + 0] = dh;
+            ws[sb_global * 16 + ib * 2 + 1] = dh;
+        }
     }
 }
 
+template <bool Fuse>
 __global__ void __launch_bounds__(128)
 k_deq_i8p16_rp_q3(const uint8_t* __restrict__ src, int8_t* __restrict__ wq, __half* __restrict__ ws,
                   int row0, int n_rows, int K) {
@@ -429,11 +469,18 @@ k_deq_i8p16_rp_q3(const uint8_t* __restrict__ src, int8_t* __restrict__ wq, __ha
         w1 = hip_dev::rp_q3_unpack4(((u2 >> 6) & 0x03030303u) | ((u1 >> 5) & 0x04040404u));
     }
     int8_t* out = wq + sb_global * 256 + ib * 32 + l * 8;
-    *reinterpret_cast<int*>(out + 0) = w0;
-    *reinterpret_cast<int*>(out + 4) = w1;
-    if (l == 0 || l == 2) ws[sb_global * 16 + ib * 2 + (l >> 1)] = __float2half_rn(dl);
+    if constexpr (Fuse) {
+        const int2 q128 = repack_rp128(make_int2(w0, w1), dl, ws, sb_global, lane);
+        *reinterpret_cast<int*>(out) = q128.x;
+        *reinterpret_cast<int*>(out + 4) = q128.y;
+    } else {
+        *reinterpret_cast<int*>(out + 0) = w0;
+        *reinterpret_cast<int*>(out + 4) = w1;
+        if (l == 0 || l == 2) ws[sb_global * 16 + ib * 2 + (l >> 1)] = __float2half_rn(dl);
+    }
 }
 
+template <bool Fuse>
 __global__ void __launch_bounds__(128)
 k_deq_i8p16_rp_q2(const uint8_t* __restrict__ src, int8_t* __restrict__ wq, __half* __restrict__ ws,
                   int row0, int n_rows, int K) {
@@ -455,9 +502,15 @@ k_deq_i8p16_rp_q2(const uint8_t* __restrict__ src, int8_t* __restrict__ wq, __ha
     const int w0 = hip_dev::rp_q2_unpack4(__ldg(p + ib * 8 + l * 2 + 0), neg);
     const int w1 = hip_dev::rp_q2_unpack4(__ldg(p + ib * 8 + l * 2 + 1), neg);
     int8_t* out = wq + sb_global * 256 + ib * 32 + l * 8;
-    *reinterpret_cast<int*>(out + 0) = w0;
-    *reinterpret_cast<int*>(out + 4) = w1;
-    if (l == 0 || l == 2) ws[sb_global * 16 + ib * 2 + (l >> 1)] = __float2half_rn(dl);
+    if constexpr (Fuse) {
+        const int2 q128 = repack_rp128(make_int2(w0, w1), dl, ws, sb_global, lane);
+        *reinterpret_cast<int*>(out) = q128.x;
+        *reinterpret_cast<int*>(out + 4) = q128.y;
+    } else {
+        *reinterpret_cast<int*>(out + 0) = w0;
+        *reinterpret_cast<int*>(out + 4) = w1;
+        if (l == 0 || l == 2) ws[sb_global * 16 + ib * 2 + (l >> 1)] = __float2half_rn(dl);
+    }
 }
 
 __global__ void __launch_bounds__(128)
@@ -1147,11 +1200,29 @@ bool dequant_tile_i8p16(int qtype, const void* W, uint8_t* panel_buf,
     auto* ws  = reinterpret_cast<__half*>(panel_buf + q_bytes);
     const int64_t nsb_tot = static_cast<int64_t>(n_rows) * (K >> 8);
     const unsigned g_sb = static_cast<unsigned>((nsb_tot + 3) / 4);
+    static const bool fuse_rp = [] {
+        const char* value = std::getenv("GLIMMER_RDNA2_FUSE_RP128");
+        return value && std::atoi(value) == 1;
+    }();
+    const int gmode = prefill_group_mode();
+    const bool fuse = fuse_rp && gmode == 128 && qtype >= 50 && qtype <= 53;
     switch (qtype) {
-        case 52: k_deq_i8p16_rp_q4_iq3s<<<g_sb, 128, 0, stream>>>(src, wq, ws, row0, n_rows, K); break;
-        case 53: k_deq_i8p16_rp_q4_iq3xxs<<<g_sb, 128, 0, stream>>>(src, wq, ws, row0, n_rows, K); break;
-        case 51: k_deq_i8p16_rp_q3<<<g_sb, 128, 0, stream>>>(src, wq, ws, row0, n_rows, K); break;
-        case 50: k_deq_i8p16_rp_q2<<<g_sb, 128, 0, stream>>>(src, wq, ws, row0, n_rows, K); break;
+        case 52:
+            if (fuse) k_deq_i8p16_rp_q4_iq3s<true><<<g_sb, 128, 0, stream>>>(src, wq, ws, row0, n_rows, K);
+            else k_deq_i8p16_rp_q4_iq3s<false><<<g_sb, 128, 0, stream>>>(src, wq, ws, row0, n_rows, K);
+            break;
+        case 53:
+            if (fuse) k_deq_i8p16_rp_q4_iq3xxs<true><<<g_sb, 128, 0, stream>>>(src, wq, ws, row0, n_rows, K);
+            else k_deq_i8p16_rp_q4_iq3xxs<false><<<g_sb, 128, 0, stream>>>(src, wq, ws, row0, n_rows, K);
+            break;
+        case 51:
+            if (fuse) k_deq_i8p16_rp_q3<true><<<g_sb, 128, 0, stream>>>(src, wq, ws, row0, n_rows, K);
+            else k_deq_i8p16_rp_q3<false><<<g_sb, 128, 0, stream>>>(src, wq, ws, row0, n_rows, K);
+            break;
+        case 50:
+            if (fuse) k_deq_i8p16_rp_q2<true><<<g_sb, 128, 0, stream>>>(src, wq, ws, row0, n_rows, K);
+            else k_deq_i8p16_rp_q2<false><<<g_sb, 128, 0, stream>>>(src, wq, ws, row0, n_rows, K);
+            break;
         case 23: k_deq_i8p16_iq4xs<<<g_sb, 128, 0, stream>>>(src, wq, ws, row0, n_rows, K); break;
         case 11: k_deq_i8p16_q3k<<<g_sb, 128, 0, stream>>>(src, wq, ws, row0, n_rows, K); break;
         case 10: k_deq_i8p16_q2k<<<g_sb, 128, 0, stream>>>(src, wq, ws, row0, n_rows, K); break;
@@ -1169,11 +1240,10 @@ bool dequant_tile_i8p16(int qtype, const void* W, uint8_t* panel_buf,
         default:
             return false;
     }
-    const int gmode = prefill_group_mode();
     if (gmode == 64 && (K & 63) == 0) {
         const int64_t total_g = static_cast<int64_t>(n_rows) * (K >> 6);
         k_repack_i8_p16_to_pg<64><<<static_cast<unsigned>((total_g + 7) / 8), 256, 0, stream>>>(wq, ws, n_rows, K);
-    } else if (gmode == 128 && (K & 127) == 0) {
+    } else if (!fuse && gmode == 128 && (K & 127) == 0) {
         const int64_t total_g = static_cast<int64_t>(n_rows) * (K >> 7);
         k_repack_i8_p16_to_pg<128><<<static_cast<unsigned>((total_g + 7) / 8), 256, 0, stream>>>(wq, ws, n_rows, K);
     }
