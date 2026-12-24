@@ -370,19 +370,182 @@ inline bool switch_w2T(int code, const ExpDesc* tab, const int* e_list, int b0, 
     }
 }
 
+// .strata codec batch decoder (DC_MX / DC_S3 / DC_E8P), handles mixed codecs per expert with zero warp divergence.
+template <int N, int K, bool IS_W2>
+__global__ void __launch_bounds__(256) k_dec_wT_f16_batch_strata(
+    const ExpDesc* __restrict__ tab, const int* __restrict__ e_list, int b0, int nb,
+    const uint8_t* __restrict__ e8p, __half* __restrict__ out) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const int b = blockIdx.z;
+    if (b >= nb) return;
+    const int e = e_list[b0 + b];
+    const ExpDesc d = tab[e];
+    if (d.base == nullptr) return;
+    const int code = IS_W2 ? int(d.c2) : int(d.c1);
+    const uint8_t* base = IS_W2 ? (d.base + d.w2off) : d.base;
+    const int r0 = blockIdx.x * 32;
+    const int sbi = blockIdx.y;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+
+    __shared__ __align__(16) __half sT[32][256];
+    __shared__ uint2 s_e8p[256];
+    if (code == DC_E8P) {
+        s_e8p[tid] = *reinterpret_cast<const uint2*>(e8p + tid * 8);
+        __syncthreads();
+    }
+
+    if (code == DC_MX) {
+        const uint8_t* sc_base = base + static_cast<size_t>(N) * (K >> 1);
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int r = it * 8 + warp;
+            const int row = r0 + r;
+            const uint8_t* p0 = base + static_cast<size_t>(row) * (K >> 1) + static_cast<size_t>(sbi) * 128;
+            const uint8_t* sc = sc_base + static_cast<size_t>(row) * (K >> 5) + static_cast<size_t>(sbi) * 8;
+            uint32_t nb4;
+            __builtin_memcpy(&nb4, p0 + lane * 4, 4);
+            const float m = ue8m0_f(static_cast<int>(__ldg(sc + (lane >> 2))));
+            __half h[8];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t byte = (nb4 >> (8 * j)) & 0xFFu;
+                h[2 * j + 0] = f2h_cl(e2m1_val(byte & 15u) * m);
+                h[2 * j + 1] = f2h_cl(e2m1_val(byte >> 4) * m);
+            }
+            *reinterpret_cast<uint4*>(&sT[r][lane * 8]) = *reinterpret_cast<const uint4*>(h);
+        }
+    } else if (code == DC_S3) {
+        constexpr int SB_PER_ROW = K / 256;
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int r = it * 8 + warp;
+            const uint8_t* sb = base + (static_cast<size_t>(r0 + r) * SB_PER_ROW + sbi) * 102u;
+            const float eff = ld_half_le(sb) * (static_cast<float>(__ldg(sb + 2 + (lane >> 3))) * (1.0f / 255.0f));
+            const uint16_t lo = rd16_m(sb + 6 + 2 * lane);
+            const uint32_t hi = __ldg(sb + 70 + lane);
+            __half h[8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const uint32_t q = ((lo >> (2 * k)) & 3u) | (((hi >> k) & 1u) << 2);
+                h[k] = f2h_cl((static_cast<float>(q) - 3.5f) * eff);
+            }
+            *reinterpret_cast<uint4*>(&sT[r][lane * 8]) = *reinterpret_cast<const uint4*>(h);
+        }
+    } else {  // DC_E8P
+        constexpr int SB_PER_ROW = K / 256;
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int r = it * 8 + warp;
+            const uint8_t* sb = base + (static_cast<size_t>(r0 + r) * SB_PER_ROW + sbi) * 70u;
+            const float eff = ld_half_le(sb) * (static_cast<float>(__ldg(sb + 2 + (lane >> 3))) * (1.0f / 255.0f));
+            const uint16_t v = rd16_m(sb + 6 + 2 * lane);
+            const uint2 tv = s_e8p[v & 255u];
+            const uint32_t sg = v >> 8;
+            const uint32_t mw[2] = {tv.x, tv.y};
+            __half h[8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float mag = static_cast<float>((mw[k >> 2] >> (8 * (k & 3))) & 0xFFu);
+                h[k] = f2h_cl((((sg >> k) & 1u) ? -mag : mag) * eff);
+            }
+            *reinterpret_cast<uint4*>(&sT[r][lane * 8]) = *reinterpret_cast<const uint4*>(h);
+        }
+    }
+    __syncthreads();
+    const int rl = (tid & 3) * 8;
+    const int kl = tid >> 2;
+    __half* dst_b = out + static_cast<size_t>(b) * K * N + r0 + rl;
+    #pragma unroll
+    for (int kg = 0; kg < 4; ++kg) {
+        const int k = kg * 64 + kl;
+        __half o[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) o[j] = sT[rl + j][k];
+        *reinterpret_cast<uint4*>(dst_b + static_cast<size_t>(sbi * 256 + k) * N) = *reinterpret_cast<const uint4*>(o);
+    }
+#endif
+}
+
+// Warp-level gather + optional FWHT-128 for .strata W1_K=768 (6 chunks of 128 -> warps 0..5).
+__global__ void __launch_bounds__(256) k_gather_latent_f16_strata(
+    const ExpDesc* __restrict__ tab, const __nv_bfloat16* __restrict__ z, int K10,
+    const int* __restrict__ order, const int* __restrict__ e_off, const int* __restrict__ e_cnt,
+    const int* __restrict__ e_list, int b0, int nb, int s_off, int M_use, __half* __restrict__ A_f16) {
+    const int b = blockIdx.z;
+    const int q = blockIdx.y;
+    if (b >= nb) return;
+    const int e = e_list[b0 + b];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp >= 6) return;
+    const int rem = e_cnt[e] - s_off;
+    const int cnt = rem > 0 ? min(rem, M_use) : 0;
+    __half* dst = A_f16 + (static_cast<size_t>(b) * M_use + q) * W1_K + warp * 128 + lane * 4;
+    if (q >= cnt) {
+        *reinterpret_cast<uint2*>(dst) = make_uint2(0u, 0u);
+        return;
+    }
+    const int tok = order[e_off[e] + s_off + q] / K10;
+    const uint2 u = *reinterpret_cast<const uint2*>(z + static_cast<size_t>(tok) * W1_K + warp * 128 + lane * 4);
+    const __nv_bfloat16* bp = reinterpret_cast<const __nv_bfloat16*>(&u);
+    float v[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) v[k] = __bfloat162float(bp[k]);
+    if (tab[e].flags & 1u) warp_fwht128(v, lane);
+    __half hp[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) hp[k] = f2h_cl(v[k]);
+    *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<uint2*>(hp);
+}
+
+// Warp-level clamped ReLU^2 + optional FWHT-128 for .strata W1_N=4096 (32 chunks of 128 -> grid.x=4 x 8 warps).
+__global__ void __launch_bounds__(256) k_act_relu2_f16_inplace_strata(
+    const ExpDesc* __restrict__ tab, const int* __restrict__ e_cnt, const int* __restrict__ e_list,
+    int b0, int nb, int s_off, int M_use, float clamp_scale, __half* __restrict__ H_f16) {
+    const int b = blockIdx.z;
+    const int q = blockIdx.y;
+    if (b >= nb) return;
+    const int e = e_list[b0 + b];
+    const int rem = e_cnt[e] - s_off;
+    const int cnt = rem > 0 ? min(rem, M_use) : 0;
+    if (q >= cnt) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int ch = blockIdx.x * 8 + warp;
+    __half* p = H_f16 + (static_cast<size_t>(b) * M_use + q) * W1_N + ch * 128 + lane * 4;
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    const __half* h = reinterpret_cast<const __half*>(&u);
+    float v[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float x = __half2float(h[k]);
+        const float c = clamp_scale * tanhf(x / clamp_scale);
+        const float r = c > 0.0f ? c : 0.0f;
+        v[k] = r * r;
+    }
+    if (tab[e].flags & 2u) warp_fwht128(v, lane);
+    __half o[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) o[k] = f2h_cl(v[k]);
+    *reinterpret_cast<uint2*>(p) = *reinterpret_cast<uint2*>(o);
+}
+
 inline bool run_moe_f16_cross_chunk(
     void* cublas_handle, __half* scr, size_t cap_h,
     const ExpDesc* tab, int c1, int c2,
     const int* h_es, int n_es,
     const __nv_bfloat16* z_all, const int* ids_all, const float* wts_all,
-    int M_tot, int K10, float clamp_scale, float* z_acc_all, cudaStream_t st) {
+    int M_tot, int K10, float clamp_scale, float* z_acc_all, cudaStream_t st,
+    bool is_strata = false, const uint8_t* e8p = nullptr) {
     if (n_es <= 0) return true;
     const size_t w_need = (size_t)B_BATCH * W1_N * W1_K;
     const size_t a_need_max = (size_t)B_BATCH * M_CAP * W1_K;
     const size_t h_need_max = (size_t)B_BATCH * M_CAP * W1_N;
     if (!cublas_handle || !scr || w_need + a_need_max + h_need_max > cap_h) return false;
-    if ((c1 != DC_GGUF_MXFP4 && c1 != DC_IQ3_XXS && c1 != DC_IQ3_S) ||
-        (c2 != DC_Q2_K && c2 != DC_IQ3_XXS && c2 != DC_IQ1_M && c2 != DC_IQ2_XXS && c2 != DC_IQ2_XS)) {
+    if (is_strata) {
+        if (!e8p) return false;
+    } else if ((c1 != DC_GGUF_MXFP4 && c1 != DC_IQ3_XXS && c1 != DC_IQ3_S) ||
+               (c2 != DC_Q2_K && c2 != DC_IQ3_XXS && c2 != DC_IQ1_M && c2 != DC_IQ2_XXS && c2 != DC_IQ2_XS)) {
         return false;
     }
     const int np = M_tot * K10;
@@ -469,10 +632,19 @@ inline bool run_moe_f16_cross_chunk(
                 if (s_off > 0) ++p_slices_ovf;
                 (void)cudaEventRecord(pe[1], st);
             }
-            if (!switch_w1T(c1, tab, gs.e_list, b0, nb, W_f16, st)) return false;
+            if (is_strata) {
+                k_dec_wT_f16_batch_strata<W1_N, W1_K, false><<<dim3(W1_N / 32, W1_K / 256, nb), 256, 0, st>>>(tab, gs.e_list, b0, nb, e8p, W_f16);
+            } else {
+                if (!switch_w1T(c1, tab, gs.e_list, b0, nb, W_f16, st)) return false;
+            }
             if (prof) (void)cudaEventRecord(pe[2], st);
-            k_gather_latent_f16<<<dim3((W1_K / 4 + 255) / 256, M_use, nb), 256, 0, st>>>(
-                z_all, K10, gs.order, gs.e_off, gs.e_cnt, gs.e_list, b0, nb, s_off, M_use, A_f16);
+            if (is_strata) {
+                k_gather_latent_f16_strata<<<dim3(1, M_use, nb), 256, 0, st>>>(
+                    tab, z_all, K10, gs.order, gs.e_off, gs.e_cnt, gs.e_list, b0, nb, s_off, M_use, A_f16);
+            } else {
+                k_gather_latent_f16<<<dim3((W1_K / 4 + 255) / 256, M_use, nb), 256, 0, st>>>(
+                    z_all, K10, gs.order, gs.e_off, gs.e_cnt, gs.e_list, b0, nb, s_off, M_use, A_f16);
+            }
             if (prof) (void)cudaEventRecord(pe[3], st);
             cublasGemmStridedBatchedEx(cb, CUBLAS_OP_N, CUBLAS_OP_N, W1_N, M_use, W1_K, &alpha,
                 W_f16, CUDA_R_16F, W1_N, (long long)W1_N * W1_K,
@@ -480,10 +652,19 @@ inline bool run_moe_f16_cross_chunk(
                 &beta, H_f16, CUDA_R_16F, W1_N, (long long)M_use * W1_N,
                 nb, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             if (prof) (void)cudaEventRecord(pe[4], st);
-            k_act_relu2_f16_inplace<<<dim3((W1_N / 4 + 255) / 256, M_use, nb), 256, 0, st>>>(
-                gs.e_cnt, gs.e_list, b0, nb, s_off, M_use, clamp_scale, H_f16);
+            if (is_strata) {
+                k_act_relu2_f16_inplace_strata<<<dim3(4, M_use, nb), 256, 0, st>>>(
+                    tab, gs.e_cnt, gs.e_list, b0, nb, s_off, M_use, clamp_scale, H_f16);
+            } else {
+                k_act_relu2_f16_inplace<<<dim3((W1_N / 4 + 255) / 256, M_use, nb), 256, 0, st>>>(
+                    gs.e_cnt, gs.e_list, b0, nb, s_off, M_use, clamp_scale, H_f16);
+            }
             if (prof) (void)cudaEventRecord(pe[5], st);
-            if (!switch_w2T(c2, tab, gs.e_list, b0, nb, W_f16, st)) return false;
+            if (is_strata) {
+                k_dec_wT_f16_batch_strata<W2_N, W2_K, true><<<dim3(W2_N / 32, W2_K / 256, nb), 256, 0, st>>>(tab, gs.e_list, b0, nb, e8p, W_f16);
+            } else {
+                if (!switch_w2T(c2, tab, gs.e_list, b0, nb, W_f16, st)) return false;
+            }
             if (prof) (void)cudaEventRecord(pe[6], st);
             cublasGemmStridedBatchedEx(cb, CUBLAS_OP_N, CUBLAS_OP_N, W2_N, M_use, W2_K, &alpha,
                 W_f16, CUDA_R_16F, W2_N, (long long)W2_N * W2_K,

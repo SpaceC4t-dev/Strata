@@ -685,3 +685,42 @@ Stacked flags: `NCX_HIP_BF16_M1_FAST=1 NCX_HIP_BF16_M1_RW=4 NCX_HIP_M1_K12K=1 NC
   - Prompt `1` (`8200p → 256g`): **`256/256` exact match** (`13.5 → 30.3 tok/s`; note `OFF` ran before `ON`, so OS page-cache warmth on the `8200p` run was not controlled across repeats).
 - Not run: CUDA/SYCL builds (all new kernels/cache/mmap code guarded by `#if defined(STRATA_USE_HIP)` / `defined(__linux__)`).
 - Deployed to `build-nemochonk-gsq/strata-nemochonk` and enabled in `start.sh` and `start-lan.sh`.
+
+## `Compact.strata` Zero-NVMe Decode, Real-Text `DMTP-5`, and RDNA2 FP16 MoE Prefill (RX 6800, `128K` ctx)
+
+With `NCX_PAGEABLE_RAM_GIB=10` and `NCX_DROP_MAP_RSS=1`, all `30.72 GiB` of
+`NemoChonk-Nano-95B-A7B-Compact.strata` experts fit in VRAM + RAM (`ssd=0`,
+`VmRSS=25.11–25.20 GiB`, `~6 GiB` free):
+
+### Decode & Real-Text `DMTP-5` `spec2` (`128K` ctx, `247e1f1c7`)
+- Plain `512p → 256g`:
+  - `base (pg=6)`: `32.94 t/s` (`ssd=7859`, `21.69 GiB` RSS)
+  - `+new flags (pg=6)`: `34.45 t/s` (`ssd=7859`, `21.69 GiB` RSS)
+  - `+new flags (pg=8)`: `36.56 t/s` (`ssd=954`, `23.22 GiB` RSS)
+  - `fp32 (pg=9)`: **`48.81 t/s`** (`hit=0.6195`, **`ssd=0`**, `24.12 GiB` RSS)
+  - `fp32 (pg=10, max_pin=4)`: **`51.72 t/s`** (`hit=0.7594`, **`ssd=0`**, `25.11 GiB` RSS)
+  - `int8 (pg=10, max_pin=4)`: **`53.53 t/s`** (`hit=0.7615`, **`ssd=0`**, `25.12 GiB` RSS)
+  - GPU-only (`cpu=0, pg=10`): `40.83 t/s` (`hit=0.7326`, `ssd=0`)
+- Real-text `DMTP-5` `spec2` (`explain_quicksort`, `rust_cli`, `prose_history`, `pg=10`, `ssd=0`):
+  - `fp32`: **`47.1 → 52.9 t/s` (`×1.12`, `tau=1.51`)** — `explain_quicksort` `47.1 → 53.3 t/s`, `rust_cli` `47.0 → 53.6 t/s`, `prose_history` `47.8 → 47.4 t/s` (`T1=20.25, T2=28.33, T3=36.22, T4=45.19 ms`). *(Note: `NCX_SPEC_CPU=1` default diverged on 2/3 prompts; `NCX_SPEC_CPU=0` enforces GPU-only bit-identity, unmeasured.)*
+  - `int8`: `49.4 → 47.9 t/s` (`×0.97`, `tau=1.06`; `plain-cycles 672/722`).
+
+### RDNA2 Batched FP16 MoE Prefill for `.strata` (`ncx_moe_f16_r2.cuh`, `NCX_R2_MOE_F16=1`)
+Added `k_dec_wT_f16_batch_strata` (`DC_MX`, `DC_S3`, `DC_E8P` with per-expert
+mixed codec dispatch and `s_e8p[256]` shared LUT), plus warp-level `FWHT-128`
+fused directly into `k_gather_latent_f16_strata` and
+`k_act_relu2_f16_inplace_strata`. Enabled for `.strata` packs in
+`prefill_super()` when all experts in the layer use `{C_MXFP4, C_S3_K, C_S2_E8P}`.
+
+| `Compact.strata` `16K` Prefill (`128K` ctx, `pg=10`, `ssd=0`) | Wall | Speed | `restore` |
+|---|---:|---:|---:|
+| Default (no R2 flags) | `33.46 s` | `489.6 t/s` | `1,793 ms` |
+| `+r2_f16+wy+dsa` (grouped `sdot4`) | `25.92 s` | `632.0 t/s` | `1,451 ms` |
+| **`+ NCX_R2_MOE_F16=1` (batched FP16)** | **`15.43 s`** | **`1,061.9 t/s`** | `1,298 ms` |
+
+- **`+68.0%`** vs grouped `sdot4`, **`+116.9%`** vs default (`~1,160 t/s` pre-restore).
+- `[moef16-sub]` (`140` calls, `1,612` batches, `eff=75.1%`, `ovf=85`): `grp=23.8`, `w1d=133.0`, `gat=49.6`, `w1g=1554.5`, `act=129.1`, `w2d=129.7`, `w2g=1621.1`, `sct=90.2` (`sum=3,731.1 ms`).
+- Greedy parity (`gen`, prompt `1`, `8200p → 64g`, `NCX_R2_MOE_F16=0` vs `1`): **`64/64` exact match** (`prefill 12.866s → 8.049s`, `decode 38.5 → 38.5 t/s`).
+- Not run: CUDA/SYCL builds (all new code guarded by `#if defined(STRATA_USE_HIP)`).
+- Note: `NCX_PROF=1` still slices `16K` into `4×4K` chunks instead of `prefill_super()`, so it falls back to `sdot4` (`632.8 t/s`).
+- Deployed to `build-nemochonk-gsq/strata-nemochonk` with `start-compact.sh` / `strata-compact.json`.

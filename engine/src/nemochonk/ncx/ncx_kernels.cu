@@ -747,10 +747,11 @@ bool launch_moe_f16_r2(void* cublas_handle, __half* f16_scratch, size_t f16_cap_
                        const ExpDesc* tab, int c1, int c2,
                        const int* h_es, int n_es,
                        const __nv_bfloat16* z_all, const int* ids_all, const float* wts_all,
-                       int M_tot, int K10, float clamp_scale, float* z_acc_all, cudaStream_t st) {
+                       int M_tot, int K10, float clamp_scale, float* z_acc_all, cudaStream_t st,
+                       bool is_strata, const uint8_t* e8p) {
     return r2moef16::run_moe_f16_cross_chunk(cublas_handle, f16_scratch, f16_cap_halfs,
                                              tab, c1, c2, h_es, n_es, z_all, ids_all, wts_all,
-                                             M_tot, K10, clamp_scale, z_acc_all, st);
+                                             M_tot, K10, clamp_scale, z_acc_all, st, is_strata, e8p);
 }
 int hip_r4_code_for_iq(int code) { return hipiq::r4_code_for_iq(code); }
 int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st) {

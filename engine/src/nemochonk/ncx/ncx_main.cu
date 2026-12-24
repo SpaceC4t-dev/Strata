@@ -4008,13 +4008,23 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
             return v && std::atoi(v) != 0;
         }();
         int dm_c1 = 0, dm_c2 = 0;
+        bool strata_mf16_ok = false;
         if (pack.is_gguf) {
             const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
             dm_c1 = dm.c1; dm_c2 = dm.c2;
             ncx::set_gguf_iq_layer_codes(dm_c1, dm_c2);
+        } else if (r2_moe_f16 && d_e8p != nullptr) {
+            strata_mf16_ok = true;
+            const size_t bg = (size_t)l.moe_slot * NEXP;
+            for (int ei = 0; ei < NEXP; ++ei) {
+                const auto& dm = h_tab_meta[bg + (size_t)ei];
+                const bool ok1 = (dm.c1 == ncx::C_MXFP4 || dm.c1 == ncx::C_S3_K || dm.c1 == ncx::C_S2_E8P);
+                const bool ok2 = (dm.c2 == ncx::C_MXFP4 || dm.c2 == ncx::C_S3_K || dm.c2 == ncx::C_S2_E8P);
+                if (!ok1 || !ok2) { strata_mf16_ok = false; break; }
+            }
         }
         size_t mf16_cap = 0;
-        __half* mf16_scr = (r2_moe_f16 && pack.is_gguf) ? nc_r2_f16_get_scratch(&mf16_cap) : nullptr;
+        __half* mf16_scr = (r2_moe_f16 && (pack.is_gguf || strata_mf16_ok)) ? nc_r2_f16_get_scratch(&mf16_cap) : nullptr;
         const bool use_mf16 = (mf16_scr != nullptr);
 #else
         const bool use_mf16 = false;
@@ -4028,7 +4038,8 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
             const auto& res_e = pp_res_es[(size_t)l.moe_slot];
             res_done_mf16 = ncx::launch_moe_f16_r2(cb, mf16_scr, mf16_cap, d_tab_res, dm_c1, dm_c2,
                                                    res_e.data(), (int)res_e.size(),
-                                                   d_lm_latent, d_lm_ids, d_lm_wts, M_tot, TOPK, CLAMP, d_lm_zacc, st);
+                                                   d_lm_latent, d_lm_ids, d_lm_wts, M_tot, TOPK, CLAMP, d_lm_zacc, st,
+                                                   !pack.is_gguf, d_e8p);
         }
 #endif
         if (!res_done_mf16) {
@@ -4068,7 +4079,8 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
                 for (int g : grp.gs) local_es.push_back(g % NEXP);
                 stg_done_mf16 = ncx::launch_moe_f16_r2(cb, mf16_scr, mf16_cap, d_tab_g, dm_c1, dm_c2,
                                                        local_es.data(), (int)local_es.size(),
-                                                       d_lm_latent, d_lm_ids, d_lm_wts, M_tot, TOPK, CLAMP, d_lm_zacc, st);
+                                                       d_lm_latent, d_lm_ids, d_lm_wts, M_tot, TOPK, CLAMP, d_lm_zacc, st,
+                                                       !pack.is_gguf, d_e8p);
             }
             if (!stg_done_mf16) ncx::set_gguf_iq_max_exp((int)pp_stg_groups[(size_t)gi].gs.size());
 #endif
