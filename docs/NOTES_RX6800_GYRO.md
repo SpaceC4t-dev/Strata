@@ -339,7 +339,59 @@ With DFlash2 + `k8v4` + `--kv-resident 20480` + `--vram-reserve-mib 600`, **`9,7
 
 ---
 
-## 11. Verification Status
+## 11. Decode Breakthrough (`--resident-experts` + `STRATA_ADAPT_MID=1`) & `dense_i8.cu` Tuning (`2026-12-24`)
+
+Measured on the same RX 6800 16 GB (`gfx1030`) + Ryzen 7 3700X + `31.2 GiB` RAM host (`build-fn/strata`, `gyro-s-v3-128k.json`).
+
+### Root Cause Found via `STRATA_DECODE_TIMING=1 STRATA_VERIFY_PROFILE=1`
+
+With `--mmap-experts`, the `14.48 GiB` uncached experts lived in **unpinned** OS page cache, so `FileExpertSource::pcie_layer()` returned `false` (`expert_source.cpp`). Every decode workload printed **`PCIe 0.00`** despite the engine probing `28.2 GB/s` and selecting `pcie_frac 0.80`:
+
+- `p3_2k6` (`64.58 ms/win`): CPU experts `3.90/layer`, `PCIe 0.00`, `CPU 23.33 ms`, `waitCPU 32.22 ms`, `jobs 8.01 ms`, `adapt join 3.44 ms`.
+- `p4_16k` (`59.95 ms/win`): CPU experts `3.74/layer`, `PCIe 0.00`, `CPU 23.59 ms`, `waitCPU 18.19 ms`, `adapt join 3.37 ms`.
+- `p1_warm` (`70.56 ms/win`): CPU experts `5.90/layer`, `PCIe 0.00`, **`CPU 33.80 ms` / `waitCPU 28.53 ms`**, `VRAM hits 6.78 ms`, `plan+bell 4.07 ms`, `adapt join 3.46 ms`, `jobs 2.33 ms`.
+
+### Changes Kept
+
+1. **`--resident-experts` in `gyro-s-v3-128k.json`:** Pins the `22.47 GiB` cache complement (all `14,813` uncached experts plus all `8,171` lendable prefill slots) in RAM. Enables `pcie_layer()` so misses split across PCIe 4.0 x16 (`28.2 GB/s`) and CPU (`8.1 GB/s`), eliminates file blob reads during decode/prefill restoration, and cuts `adapt join` (`3.46 -> 0.00 ms/win`) and `jobs` (`2.33 -> 0.04 ms/win`). Trade-off: `~45–71 s` one-time server startup and tight RAM headroom (`22.47 GiB` + `1.20 GiB` pinned KV on `31.2 GiB` host).
+2. **`STRATA_ADAPT_MID=1` in `gyro-s-v3-128k.json`:** Enables the mid-coverage (`15%–65%`; `39.7%` here) adaptive curve (`every 4 -> 2`, `swaps 96 -> 192`, `decay 0.70 -> 0.92`, default on CUDA, off on HIP). Raised `p1_warm` hit rate from `92.2% -> 95.2%` (`PCIe 4.59 -> 3.20/layer`, `CPU 1.58 -> 1.16/layer`).
+3. **`engine/src/prefill/dense_i8.cu`:**
+   - Added `quant_rows_v3_64` + `launch_quant_v3_64` (wave32 DPP H64 for `K=320`, 0 LDS, 0 barriers; standalone microbench `14.2 -> 1.5 ms`, `9.2x`).
+   - Replaced `__shfl_xor` in `quant_rows_v3`'s `m`-reduction with `qv3_xor<o>` (DPP/`permlanex16`).
+   - Added `float4` coalesced stores in `i8_gemm_f16o` `MODE == 1` (`F32O`) and `__ldg` hints on `um.R`, `um.rs`, `um.w` in `MODE == 2` (`hc_up` epilogue).
+   - Improved clean `--mmap-experts` baseline (`di8_opt_c`) to `p3_2k6 723.2 / 44.5`, `p4_16k 1,371.8 / 42.9`, `p1_warm 130.6 / 43.4`, `n32k 1,403.5 / 53.8`.
+
+### Measured Results (`gyro-s-v3-128k`, `p4_16k` = `14,743` tok, `n32k` = `29,461` tok)
+
+| Run | `p3_2k6` PP / TG | `p4_16k` PP / TG | `p1_warm` PP / TG | `p1_warm` hit / `ms/win` | `n32k` PP / TG & notes |
+| --- | --- | --- | --- | --- | --- |
+| `dec_prof_base` (`--mmap-experts`) | `200.8 / 38.4` (`6.3s` KFD) | `1,351.7 / 40.4` (`122ms` KFD) | `123.3 / 40.3` (`0ms` KFD) | `76.9%` / `70.56` | `PCIe 0.00` |
+| `di8_opt_c` (prior clean best, `--mmap`) | `723.2 / 44.5` (`0ms` KFD) | `1,371.8 / 42.9` (`0ms` KFD) | `130.6 / 43.4` | — | `1,403.5 / 53.8` (`140ms` KFD) |
+| `res_exp` (`--resident-experts`) | `836.6 / 51.6` (`658ms` KFD) | `1,506.8 / 33.8` (`767ms` KFD in TG) | `214.7 / 58.2` (`0ms` KFD) | `92.2%` / `52.97` | `PCIe 4.59`, `0` file reads |
+| `res_mid` (`+ STRATA_ADAPT_MID=1`) | `624.0 / 51.0` (`2.1s` KFD) | `1,236.7 / 54.1` (KFD on PP) | `217.8 / 63.3` (`0ms` KFD) | `95.2%` / `48.15` | `PCIe 3.20`, `CPU 8.21 ms` |
+| `mid_fetch2` (`ADAPT_OVERLAP=0`, `FETCH=2`) | `169.6 / 50.7` (`16.7s` KFD) | `755.7 / 51.4` (`9.7s` KFD) | `216.4 / 59.9` (`0ms` KFD) | `95.1%` / `50.85` | `FETCH` disabled in resident mode |
+| `mid_pf65` (`--pcie-frac 0.65`) | `947.1 / 39.1` (`1.3s` KFD) | `1,502.5 / 26.5` (`1.4s` KFD) | `208.2 / 63.4` (`0ms` KFD) | `92.2%` / `47.48` | Higher `CPU` (`12.36` vs `7.89 ms`) |
+| `mid_spec7_r850` (`spec=7`, `conf=0.50`, `res=850`) | `588.8 / 50.9` (`2.1s` KFD) | `1,509.0 / 31.7` (`957ms` KFD) | `218.1 / 62.4` (`0ms` KFD) | `95.2%` / `50.06` | `9,513` slots (`-250`), KFD unchanged |
+| **`final_res_mid_32k` (kept)** | **`806.8 / 52.7`** (`626ms` KFD) | **`1,500.1 / 53.7`** (`0ms` KFD) | **`197.0 / 63.2`** (`0ms` KFD) | **`95.2%` / `48.20`** | **`1,471.8 / 58.9`** (`406ms` KFD, `KRYPTON-4729` & `NEBULA-9184` OK) |
+
+*GPU timeline (`STRATA_VERIFY_PROFILE=1`, `mid_fetch2.log`, `p1_warm`, `44.87 ms/win`):* `VRAM hits` `7.26 ms` (`5.48` GDN + `1.78` QSA) + `PCIe grp` `1.89 ms` = **`9.15 ms` (`20.4%`)**, `waitB` (PCIe DMA) `6.42 ms`, `plan+bell` (incl. `hc-read1` + router) `4.12 ms`, `q8+qkv/q-idx` `3.80 ms`, `draft` `3.62 ms`, `hc-read0` `2.84 ms`, `waitCPU` `2.74 ms`, `shared+quant` `2.49 ms`, `z` `2.45 ms`, `out-proj` `2.38 ms`, `head` `1.96 ms`.
+
+### Tested and Reverted / Ruled Out
+
+- **`TQK6` dead-4th-load skip (`iq_kernels.cu`, reverted):** `tq_pascal_bench --bench` stayed flat at `30.4 us (140 GB/s)` (`grouped TQK6/TQK7 m=1 105.5 us`), confirming `TQK6` is compute/LDS-bound on `gfx1030`.
+- **`s_lut32` (`8 KB uint32_t` LDS codebook in `iq_kernels.cu`, reverted):** parity passed (`0 failures`, identical checksums), but `grouped TQK6/TQK7` regressed for `m >= 2` (`m=1: 105.5 -> 104.9 us`, `m=2: 109.0 -> 109.8`, `m=3: 118.2 -> 118.6`, `m=4: 127.4 -> 128.0`, `m=8: 217.5 -> 219.9 us`).
+- **`STRATA_TQ_ROWCH` sweep (`1..32`, `STRATA_TQ_SUB8=1`):** default `4` is optimal (`1: 112.2`, `2: 108.5`, **`4: 105.5`**, `8: 107.4`, `16: 107.0`, `32: 114.2 us`). `STRATA_TQ_SUB8=0` regressed massively (`m=1: 132.1`, `m=4: 181.0`, `m=8: 324.5 us`).
+- **`STRATA_ADAPT_FETCH=2`:** disabled by engine under both `STRATA_ADAPT_OVERLAP=1` and `--resident-experts` (`the resident RAM mode`).
+- **`STRATA_ADAPT_OVERLAP=0`:** slower (`p1_warm` `59.9` vs `63.2–63.6 t/s`, `adapt wait` `2.21` vs `0.13 ms/win`).
+- **`--pcie-frac` sweep on `--mmap-experts`:** `pf_000` (`42.7` / `43.2`), `pf_050` (`41.8` / `38.1`), `pf_090` (`42.9` / `43.7`), `pf_100` (`50.0` on 64 tok / `40.8`); on `--resident-experts` + `STRATA_ADAPT_MID=1`, `mid_pf65` tied on `p1_warm` (`63.4`) with higher CPU time (`12.36 ms` vs `7.89 ms`); `mid_pf90` timed out at 120 s health wait during complement pinning.
+- **CPU AVX2 `8 KiB` L1D LUT vs `256 KiB` `g_table` (Zen 2 standalone bench):** `256 KiB` won (`647.8 us` vs `1,019.5 us`, `0.64x`).
+- **`norm_w32_f4` (standalone bench, not applied):** `72.5 -> 70.9 ms` (`449 -> 459 GB/s`, negligible).
+
+---
+
+## 12. Verification Status
+
+- **2026-12-24 (`--resident-experts` + `ADAPT_MID=1` + `dense_i8.cu`):** `final_res_mid_32k` (`p3_2k6`, `p4_16k` `KRYPTON-4729`, `p1_warm`, `n32k` `NEBULA-9184`, all `ok=True`), `tq_pascal_bench --bench` (`0 failures`), `native_grouped_parity` (`0 failures`), `strata` rebuilt cleanly after reverting `iq_kernels.cu`, `gyro-s-v3-128k.json` validated. Not run: dedicated `dense_i8.cu` (`STRATA_DENSE_I8_CHECK` / `QV2=2`) parity check, `STRATA_ORACLE_GGML_DIR` parity, and Flash-Next MTP vs DFlash2 A/B (no Flash-Next MTP pack downloaded yet).
 
 - **2026-12-24 (`Gyro-S v3` follow-up):** `native_grouped_parity` (`STRATA_TQ_SUB8=1`: `0 failures`), `qsa_pattn_parity` (`468 cases, 0 differ -> PASS`), `native_i8_parity` (`STRATA_EXPERT_I8_TQ=1`, both `GG=0` and `GG=1`: `all ok`, identical RMS `2.207e-03–2.622e-03` on `TQK6/TQK7`), `tq_pascal_bench --bench` (`0 failures`), `bench_gyro.py` (`KRYPTON-4729`, `NEBULA-9184` OK). Not run: `STRATA_ORACLE_GGML_DIR` parity (not present locally) and Flash-Next MTP vs DFlash2 A/B (no Flash-Next MTP pack downloaded yet; only Qwen4's `mtp-rt-blk40` is on disk).
 - **2026-12-18 (`Gyro-S` / `Gyro-M`):**
@@ -356,7 +408,7 @@ With DFlash2 + `k8v4` + `--kv-resident 20480` + `--vram-reserve-mib 600`, **`9,7
 
 ---
 
-## 12. What's Next
+## 13. What's Next
 
 1. **Remaining Gyro-S v3 prefill targets (`11,501 ms` GPU + `~1,589 ms` untimed gap at 18K):**
    - Profile the `~1,589 ms` gap between `prompt_ms` (`13,090 ms`) and timed GPU prefill (`11,501 ms`).
