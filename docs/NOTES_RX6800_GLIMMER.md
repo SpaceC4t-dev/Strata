@@ -194,6 +194,19 @@ one 512-token run per build took 1.2854 and 1.2291 seconds respectively.
 The 32 greedy IDs matched for each prompt length. The standalone GPU
 test also matched all four formats against the two-pass kernel.
 
+### G128 shared-memory layout
+
+The [experimental kernel and test](https://github.com/SpaceC4t-dev/Strata/blob/0d94f84/docs/GLIMMER_RX6800_PREFILL.md)
+add `GLIMMER_RDNA2_SWIZZLE=1` to the fast profile. On the same RX 6800
+with the same FP16 cache and fusion enabled, it processed 1,733 tokens
+at 479 tok/s, 2,048 at 483 tok/s and 4,096 at 440 tok/s.
+
+In the [raw output](benchmarks/rx6800-glimmer-swizzle.txt), `fuse` is the
+previous fast build, `x64` tests aligned tiles and `partial` is the final
+build. At 2,048 tokens two baseline runs averaged 4.47365 s and two
+aligned runs averaged 4.2425 s. The final build ran once per length.
+All 32 generated IDs matched at each length.
+
 ## 7. Not Tested / Limitations
 
 - **Full 128K-filled KV cache** was not benchmarked; 128K runs measured configuration/allocation and prompts up to `2,048` tokens.
