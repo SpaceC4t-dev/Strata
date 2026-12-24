@@ -50,3 +50,36 @@ hipcc -std=c++20 -O3 -Wno-unused-value --offload-arch=gfx1030 \
   engine/src/glimmer/tests/glimmer_rp128_test.cu -o /tmp/glimmer-rp128-test -lamdhip64
 /tmp/glimmer-rp128-test
 ```
+
+## Optional G128 shared-memory layout
+
+Add `GLIMMER_RDNA2_SWIZZLE=1` to the previous fast settings, including
+fusion. This uses 128 by 64 output tiles with 256 threads. An XOR on the
+shared-memory row spreads stores across banks. Vector loads reverse the
+permutation. At the edges the kernel duplicates the last valid input row
+and guards output writes. Chunks below 128 tokens retain the old kernel.
+The switch defaults to off and affects only G128.
+
+RX 6800, FP16 KV, 65,536 context, 2,048-token chunks, profiling off.
+Use the command above with IDs from 1000 through 999 plus the prompt length.
+
+| Prompt tokens | Previous fast seconds | New seconds | New tokens/s |
+| ---: | ---: | ---: | ---: |
+| 1,733 | 3.9194 | 3.6215 | 479 |
+| 2,048 | 4.47365 | 4.2379 | 483 |
+| 4,096 | 9.7610 | 9.3167 | 440 |
+
+At 2,048 tokens the aligned-only prototype took 4.2376 and 4.2474 s,
+between two baseline runs at 4.4661 and 4.4812 s. The table uses the
+baseline mean and one final run with partial tiles supported. Other lengths
+have one sample per build. All 32 greedy IDs matched the previous fast
+build for each length. This comparison does not test G128 quality.
+
+Run the standalone test on gfx1030 to compare full and partial tiles against
+the guarded G128 kernel, including output padding.
+
+```bash
+hipcc -std=c++20 -O3 -Wno-unused-value --offload-arch=gfx1030 \
+  engine/src/glimmer/tests/glimmer_swizzle_test.cu -o /tmp/glimmer-swizzle-test -lamdhip64
+/tmp/glimmer-swizzle-test
+```

@@ -687,7 +687,7 @@ k_deq_i8p16_q2_0(const uint8_t* __restrict__ src, int8_t* __restrict__ wq, __hal
 
 // Fast BK=64 / BK=128 sdot4 GEMM for arbitrary group scale G in {16, 32, 64, 128}.
 // Wait: for G=16/32 uses existing exact p16 layout; for G=64/128 uses pG layout (1 half scale per G elems).
-template <int BM, int BN, int TM, int TN, int NTHREADS, int BK, int K_GROUP, bool Full = false>
+template <int BM, int BN, int TM, int TN, int NTHREADS, int BK, int K_GROUP, bool Full = false, bool Swizzle = false>
 __global__ void __launch_bounds__(NTHREADS)
 k_rdna2_gemm_i8_pg_sdot4(const int8_t* __restrict__ Xq,
                          const float* __restrict__ Dx,
@@ -696,6 +696,9 @@ k_rdna2_gemm_i8_pg_sdot4(const int8_t* __restrict__ Xq,
                          float* __restrict__ C,
                          int M, int N, int K, int ldc, float alpha) {
     static_assert((BM / TM) * (BN / TN) == NTHREADS, "Thread count mismatch");
+    // Eight lanes write one 128-byte row. Spread the eight int4 stores
+    // over distinct LDS banks, then undo the permutation on vector reads.
+    static_assert(!Swizzle || (BK == 128 && BM % 32 == 0 && BN % 32 == 0));
     constexpr int TX = BN / TN;
     constexpr int BK_I32 = BK / 4;
     constexpr int I4_ROW = BK / 16;
@@ -728,11 +731,11 @@ k_rdna2_gemm_i8_pg_sdot4(const int8_t* __restrict__ Xq,
         const int k0 = kb * BK_I32;
         // A complete tile has one scale per row. Use consecutive lanes
         // instead of one active lane per eight weight loads.
-        if constexpr (Full) {
+        if constexpr (Full || Swizzle) {
             static_assert(NQ == 1 && NTHREADS >= BM && NTHREADS >= BN);
-            if (tid < BM) sDx[0][tid] = __ldg(Dx + static_cast<size_t>(bm + tid) * nb_g + kb);
+            if (tid < BM) sDx[0][tid] = __ldg(Dx + static_cast<size_t>(Full ? bm + tid : min(bm + tid, M - 1)) * nb_g + kb);
             if (tid < BN) {
-                const size_t offset = static_cast<size_t>(bn + tid) * (K >> 4) + kb * (K_GROUP / 16);
+                const size_t offset = static_cast<size_t>(Full ? bn + tid : min(bn + tid, N - 1)) * (K >> 4) + kb * (K_GROUP / 16);
                 sDb[0][tid] = __half2float(__ldg(Ws + offset));
             }
         }
@@ -740,23 +743,25 @@ k_rdna2_gemm_i8_pg_sdot4(const int8_t* __restrict__ Xq,
         for (int idx = tid; idx < BM * I4_ROW; idx += NTHREADS) {
             const int r = idx / I4_ROW;
             const int kh = idx - r * I4_ROW;
-            const int gm = bm + r;
+            const int row = Swizzle ? r ^ (kh * 4) : r;
+            const int gm = Swizzle && !Full ? min(bm + r, M - 1) : bm + r;
             int4 v = {0, 0, 0, 0};
-            if (Full || gm < M) v = __ldg(reinterpret_cast<const int4*>(Xq32 + static_cast<size_t>(gm) * K_i32 + k0 + kh * 4));
-            sA[kh * 4 + 0][r] = v.x; sA[kh * 4 + 1][r] = v.y;
-            sA[kh * 4 + 2][r] = v.z; sA[kh * 4 + 3][r] = v.w;
-            if (!Full && kh < NQ) sDx[kh][r] = (gm < M) ? __ldg(Dx + static_cast<size_t>(gm) * nb_g + kb * NQ + kh) : 0.0f;
+            if (Swizzle || Full || gm < M) v = __ldg(reinterpret_cast<const int4*>(Xq32 + static_cast<size_t>(gm) * K_i32 + k0 + kh * 4));
+            sA[kh * 4 + 0][row] = v.x; sA[kh * 4 + 1][row] = v.y;
+            sA[kh * 4 + 2][row] = v.z; sA[kh * 4 + 3][row] = v.w;
+            if (!Full && !Swizzle && kh < NQ) sDx[kh][r] = (gm < M) ? __ldg(Dx + static_cast<size_t>(gm) * nb_g + kb * NQ + kh) : 0.0f;
         }
         #pragma unroll
         for (int idx = tid; idx < BN * I4_ROW; idx += NTHREADS) {
             const int r = idx / I4_ROW;
             const int kh = idx - r * I4_ROW;
-            const int gn = bn + r;
+            const int row = Swizzle ? r ^ (kh * 4) : r;
+            const int gn = Swizzle && !Full ? min(bn + r, N - 1) : bn + r;
             int4 v = {0, 0, 0, 0};
-            if (Full || gn < N) v = __ldg(reinterpret_cast<const int4*>(Wq32 + static_cast<size_t>(gn) * K_i32 + k0 + kh * 4));
-            sB[kh * 4 + 0][r] = v.x; sB[kh * 4 + 1][r] = v.y;
-            sB[kh * 4 + 2][r] = v.z; sB[kh * 4 + 3][r] = v.w;
-            if (!Full && kh < NQ) sDb[kh][r] = (gn < N) ? __half2float(__ldg(Ws + static_cast<size_t>(gn) * (K >> 4) + (kb * NQ + kh) * (K_GROUP / 16))) : 0.0f;
+            if (Swizzle || Full || gn < N) v = __ldg(reinterpret_cast<const int4*>(Wq32 + static_cast<size_t>(gn) * K_i32 + k0 + kh * 4));
+            sB[kh * 4 + 0][row] = v.x; sB[kh * 4 + 1][row] = v.y;
+            sB[kh * 4 + 2][row] = v.z; sB[kh * 4 + 3][row] = v.w;
+            if (!Full && !Swizzle && kh < NQ) sDb[kh][r] = (gn < N) ? __half2float(__ldg(Ws + static_cast<size_t>(gn) * (K >> 4) + (kb * NQ + kh) * (K_GROUP / 16))) : 0.0f;
         }
         __syncthreads();
 
@@ -770,15 +775,16 @@ k_rdna2_gemm_i8_pg_sdot4(const int8_t* __restrict__ Xq,
             #pragma unroll
             for (int ks = 0; ks < KS; ++ks) {
                 const int kk = q * KS + ks;
+                const int row_mask = Swizzle ? (kk / 4) * 4 : 0;
                 int a[TM], b[TN];
                 #pragma unroll
                 for (int i = 0; i < TM; i += 4) {
-                    const int4 av = *reinterpret_cast<const int4*>(&sA[kk][ty * TM + i]);
+                    const int4 av = *reinterpret_cast<const int4*>(&sA[kk][(ty * TM + i) ^ row_mask]);
                     a[i+0]=av.x; a[i+1]=av.y; a[i+2]=av.z; a[i+3]=av.w;
                 }
                 #pragma unroll
                 for (int j = 0; j < TN; j += 4) {
-                    const int4 bv = *reinterpret_cast<const int4*>(&sB[kk][tx * TN + j]);
+                    const int4 bv = *reinterpret_cast<const int4*>(&sB[kk][(tx * TN + j) ^ row_mask]);
                     b[j+0]=bv.x; b[j+1]=bv.y; b[j+2]=bv.z; b[j+3]=bv.w;
                 }
                 #pragma unroll
@@ -1280,7 +1286,19 @@ bool gemm_i8p16_sdot4(const uint8_t* x_soa_buf, const uint8_t* w_panel_buf,
         k_rdna2_gemm_i8_pg_sdot4<128, 64, 8, 4, 256, 64, 64><<<grid, 256, 0, stream>>>(xq, dx, wq, ws, C, M, N_tile, K, ldc, alpha);
     } else if (gmode == 128 && (K & 127) == 0) {
         const dim3 grid(static_cast<unsigned>((N_tile + 127) / 128), static_cast<unsigned>((M + 127) / 128));
-        if (full_tiles && M % 128 == 0 && N_tile % 128 == 0) {
+        static const bool swizzle = [] {
+            const char* value = std::getenv("GLIMMER_RDNA2_SWIZZLE");
+            return value && std::atoi(value) == 1;
+        }();
+        if (swizzle && full_tiles && M % 128 == 0 && N_tile % 64 == 0) {
+            const dim3 tiles(N_tile / 64, M / 128);
+            k_rdna2_gemm_i8_pg_sdot4<128, 64, 8, 4, 256, 128, 128, true, true>
+                <<<tiles, 256, 0, stream>>>(xq, dx, wq, ws, C, M, N_tile, K, ldc, alpha);
+        } else if (swizzle && M >= 128) {
+            const dim3 tiles((N_tile + 63) / 64, (M + 127) / 128);
+            k_rdna2_gemm_i8_pg_sdot4<128, 64, 8, 4, 256, 128, 128, false, true>
+                <<<tiles, 256, 0, stream>>>(xq, dx, wq, ws, C, M, N_tile, K, ldc, alpha);
+        } else if (full_tiles && M % 128 == 0 && N_tile % 128 == 0) {
             k_rdna2_gemm_i8_pg_sdot4<128, 128, 8, 4, 512, 128, 128, true><<<grid, 512, 0, stream>>>(xq, dx, wq, ws, C, M, N_tile, K, ldc, alpha);
         } else {
             k_rdna2_gemm_i8_pg_sdot4<128, 128, 8, 4, 512, 128, 128><<<grid, 512, 0, stream>>>(xq, dx, wq, ws, C, M, N_tile, K, ldc, alpha);
