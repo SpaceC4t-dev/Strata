@@ -22,6 +22,8 @@ struct NcxCpuExpertJob {
     const float* zh;      // [768] H-transformed copy, may be null (then computed here)
     float* y;             // [768] out (not scaled by the router weight)
     const uint8_t* w2_ptr = nullptr;
+    bool (*wait_ready)(void*) = nullptr;  // optional barrier before reading slab/w2_ptr
+    void* wait_ctx = nullptr;
 };
 
 class NcxCpuExpertPool {

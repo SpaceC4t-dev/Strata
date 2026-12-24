@@ -413,7 +413,7 @@ private:
                 j->ok = ok;
                 j->done = true;
             }
-            done_cv.notify_one();
+            done_cv.notify_all();
         }
     }
     std::mutex mu;
@@ -453,8 +453,67 @@ static bool want_elastic_kv_budget(double budget_gib, int ctx) {
 class DecodePackCache {
 public:
     DecodePackCache(size_t budget_bytes, size_t slab_bytes, size_t experts)
-        : stride(slab_bytes), slot_of(experts, -1), slots(std::min(experts, budget_bytes / slab_bytes)),
+        : exact_mode(false), stride(slab_bytes), slot_of(experts, -1),
+          slots(std::min(experts, budget_bytes / slab_bytes)),
           slabs(new (std::nothrow) uint8_t[slots.size() * stride]) {}
+
+    // Exact-size-class constructor: partitions budget proportionally across distinct expert byte sizes (rounded to 64B).
+    DecodePackCache(size_t budget_bytes, const std::vector<size_t>& exp_bytes, const std::vector<uint8_t>* home_pack_mask)
+        : exact_mode(true), stride(0), slot_of(exp_bytes.size(), -1) {
+        std::vector<size_t> sizes;
+        std::vector<size_t> counts;
+        std::vector<int> cls_of(exp_bytes.size(), -1);
+        for (size_t g = 0; g < exp_bytes.size(); ++g) {
+            const size_t sz = (exp_bytes[g] + 63u) & ~(size_t)63u;
+            if (!sz) continue;
+            int ci = -1;
+            for (size_t k = 0; k < sizes.size(); ++k) if (sizes[k] == sz) { ci = (int)k; break; }
+            if (ci < 0) { ci = (int)sizes.size(); sizes.push_back(sz); counts.push_back(0); }
+            cls_of[g] = ci;
+            if (!home_pack_mask || (*home_pack_mask)[g]) ++counts[(size_t)ci];
+        }
+        if (sizes.empty()) return;
+        size_t tot_weight = 0;
+        for (size_t k = 0; k < sizes.size(); ++k) {
+            if (counts[k] == 0) counts[k] = 1;  // keep a tiny reserve even for fully-resident size classes
+            tot_weight += sizes[k] * counts[k];
+        }
+        classes.resize(sizes.size());
+        size_t total_alloc = 0;
+        for (size_t k = 0; k < sizes.size(); ++k) {
+            classes[k].stride = sizes[k];
+            const double share = (tot_weight > 0) ? (double)(sizes[k] * counts[k]) / (double)tot_weight : (1.0 / (double)sizes.size());
+            size_t n = (size_t)((double)budget_bytes * share / (double)sizes[k]);
+            if (n < 1 && total_alloc + sizes[k] <= budget_bytes) n = 1;
+            classes[k].slot_count = n;
+            classes[k].byte_off = total_alloc;
+            total_alloc += n * sizes[k];
+        }
+        while (total_alloc > budget_bytes) {
+            size_t best = 0;
+            for (size_t k = 1; k < classes.size(); ++k)
+                if (classes[k].slot_count > classes[best].slot_count) best = k;
+            if (classes[best].slot_count <= 1) break;
+            --classes[best].slot_count;
+            total_alloc -= classes[best].stride;
+        }
+        size_t off = 0;
+        size_t slot_base = 0;
+        for (auto& c : classes) {
+            c.byte_off = off;
+            c.slot_base = slot_base;
+            off += c.slot_count * c.stride;
+            slot_base += c.slot_count;
+        }
+        total_bytes = off;
+        slots.resize(slot_base);
+        exp_cls.swap(cls_of);
+        slabs.reset(total_bytes ? new (std::nothrow) uint8_t[total_bytes] : nullptr);
+    }
+
+    size_t capacity_slots() const { return slabs ? slots.size() : 0; }
+    size_t allocated_bytes() const { return exact_mode ? total_bytes : slots.size() * stride; }
+    size_t class_count() const { return exact_mode ? classes.size() : 1; }
 
     void begin_batch() { batch_start = clock; }
 
@@ -462,16 +521,38 @@ public:
         if (!slabs) return nullptr;
         int slot = slot_of[(size_t)expert];
         needs_read = slot < 0;
+        if (!exact_mode) {
+            if (needs_read) {
+                uint64_t oldest = batch_start;
+                for (size_t i = 0; i < slots.size(); ++i) {
+                    if (slots[i].last < oldest) {
+                        oldest = slots[i].last;
+                        slot = (int)i;
+                        if (oldest == 0) break;
+                    }
+                }
+                if (slot < 0) return nullptr;
+                const int evicted = slots[(size_t)slot].expert;
+                if (evicted >= 0) slot_of[(size_t)evicted] = -1;
+                slot_of[(size_t)expert] = slot;
+                slots[(size_t)slot].expert = expert;
+            }
+            slots[(size_t)slot].last = clock++;
+            return slabs.get() + (size_t)slot * stride;
+        }
+        const int ci = exp_cls[(size_t)expert];
+        if (ci < 0 || classes[(size_t)ci].slot_count == 0) return nullptr;
+        const auto& c = classes[(size_t)ci];
         if (needs_read) {
             uint64_t oldest = batch_start;
-            for (size_t i = 0; i < slots.size(); ++i) {
-                if (slots[i].last < oldest) {
-                    oldest = slots[i].last;
-                    slot = (int)i;
+            for (size_t i = 0; i < c.slot_count; ++i) {
+                const size_t si = c.slot_base + i;
+                if (slots[si].last < oldest) {
+                    oldest = slots[si].last;
+                    slot = (int)si;
                     if (oldest == 0) break;
                 }
             }
-            // A batch can use more slots than the configured cache can hold.
             if (slot < 0) return nullptr;
             const int evicted = slots[(size_t)slot].expert;
             if (evicted >= 0) slot_of[(size_t)evicted] = -1;
@@ -479,13 +560,18 @@ public:
             slots[(size_t)slot].expert = expert;
         }
         slots[(size_t)slot].last = clock++;
-        return slabs.get() + (size_t)slot * stride;
+        return slabs.get() + c.byte_off + (size_t)((size_t)slot - c.slot_base) * c.stride;
     }
 
 private:
     struct Slot { int expert = -1; uint64_t last = 0; };
-    size_t stride;
+    struct SizeClass { size_t stride = 0, slot_count = 0, slot_base = 0, byte_off = 0; };
+    bool exact_mode = false;
+    size_t stride = 0;
+    size_t total_bytes = 0;
     std::vector<int> slot_of;
+    std::vector<int> exp_cls;
+    std::vector<SizeClass> classes;
     std::vector<Slot> slots;
     std::unique_ptr<uint8_t[]> slabs;
     uint64_t clock = 1, batch_start = 1;
@@ -770,12 +856,14 @@ struct Engine {
     cudaStream_t stc = nullptr;
     cudaEvent_t ev_copy = nullptr, ev_ids = nullptr;
     cudaEvent_t ev_cp[2] = {}, ev_comp[2] = {};  // prefill pipeline: copy of group i+1 overlaps the compute of group i
+    struct AsyncPackReadWait { PPReadPool* pool = nullptr; PPReadPool::Job* job = nullptr; };
     struct PoolPending {
         std::vector<std::vector<int>> by_e;
-        std::vector<int> touched, grp, cpair, res_list, tmp_scratch;
+        std::vector<int> touched, grp, cpair, res_list, tmp_scratch, all, promo_ranked;
         std::vector<int> resident, missing, cpu_list, non_pinned, pinned_miss, protect_used;
         std::vector<char> protect;
         std::vector<ncx::NcxCpuExpertJob> cjobs;
+        std::vector<AsyncPackReadWait> async_pack_waits;
         int base_g = 0; bool active = false; bool early = false; bool redo = false;
     } pp;
     std::unique_ptr<ncx::NcxCpuExpertPool> cpool;
@@ -3155,9 +3243,21 @@ void Engine::setup_experts() {
         const long mib = std::strtol(value, nullptr, 10);
         if (cpool && pack.is_gguf && mib > 0) {
             const size_t budget = (size_t)std::min<double>((double)mib * 1048576.0, n4_local);
-            if (tier.slot_bytes && budget >= tier.slot_bytes) {
+            const bool exact = std::getenv("NCX_DECODE_PACK_CACHE_EXACT") && std::atoi(std::getenv("NCX_DECODE_PACK_CACHE_EXACT")) != 0;
+            if (exact) {
+                std::vector<size_t> exp_bytes(total_experts, 0);
+                std::vector<uint8_t> home_pack(total_experts, 0);
+                for (size_t g = 0; g < total_experts; ++g) {
+                    exp_bytes[g] = pack.experts[g].bytes;
+                    if (source_home((int)g) == HOME_PACK) home_pack[g] = 1;
+                }
+                decode_pack_cache = std::make_unique<DecodePackCache>(budget, exp_bytes, &home_pack);
+                std::fprintf(stderr, "[ncx] CPU decode pack cache budget: %zu MiB (exact, %zu slots across %zu size classes, %.1f MiB)\n",
+                             budget >> 20, decode_pack_cache->capacity_slots(), decode_pack_cache->class_count(),
+                             decode_pack_cache->allocated_bytes() / 1048576.0);
+            } else if (tier.slot_bytes && budget >= tier.slot_bytes) {
                 decode_pack_cache = std::make_unique<DecodePackCache>(budget, tier.slot_bytes, total_experts);
-                std::fprintf(stderr, "[ncx] CPU decode pack cache budget: %zu MiB\n", budget >> 20);
+                std::fprintf(stderr, "[ncx] CPU decode pack cache budget: %zu MiB (%zu slots)\n", budget >> 20, decode_pack_cache->capacity_slots());
             }
         }
     }
@@ -3223,6 +3323,12 @@ void Engine::setup_experts() {
                      pool_bytes / 1073741824.0, tier.nhot, tier.nscratch, pool_elastic ? ", elastic VMM" : "", tier.pin_bytes / 1073741824.0, tier.pageable_bytes / 1073741824.0);
         return;
     }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (std::getenv("NCX_DROP_MAP_RSS") && std::atoi(std::getenv("NCX_DROP_MAP_RSS")) != 0 && pack.map && pack.size) {
+        (void)madvise(const_cast<uint8_t*>(pack.map), pack.size, MADV_DONTNEED);
+        std::fprintf(stderr, "[ncx] dropped mmap file cache (MADV_DONTNEED, %.2f GiB map)\n", pack.size / 1073741824.0);
+    }
+#endif
     std::fprintf(stderr, "[ncx] experts: POOL %d exact-size hot slots + %d scratch x %.2f MiB (%.2f GiB VRAM%s), pinned RAM %.2f GiB, pageable RAM %.2f GiB, seeded %d hot experts in %.1fs\n", tier.nhot, tier.nscratch,
                  tier.slot_bytes / 1048576.0, pool_bytes / 1073741824.0, pool_elastic ? ", elastic VMM" : "", tier.pin_bytes / 1073741824.0, tier.pageable_bytes / 1073741824.0, std::min(hot_slots, (int)order.size()),
                  now_s() - t0);
@@ -4211,7 +4317,8 @@ int Engine::pick_victim_heat(const std::vector<char>& protect, uint32_t need) {
 void Engine::enqueue_async_promos(Layer& l, const std::vector<int>& candidates, std::vector<char>& protect) {
     if (!async_promo || promo_budget <= 0 || candidates.empty() || tier.nhot_active <= 0 || !stc) return;
     const int base_g = l.moe_slot * NEXP;
-    std::vector<int> ranked = candidates;
+    auto& ranked = pp.promo_ranked;
+    ranked.assign(candidates.begin(), candidates.end());
     std::sort(ranked.begin(), ranked.end(), [&](int a, int b) {
         const int ga = base_g + a, gb = base_g + b;
         const double da = (double)tier.heat[(size_t)ga] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)ga].bytes);
@@ -4302,7 +4409,9 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     if (phase == 2) {  // finish of a decode step whose copies were issued by phase 3: wait for them, run the experts, collect the CPU experts, combine
         if (!pp.grp.empty()) CK(cudaStreamWaitEvent(st, ev_copy, 0));
         if (!pp.res_list.empty() || !pp.grp.empty()) {
-            std::vector<int> all(pp.res_list);
+            auto& all = pp.all;
+            all.clear();
+            all.insert(all.end(), pp.res_list.begin(), pp.res_list.end());
             all.insert(all.end(), pp.grp.begin(), pp.grp.end());
             pool_group(all, pp.by_e, pp.base_g, T);
             pp.res_list.clear();
@@ -4486,12 +4595,18 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     cpair.clear();
     if (!cpu_list.empty()) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
+        static const bool async_pack_wait = [] {
+            const char* v = std::getenv("NCX_ASYNC_PACK_WAIT");
+            return v && std::atoi(v) != 0;
+        }();
         // Reads and compute use the same slab for every token routed here.
         // The previous layer has joined the CPU jobs before any slot can be reused.
         if (decode_pack_cache) {
             decode_pack_cache->begin_batch();
             decode_pack_reads.clear();
             decode_pack_reads.reserve(cpu_list.size());
+            pp.async_pack_waits.clear();
+            pp.async_pack_waits.reserve(cpu_list.size());
         }
 #endif
         for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
@@ -4503,6 +4618,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                                   : home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g]
                                                           : pack.map + x.off;
             const uint8_t* w2 = nullptr;
+            PPReadPool::Job* read_ptr = nullptr;
             if (home == HOME_PACK) {
                 w2 = pack.is_gguf ? pack.map + x.w2_file_off : nullptr;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
@@ -4518,6 +4634,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                         read.dst = cached;
                         if (!pp_read_pool) pp_read_pool = std::make_unique<PPReadPool>();
                         pp_read_pool->submit(&read);
+                        read_ptr = &read;
                         ++tier.ssd_reads;
                     }
                 } else
@@ -4527,6 +4644,20 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                     ncx_prefetch_mmap(slab, x.bytes);
                 }
             }
+            bool (*wfn)(void*) = nullptr;
+            void* wctx = nullptr;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            if (async_pack_wait && read_ptr) {
+                auto& aw = pp.async_pack_waits.emplace_back();
+                aw.pool = pp_read_pool.get();
+                aw.job = read_ptr;
+                wfn = [](void* p) -> bool {
+                    auto* a = static_cast<AsyncPackReadWait*>(p);
+                    return a->pool->wait(a->job);
+                };
+                wctx = &aw;
+            }
+#endif
             for (int p : by_e[(size_t)e]) {
                 ncx::NcxCpuExpertJob j;
                 j.slab = slab;
@@ -4538,6 +4669,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 j.z = h_zf.data() + (size_t)(p / TOPK) * LAT;
                 j.zh = nullptr;
                 j.y = ((cpu_mapped && T <= 8) ? h_ycpu_m : h_ycpu.data()) + cjobs.size() * LAT;
+                j.wait_ready = wfn;
+                j.wait_ctx = wctx;
                 cjobs.push_back(j);
                 cpair.push_back(p);
             }
@@ -4545,10 +4678,12 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             ++tier.misses;
         }
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-        for (auto& read : decode_pack_reads) {
-            if (!pp_read_pool->wait(&read)) {
-                std::fprintf(stderr, "CPU expert read failed\n");
-                std::exit(8);
+        if (!async_pack_wait) {
+            for (auto& read : decode_pack_reads) {
+                if (!pp_read_pool->wait(&read)) {
+                    std::fprintf(stderr, "CPU expert read failed\n");
+                    std::exit(8);
+                }
             }
         }
 #endif

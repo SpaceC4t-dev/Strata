@@ -625,3 +625,63 @@ reads.
 - Greedy parity (`gen`, prompt 0, 256 tokens): **`256/256` exact match**.
 - Deployed to `build-nemochonk-gsq/strata-nemochonk` and enabled in
   `start.sh` and `start-lan.sh` (default path in binary remains opt-in).
+
+## Decode Host/NVMe Decoupling, Bit-Exact BF16 DPP GEMV, `K=12288` M=1, Exact Cache & RSS Audit (RX 6800, `128K` ctx)
+
+### `/proc/<pid>/status` RSS Audit (`19fc34c34`, `2048 MiB` cache)
+The `~5.5 GiB` gap between explicit buffers (`14.00` pinned + `6.00` pageable +
+`2.00` cache = `22.00 GiB`) and `VmRSS` (`27.29 GiB`) was clean mmap page cache,
+not leaked heap:
+- `RssAnon`: **`22.63 GiB`** (`23,733,060 kB`)
+- `RssFile`: **`4.64 GiB`** (`4,865,784 kB`, `pack.map` file cache)
+- `RssShmem`: `0.01 GiB` (`11,840 kB`)
+
+### Changes (all opt-in; default paths unchanged)
+1. **Env-flag A/B sweep on `19fc34c34` (`512p → 256g`, `128K` ctx, `2048 MiB` cache, `hit=0.3559`, `ssd=241`):**
+   - `base`: `34.78 t/s` | `pool_fuse=0`: `34.62 t/s` | `early=1`: **`35.06 t/s`** | `cpu_spin=600`: **`35.19 t/s`**
+   - `overlap=1`: `31.93 t/s` | `overlap=1+sh_early+down_par`: `33.82 t/s` | `early=1+overlap=1+sh+down`: `34.15 t/s`
+2. **Async `HOME_PACK` NVMe wait & zero-alloc host paths (`ncx_cpu_expert.{hpp,cpp}`, `ncx_main.cu`):**
+   - Changed `PPReadPool::run()` completion wakeup from `notify_one()` to `notify_all()` for safe concurrent waiters.
+   - Added optional `wait_ready`/`wait_ctx` hook on `NcxCpuExpertJob` (ordered after RAM-resident jobs in `submit()`). With **`NCX_ASYNC_PACK_WAIT=1`**, all 8 CPU workers immediately crunch `HOME_PINNED`/`HOME_PAGEABLE` experts instead of stalling on `HOME_PACK` NVMe reads.
+   - Reused persistent `pp.all` (`phase 2`) and `pp.promo_ranked` (`enqueue_async_promos`) vectors to eliminate remaining per-layer heap allocations.
+   - Profiled impact (`NCX_PROF=1 NCX_HT=1`): `D2H + sync` dropped **`291.4 → 186.6 µs/layer` (`-36.0%`)**, host post-sync dropped **`119.1 → 42.1 µs/layer` (`-64.7%`)**.
+3. **Bit-exact HIP BF16 `M=1` GEMV (`nc_kernels.cu`, `NCX_HIP_BF16_M1_FAST=1`, `NCX_HIP_BF16_M1_RW=4`):**
+   - Replaces 1-row/warp `__shfl_xor_sync` kernel across 124 BF16 launches/tok (`moe_router`, `moe_norm_up`, `dsa_idx`) with `RW=2/4` hoisted `A` loads and `nc_bf16_wsum_dpp` in exact `16 → 8 → 4 → 2 → 1` order (bit-identical to `warp_reduce_sum`).
+4. **Single-barrier `K <= 12288` dense FFN `M=1` GEMV (`ncx_hip_iq.cuh`, `NCX_HIP_M1_K12K=1`):**
+   - Templated `k_gemv_iq_hip_m1<..., MAX_K=12288>` (`13.5 KiB` LDS) for `Q6_K`/`Q8_0` (`ffn_dense`: `0.786 → 0.741 ms/tok`, `-5.7%`).
+   - Also added opt-in `NCX_W1W2_SUBPROF=1` timing hook around single-pair `w1`/`w2`.
+5. **Exact-size-class `DecodePackCache` & mmap RSS drop (`ncx_main.cu`):**
+   - **`NCX_DECODE_PACK_CACHE_EXACT=1`**: partitions the cache budget proportionally across distinct expert byte sizes (rounded to 64 B), packing **`912` slots across `8` size classes (`2047.6 MiB`)** vs `747` fixed `2.74 MiB` slots (`+165` slots, **`+22.1%`** capacity in the same budget).
+   - **`NCX_DROP_MAP_RSS=1`**: calls `madvise(pack.map, pack.size, MADV_DONTNEED)` after seeding, dropping `VmRSS` from **`27.51 → 25.47 GiB` (`-2.04 GiB`)**.
+
+### Clean Unprofiled A/B Sweep (`512p → 256g`, `128K` ctx, `2048 MiB` cache)
+
+| Config | Decode | `hit_rate` / `SSD` | `fetch` | `VmRSS` |
+|---|---:|---:|---:|---:|
+| Baseline (`19fc34c34`, zero-alloc only) | `34.94 t/s` | `0.3559` / `241` | `0.612 GiB` | `27.51 GiB` |
+| `+ NCX_HIP_M1_K12K=1` | `35.10 t/s` | `0.3559` / `241` | `0.612 GiB` | `27.51 GiB` |
+| `+ NCX_ASYNC_PACK_WAIT=1` | `35.13 t/s` | `0.3559` / `241` | `0.612 GiB` | `27.51 GiB` |
+| `+ NCX_DECODE_PACK_CACHE_EXACT=1` | `35.03 t/s` | `0.3559` / `241` | `0.612 GiB` | `27.51 GiB` |
+| `+ NCX_DROP_MAP_RSS=1` | `35.01 t/s` | `0.3559` / `241` | `0.612 GiB` | **`25.47 GiB`** |
+| `+ NCX_EARLY=1 NCX_CPU_SPIN_US=600` | `35.10 t/s` | `0.3559` / `241` | `0.612 GiB` | `27.51 GiB` |
+| `+ all stacked (spin=1500, pre-DPP-reorder)` | `36.27 t/s` | `0.3550` / `243` | `0.517 GiB` | `25.47 GiB` |
+
+*(Initial `nc_bf16_wsum_dpp` used `1→2→4→8→16` order, shifting `hit_rate` `0.3559 → 0.3550`; reordered to `16→8→4→2→1` for bit-exact parity below.)*
+
+### Final Clean `off/on/on/off` (bit-exact `16→8→4→2→1` DPP) & Greedy Parity
+
+Stacked flags: `NCX_HIP_BF16_M1_FAST=1 NCX_HIP_BF16_M1_RW=4 NCX_HIP_M1_K12K=1 NCX_ASYNC_PACK_WAIT=1 NCX_DECODE_PACK_CACHE_EXACT=1 NCX_DROP_MAP_RSS=1 NCX_EARLY=1 NCX_CPU_SPIN_US=1500`.
+
+| Run | Mode | Decode (`256` tok) | `hit_rate` / `SSD` | `VmRSS` |
+|---|---|---:|---:|---:|
+| 1 | `OFF` (`19fc34c34` flags) | `35.00 t/s` | `0.3559` / `241` | `27.51 GiB` |
+| 2 | `ON` (all stacked) | **`35.81 t/s`** | `0.3559` / `241` | **`25.47 GiB`** |
+| 3 | `ON` (all stacked) | **`35.92 t/s`** | `0.3559` / `241` | **`25.47 GiB`** |
+| 4 | `OFF` (`19fc34c34` flags) | `34.98 t/s` | `0.3559` / `241` | `27.51 GiB` |
+
+- Mean gain: **`34.99 → 35.87 tok/s` (`+0.88 tok/s`, `+2.5%`, `-2.04 GiB` RSS)** with identical `hit_rate=0.3559`, `ssd=241`, `fetch=0.612 GiB` (`+2.20 tok/s` / `+6.5%` vs `428e3539f`'s `33.67 t/s`).
+- Greedy parity (`gen`, 256 tokens):
+  - Prompt `0` (`40p → 256g`): **`256/256` exact match** (`35.1 → 35.8 tok/s`).
+  - Prompt `1` (`8200p → 256g`): **`256/256` exact match** (`13.5 → 30.3 tok/s`; note `OFF` ran before `ON`, so OS page-cache warmth on the `8200p` run was not controlled across repeats).
+- Not run: CUDA/SYCL builds (all new kernels/cache/mmap code guarded by `#if defined(STRATA_USE_HIP)` / `defined(__linux__)`).
+- Deployed to `build-nemochonk-gsq/strata-nemochonk` and enabled in `start.sh` and `start-lan.sh`.

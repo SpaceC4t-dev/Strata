@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
@@ -263,6 +264,10 @@ struct NcxCpuExpertPool::Impl {
         const int M = ulen[(size_t)u];
         const int* mj = mem.data() + ustart[(size_t)u];
         const NcxCpuExpertJob& j0 = jobs[mj[0]];
+        if (j0.wait_ready && !j0.wait_ready(j0.wait_ctx)) {
+            std::fprintf(stderr, "CPU expert async read failed\n");
+            std::exit(8);
+        }
         // W1 inputs; a null x1 (whole-unit layout) means: H z is computed here, in the worker
         alignas(64) float zl[UMAX][W1_COLS];
         const float* xs[UMAX];
@@ -461,7 +466,13 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     if (I.group && !I.use_q && n > 1) {
         I.sortbuf.resize((size_t)n);
         for (int j = 0; j < n; ++j) I.sortbuf[(size_t)j] = {jobs[j].slab, j};
-        std::sort(I.sortbuf.begin(), I.sortbuf.end());
+        std::sort(I.sortbuf.begin(), I.sortbuf.end(), [&](const auto& a, const auto& b) {
+            const bool wa = jobs[a.second].wait_ready != nullptr;
+            const bool wb = jobs[b.second].wait_ready != nullptr;
+            if (wa != wb) return !wa;
+            if (a.first != b.first) return a.first < b.first;
+            return a.second < b.second;
+        });
         for (int j = 0; j < n; ++j) {
             const bool same = j > 0 && I.sortbuf[(size_t)j].first == I.sortbuf[(size_t)j - 1].first && I.ulen.back() < Impl::UMAX;
             if (!same) { I.ustart.push_back(j); I.ulen.push_back(0); }

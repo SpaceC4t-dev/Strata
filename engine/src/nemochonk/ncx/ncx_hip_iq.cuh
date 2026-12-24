@@ -383,13 +383,13 @@ __global__ void __launch_bounds__(256) k_gemv_iq_hip(
     }
 }
 
-template <int CODE, int RW, bool ACT, typename OutT>
+template <int CODE, int RW, bool ACT, typename OutT, int MAX_K = 4096>
 __global__ void __launch_bounds__(256) k_gemv_iq_hip_m1(
     const uint8_t* __restrict__ raw, const __nv_bfloat16* __restrict__ x,
     int N, int K, float cs, OutT* __restrict__ y) {
     constexpr int SBB = iq_sb_bytes(CODE);
-    alignas(16) __shared__ int8_t s_xq[4096];
-    __shared__ float s_xsc[128];
+    alignas(16) __shared__ int8_t s_xq[MAX_K];
+    __shared__ float s_xsc[MAX_K / 32];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -600,9 +600,21 @@ inline void dispatch_gemv_iq_mt(const uint8_t* raw, const __nv_bfloat16* x, int 
     if (m1_fast && M == 1 && K <= 4096) {
         const int rw = (m1_rw >= 4) ? 4 : ((m1_rw <= 1) ? 1 : 2);
         const dim3 grid(static_cast<unsigned>((N + 8 * rw - 1) / (8 * rw)));
-        if (rw == 4)      k_gemv_iq_hip_m1<CODE, 4, ACT, OutT><<<grid, 256, 0, st>>>(raw, x, N, K, cs, y);
-        else if (rw == 1) k_gemv_iq_hip_m1<CODE, 1, ACT, OutT><<<grid, 256, 0, st>>>(raw, x, N, K, cs, y);
-        else              k_gemv_iq_hip_m1<CODE, 2, ACT, OutT><<<grid, 256, 0, st>>>(raw, x, N, K, cs, y);
+        if (rw == 4)      k_gemv_iq_hip_m1<CODE, 4, ACT, OutT, 4096><<<grid, 256, 0, st>>>(raw, x, N, K, cs, y);
+        else if (rw == 1) k_gemv_iq_hip_m1<CODE, 1, ACT, OutT, 4096><<<grid, 256, 0, st>>>(raw, x, N, K, cs, y);
+        else              k_gemv_iq_hip_m1<CODE, 2, ACT, OutT, 4096><<<grid, 256, 0, st>>>(raw, x, N, K, cs, y);
+        return;
+    }
+    static const bool m1_k12k = [] {
+        const char* v = std::getenv("NCX_HIP_M1_K12K");
+        return v && std::atoi(v) != 0;
+    }();
+    if (m1_k12k && M == 1 && K > 4096 && K <= 12288 && (CODE == DC_Q6_K || CODE == DC_Q8_0)) {
+        const int rw = (m1_rw >= 4) ? 4 : ((m1_rw <= 1) ? 1 : 2);
+        const dim3 grid(static_cast<unsigned>((N + 8 * rw - 1) / (8 * rw)));
+        if (rw == 4)      k_gemv_iq_hip_m1<CODE, 4, ACT, OutT, 12288><<<grid, 256, 0, st>>>(raw, x, N, K, cs, y);
+        else if (rw == 1) k_gemv_iq_hip_m1<CODE, 1, ACT, OutT, 12288><<<grid, 256, 0, st>>>(raw, x, N, K, cs, y);
+        else              k_gemv_iq_hip_m1<CODE, 2, ACT, OutT, 12288><<<grid, 256, 0, st>>>(raw, x, N, K, cs, y);
         return;
     }
     constexpr int RW = 2;
@@ -2322,12 +2334,35 @@ inline bool try_launch_expert_pairs_iq_hip(
     }
 
     // Path C: Single-Pair Wave32 DP4A IQ* / R4 Experts (T=1 decode or small fallback)
+    static const bool w12_prof = std::getenv("NCX_W1W2_SUBPROF") && std::atoi(std::getenv("NCX_W1W2_SUBPROF")) != 0;
+    static double w12_p1 = 0, w12_p2 = 0;
+    static long w12_n = 0, w12_np = 0;
+    cudaEvent_t w12e[3] = {};
+    if (w12_prof && cur_T == 1) {
+        for (int k = 0; k < 3; ++k) (void)cudaEventCreate(&w12e[k]);
+        (void)cudaEventRecord(w12e[0], st);
+    }
     if (mode != 2) {
         NCX_HIPIQ_SWITCH_ALL(c1, launch_w1_one, tab, d_ids, d_pairs, np, sc.z, K10, clamp_scale, sc.h, st);
     }
+    if (w12_prof && cur_T == 1) (void)cudaEventRecord(w12e[1], st);
     if (g_probe) g_probe("x_w1");
     if (mode != 1) {
         NCX_HIPIQ_SWITCH_ALL(c2, launch_w2_one, tab, d_ids, d_pairs, np, sc.h, sc.y, st);
+    }
+    if (w12_prof && cur_T == 1) {
+        (void)cudaEventRecord(w12e[2], st);
+        (void)cudaEventSynchronize(w12e[2]);
+        float m1 = 0, m2 = 0;
+        (void)cudaEventElapsedTime(&m1, w12e[0], w12e[1]);
+        (void)cudaEventElapsedTime(&m2, w12e[1], w12e[2]);
+        w12_p1 += m1; w12_p2 += m2; ++w12_n; w12_np += np;
+        for (int k = 0; k < 3; ++k) (void)cudaEventDestroy(w12e[k]);
+        if ((w12_n % 7168) == 0) {
+            std::fprintf(stderr, "[w12-sub] n=%ld avg_np=%.2f: w1=%.3f ms/tok w2=%.3f ms/tok sum=%.3f ms/tok\n",
+                         w12_n, (double)w12_np / w12_n, w12_p1 * 28.0 / w12_n, w12_p2 * 28.0 / w12_n, (w12_p1 + w12_p2) * 28.0 / w12_n);
+            w12_p1 = w12_p2 = 0; w12_n = w12_np = 0;
+        }
     }
     if (g_probe) g_probe("x_w2");
     return true;

@@ -1000,9 +1000,108 @@ k_bf16_gemv_m(const __nv_bfloat16* __restrict__ A,
     }
 }
 
+#if defined(STRATA_USE_HIP)
+__device__ __forceinline__ float nc_bf16_wsum_dpp(float v) {
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1200__) || defined(__gfx1201__)
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+    return v;
+#else
+    return warp_reduce_sum(v);
+#endif
+}
+
+template <typename OutT, int RW>
+__global__ void __launch_bounds__(128, 4)
+k_bf16_gemv_m1_rw_hip(const __nv_bfloat16* __restrict__ A,
+                       const __nv_bfloat16* __restrict__ W,
+                       OutT* __restrict__ C,
+                       int N, int K) {
+    const int warp_in_blk = threadIdx.x >> 5;
+    const int lane        = threadIdx.x & 31;
+    const int row0        = (blockIdx.x * 4 + warp_in_blk) * RW;
+    if (row0 >= N) return;
+
+    const int K8 = K >> 3;
+    const uint4* a_row = reinterpret_cast<const uint4*>(A);
+    float acc0[RW], acc1[RW];
+    const uint4* w_rows[RW];
+    #pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        acc0[r] = 0.0f;
+        acc1[r] = 0.0f;
+        const int rr = min(row0 + r, N - 1);
+        w_rows[r] = reinterpret_cast<const uint4*>(W + (int64_t)rr * K);
+    }
+
+    for (int j = lane; j < K8; j += 32) {
+        const uint4 av = __ldg(a_row + j);
+        const float2 a0 = nc_bf162_to_f32x2_dev(av.x);
+        const float2 a1 = nc_bf162_to_f32x2_dev(av.y);
+        const float2 a2 = nc_bf162_to_f32x2_dev(av.z);
+        const float2 a3 = nc_bf162_to_f32x2_dev(av.w);
+        uint4 wv[RW];
+        #pragma unroll
+        for (int r = 0; r < RW; ++r) wv[r] = nc_ld_cs_u4(w_rows[r] + j);
+        #pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            const float2 w0 = nc_bf162_to_f32x2_dev(wv[r].x);
+            const float2 w1 = nc_bf162_to_f32x2_dev(wv[r].y);
+            const float2 w2 = nc_bf162_to_f32x2_dev(wv[r].z);
+            const float2 w3 = nc_bf162_to_f32x2_dev(wv[r].w);
+            acc0[r] = fmaf(w0.x, a0.x, fmaf(w0.y, a0.y, fmaf(w1.x, a1.x, fmaf(w1.y, a1.y, acc0[r]))));
+            acc1[r] = fmaf(w2.x, a2.x, fmaf(w2.y, a2.y, fmaf(w3.x, a3.x, fmaf(w3.y, a3.y, acc1[r]))));
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        if (row0 + r < N) {
+            const float s = nc_bf16_wsum_dpp(acc0[r] + acc1[r]);
+            if (lane == 0) {
+                if constexpr (std::is_same_v<OutT, __nv_bfloat16>) C[row0 + r] = nc_f32_to_bf16_dev(s);
+                else C[row0 + r] = s;
+            }
+        }
+    }
+}
+#endif
+
 template <typename OutT>
 static void launch_bf16_gemv_small(const __nv_bfloat16* A, const __nv_bfloat16* W,
                                    OutT* C, int M, int N, int K, cudaStream_t stream) {
+#if defined(STRATA_USE_HIP)
+    if (M == 1) {
+        static const bool bf16_fast = [] {
+            const char* v = std::getenv("NCX_HIP_BF16_M1_FAST");
+            return v && std::atoi(v) != 0;
+        }();
+        static const int bf16_rw = [] {
+            const char* v = std::getenv("NCX_HIP_BF16_M1_RW");
+            return v ? std::atoi(v) : 2;
+        }();
+        if (bf16_fast) {
+            if (bf16_rw >= 4 && N >= 16) {
+                const int blocks = (N + 15) / 16;
+                k_bf16_gemv_m1_rw_hip<OutT, 4><<<blocks, 128, 0, stream>>>(A, W, C, N, K);
+                return;
+            }
+            if (bf16_rw <= 1) {
+                const int blocks = (N + 3) / 4;
+                k_bf16_gemv_m1_rw_hip<OutT, 1><<<blocks, 128, 0, stream>>>(A, W, C, N, K);
+                return;
+            }
+            const int blocks = (N + 7) / 8;
+            k_bf16_gemv_m1_rw_hip<OutT, 2><<<blocks, 128, 0, stream>>>(A, W, C, N, K);
+            return;
+        }
+    }
+#endif
     const int blocks = (N + 3) / 4;
     switch (M) {
         case 1: ncpdl::launch(k_bf16_gemv_m1<OutT>, dim3(blocks), dim3(128), 0, stream, A, W, C, N, K); break;
