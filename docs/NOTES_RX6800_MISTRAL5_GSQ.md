@@ -795,3 +795,29 @@ All flags are opt-in (default paths unchanged) and guarded for HIP (`STRATA_USE_
    - **Parity note:** On synthetic prompt `1` (`8200p → 64g`), `ON`, `WY_R2=2`, and `MOEF16_SPLIT=1` each matched the earlier `OFF` run (`parity_s8_0`) **`64/64`**, while the later `OFF` run and `PP_SHADOW_PACK=1` flipped at token `3`/`4` (`0x0f0f...` vs `0 0 0...`), showing an existing non-deterministic tie on synthetic prompt `1`.
    - **Not run:** CUDA/SYCL builds (HIP-guarded code); `rocBLAS` `INT8` (`HIP_R_8I`) GEMM exploration.
    - Deployed to `build-nemochonk-gsq/strata-nemochonk` and enabled in `start-compact.sh`.
+
+### RDNA2 Native `S8_K` `v_dot4_i32_i8` (`sdot4`) GEMM (`NCX_R2_SDOT4_S8=1`, `ncx_s8_sdot4_r2.cuh`)
+
+1. **RX 6800 (`gfx1030`) `INT8` vs `FP16` microbenchmarks (`/tmp/i8_bench.cu`, `/tmp/i8_sol.cu`, `/tmp/s8_sdot4_ablate.cu`):**
+   - Raw independent ALU peak: `sdot4` **`67.2 TOPS`** vs `fdot2` **`30.2 TF/s`** (**`2.23×`**).
+   - `rocBLAS` `INT8` (`HIP_R_8I → HIP_R_32I`, all `76/76` Tensile solutions on `gdp_in 4096`): capped at **`32.8 TOPS` (`13.028 ms`)** vs best `rocBLAS` `FP16` `sol=-1086328245` **`27.4 TF/s` (`15.588 ms`)** (`1.20×` only, and loses per-64 `S8_K` weight scales). Batched MoE `rocBLAS` `INT8` (`NN`) was `0.93–1.17×` (`23–34 TOPS` vs `23–30 TF/s`), so MoE stays on FP16.
+   - **Custom `S8_K` tiled `sdot4` GEMM** (`BM=128, BN=64, BK=64`, 256 threads, double-buffered transposed LDS `sA[2][16][128]`/`sB[2][16][64]`, `109` VGPRs, `26,112 B` LDS, **exact per-64 weight scales**):
+     - `gdp_in 4096` (`M=4096, N=16896, K=3072`): **`11.79 ms` (`36.1 TOPS`)** vs `noscale` `10.87 ms` (`39.1 TOPS`) — **`1.41×`** faster than `rocBLAS` `FP16` default (`16.60 ms`, `25.7 TF/s`) and **`1.11×`** faster than `rocBLAS` `INT8` (`13.03 ms`).
+     - Also measured (`M=4096`, `bf16` out): `gdp_wo` `2.34 ms` (`33.1 TOPS`), `w1` `9.15 ms` (`33.8 TOPS`), `w2` `9.34 ms` (`33.1 TOPS`).
+2. **Engine integration (`ncx_s8_sdot4_r2.cuh`, opt-in `NCX_R2_SDOT4_S8=1`):**
+   - Dynamically quantizes BF16 `X[M, K]` per 64-element group (`k_quant_x_s8_per64`, fused warp `FWHT-128` + optional fused `clamped_relu2`, 0 LDS, 0 barriers) using half-warp `absmax` shuffles.
+   - Preserves `w.q` / `w.sc` untouched in VRAM with **zero weight dequantization or re-quantization**. Reuses the existing `128 MiB` `nc_r2_f16_get_scratch` buffer (0 extra VRAM allocated; activates for `M >= 64, (K & 127) == 0, (N & 3) == 0`).
+3. **Verified `Compact.strata` results (`128K` ctx, `pg=10`, `ssd=0`, `16K` prefill):**
+   - Profiled (`NCX_LM_PROF=1 NCX_MIX_PROF=1 NCX_GDP_SUBPROF=1`):
+     - `gdp w_in`: `2,873.5 → 2,003.7 ms` (**`-869.8 ms`, `-30.3%`**)
+     - `gdp_wo`: `292.2 → 229.6 ms` (`-21.4%`), `dsa_wo`: `160.4 → 138.3 ms` (`-13.8%`), `dsa`: `1,210.3 → 1,158.7 ms` (`-4.3%`)
+     - `dffn`: `490.5 → 372.3 ms` (`-24.1%`), `B3_up+sh`: `1,294 → 1,065 ms` (`-17.7%`)
+     - Total GPU: `11.52 s → 10.21 s` (`0.623 ms/tok`), `rtr+dn`: `554.2 → 653.2 ms`
+   - Clean unprofiled `off/on/on/off` (`--ids 16384,16384`):
+     - `OFF` (`969150de2` flags): cold `12.02 / 12.03 s` (**`1,362.5 t/s`**), warm `11.65 / 11.68 s` (**`1,404.5 t/s`**)
+     - `ON ` (`+ NCX_R2_SDOT4_S8=1`): cold `10.64 / 10.76 s` (**`1,531.2 t/s`**, **`+12.4%`**), warm `10.39 / 10.40 s` (**`1,575.9 t/s`**, **`+12.2%`**, peak `1,581.0 t/s` — **`3.22×` default `489.6 t/s`**).
+4. **Real long-prompt accuracy check (`gen`, `FP16` vs `sdot4`):**
+   - `prompt[0]` (`1,145` tok, quicksort summary): **`45/45` leading tokens exact match**, then `"the pivot choice is poor."` vs `"partitions are highly unbalanced."` (prefill `2.44 → 2.24 s`, `-200 ms`).
+   - `prompt[1]` (`775` tok, merge sort complexity): **`16/16` leading tokens exact match**, then coherent non-repeating continuation mentioning `Timsort`.
+5. **Not run:** CUDA/SYCL builds (HIP-guarded); tuning `sdot4` above `36.1 TOPS` (toward the `67.2 TOPS` raw peak); custom `sdot4` MoE kernel (`MXFP4`/`S3_K`/`E8P`).
+   - Deployed to `build-nemochonk-gsq/strata-nemochonk` and enabled `NCX_R2_SDOT4_S8=1` in `start-compact.sh`.

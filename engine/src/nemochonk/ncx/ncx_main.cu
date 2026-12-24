@@ -1338,6 +1338,16 @@ struct Engine {
         } else if (trunk_f16(w, x, M, y, nullptr, d_wscratch)) {
         } else {
 #if defined(STRATA_USE_HIP)
+            static const bool r2_sdot4_s8 = [] {
+                const char* v = std::getenv("NCX_R2_SDOT4_S8");
+                return v && std::atoi(v) != 0;
+            }();
+            if (r2_sdot4_s8 && w.q && M >= 64 && (w.K & 127) == 0 && (w.N & 3) == 0) {
+                size_t cap_h = 0;
+                __half* scr = nc_r2_f16_get_scratch(&cap_h);
+                if (scr && ncx::launch_s8_sdot4_gemm_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, false, CLAMP, y,
+                                                         scr, cap_h * sizeof(__half), st)) return;
+            }
             static const bool r2_f16_s8 = [] {
                 const char* v = std::getenv("NCX_R2_F16_S8");
                 return v && std::atoi(v) != 0;
@@ -1394,6 +1404,16 @@ struct Engine {
             return;
         }
 #if defined(STRATA_USE_HIP)
+        static const bool r2_sdot4_s8_act = [] {
+            const char* v = std::getenv("NCX_R2_SDOT4_S8");
+            return v && std::atoi(v) != 0;
+        }();
+        if (!w.bf && r2_sdot4_s8_act && w.q && M >= 64 && (w.K & 127) == 0 && (w.N & 3) == 0) {
+            size_t cap_h = 0;
+            __half* scr = nc_r2_f16_get_scratch(&cap_h);
+            if (scr && ncx::launch_s8_sdot4_gemm_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, true, CLAMP, y,
+                                                     scr, cap_h * sizeof(__half), st)) return;
+        }
         static const bool r2_f16_s8_act = [] {
             const char* v = std::getenv("NCX_R2_F16_S8");
             return v && std::atoi(v) != 0;

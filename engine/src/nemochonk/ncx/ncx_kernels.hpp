@@ -31,6 +31,9 @@ void launch_decode_bf16(int code, const uint8_t* src, int rows, int cols, bool f
 void launch_decode_f16(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p,
                        __half* out, cudaStream_t st);
 void launch_dequant_q8_f16(const int8_t* q, const float* sc, int N, int K, bool fwht, __half* out, cudaStream_t st);
+bool launch_s8_sdot4_gemm_bf16(const int8_t* wq, const float* wsc, const __nv_bfloat16* x,
+                               int M, int N, int K, bool fwht, bool act, float clamp_scale,
+                               __nv_bfloat16* y, void* scr, size_t scr_bytes, cudaStream_t st);
 #endif
 void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p, float* out,
                        cudaStream_t st);

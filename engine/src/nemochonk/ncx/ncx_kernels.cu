@@ -8,6 +8,7 @@
 #include <cooperative_groups.h>
 #else
 #include <cublas_v2.h>
+#include "ncx_s8_sdot4_r2.cuh"
 #endif
 
 #include <algorithm>
@@ -1523,6 +1524,11 @@ __global__ void __launch_bounds__(256) k_dequant_q8_f16(
 void launch_dequant_q8_f16(const int8_t* q, const float* sc, int N, int K, bool fwht, __half* out, cudaStream_t st) {
     if ((K & 127) != 0) return;
     k_dequant_q8_f16<<<N, 256, 0, st>>>(q, sc, N, K, fwht ? 1 : 0, out);
+}
+bool launch_s8_sdot4_gemm_bf16(const int8_t* wq, const float* wsc, const __nv_bfloat16* x,
+                               int M, int N, int K, bool fwht, bool act, float clamp_scale,
+                               __nv_bfloat16* y, void* scr, size_t scr_bytes, cudaStream_t st) {
+    return s8r2::launch_s8_sdot4_gemm_bf16_impl(wq, wsc, x, M, N, K, fwht, act, clamp_scale, y, scr, scr_bytes, st);
 }
 #endif
 
