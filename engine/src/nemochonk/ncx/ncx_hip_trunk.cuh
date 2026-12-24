@@ -12,6 +12,24 @@
 
 namespace hipq {
 
+__device__ __forceinline__ float q8h_wsum_dpp(float v) {
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1200__) || defined(__gfx1201__)
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+    return v;
+#else
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+#endif
+}
+
 template <int KT, int RW, bool X16, bool ACT, typename OutT>
 __global__ void __launch_bounds__(256) k_gemv_q8h(const int8_t* __restrict__ q, const float* __restrict__ sc, const __nv_bfloat16* __restrict__ x, int N,
                                                   int fwht, float clamp_scale, OutT* __restrict__ y) {
@@ -81,9 +99,7 @@ __global__ void __launch_bounds__(256) k_gemv_q8h(const int8_t* __restrict__ q, 
     }
     #pragma unroll
     for (int r = 0; r < RW; ++r) {
-        float a = acc[r];
-        #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        const float a = q8h_wsum_dpp(acc[r]);
         if (lane == 0 && row0 + r < N) y[row0 + r] = cvt_out<OutT>(a);
     }
 }
@@ -114,6 +130,21 @@ static void launch_h(int rw, bool x16, const int8_t* q, const float* sc, const _
         else if (rw >= 2) launch_h_k<2, false, ACT, OutT>(q, sc, x, N, K, fwht, cs, y, st);
         else launch_h_k<1, false, ACT, OutT>(q, sc, x, N, K, fwht, cs, y, st);
     }
+}
+
+// Opt-in NCX_HIP_Q8H_M1=1: dispatches preloaded single-barrier hipq::k_gemv_q8h (with bit-exact DPP reduction) for M=1 S8_K trunk GEMVs.
+template <bool ACT, typename OutT>
+static bool try_launch_q8h_m1(
+    const int8_t* q, const float* sc, const __nv_bfloat16* x,
+    int M, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
+    if (M != 1 || (K != 1536 && K != 3072 && K != 4096 && K != 6144)) return false;
+    static const int mode = std::getenv("NCX_HIP_Q8H_M1") ? std::atoi(std::getenv("NCX_HIP_Q8H_M1")) : 0;
+    if (!mode) return false;
+    static const int rw_env = std::getenv("NCX_HIP_Q8H_RW") ? std::atoi(std::getenv("NCX_HIP_Q8H_RW")) : 2;
+    static const int x16_env = std::getenv("NCX_HIP_Q8H_X16") ? std::atoi(std::getenv("NCX_HIP_Q8H_X16")) : 1;
+    const int rw = (rw_env >= 4) ? 4 : ((rw_env <= 1) ? 1 : 2);
+    launch_h<ACT, OutT>(rw, x16_env != 0, q, sc, x, N, K, fwht, cs, y, st);
+    return true;
 }
 
 // ------------------------------------------------------------------------------------------------

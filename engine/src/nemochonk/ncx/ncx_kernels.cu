@@ -1300,6 +1300,9 @@ bool gemv_dm_supported(int K) { return g_trunk_dp && (K == 1536 || K == 3072 || 
 void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y,
                          cudaStream_t st) {
 #if defined(STRATA_USE_HIP)
+    if (act ? hipq::try_launch_q8h_m1<true, __nv_bfloat16>(q, sc, x, M, N, K, fwht, cs, y, st)
+            : hipq::try_launch_q8h_m1<false, __nv_bfloat16>(q, sc, x, M, N, K, fwht, cs, y, st))
+        return;
     if (act ? hipq::try_launch_lds_tb<DC_S8, true, __nv_bfloat16>(q, sc, nullptr, nullptr, x, M, N, K, fwht, cs, y, st)
             : hipq::try_launch_lds_tb<DC_S8, false, __nv_bfloat16>(q, sc, nullptr, nullptr, x, M, N, K, fwht, cs, y, st))
         return;

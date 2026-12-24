@@ -724,3 +724,21 @@ fused directly into `k_gather_latent_f16_strata` and
 - Not run: CUDA/SYCL builds (all new code guarded by `#if defined(STRATA_USE_HIP)`).
 - Note: `NCX_PROF=1` still slices `16K` into `4×4K` chunks instead of `prefill_super()`, so it falls back to `sdot4` (`632.8 t/s`).
 - Deployed to `build-nemochonk-gsq/strata-nemochonk` with `start-compact.sh` / `strata-compact.json`.
+
+### Preloaded `hipq::k_gemv_q8h` + Bit-Exact DPP for `Compact.strata` `S8_K` `M=1` (`NCX_HIP_Q8H_M1=1`)
+Previously `launch_gemv_dm_bf16` fell through to the `sm_86` `RW=1` kernel
+(`k_gemv_q8dm`) on RDNA2. Added opt-in `NCX_HIP_Q8H_M1=1` (`NCX_HIP_Q8H_RW=1|2|4`,
+`NCX_HIP_Q8H_X16=1|0`) dispatching the preloaded single-barrier
+`hipq::k_gemv_q8h` with bit-exact `16→8→4→2→1` DPP warp reduction
+(`q8h_wsum_dpp`).
+
+- Existing HIP trunk/expert switch sweep (`Compact.strata`, `pg=10`, `ssd=0`, `fp32`):
+  - `base`: `52.70 t/s` | `LDS_TB=2 X16=1 RW=1/2`: `49.08 / 48.00 t/s` | `LDS_TB=2 X16=0 RW=1/2`: `50.78 / 47.67 t/s`
+  - `W1R=2 W2P=2`: `51.26 t/s` | `W1R=4 W2P=2`: `52.65 t/s` | `W1R=8 W2P=4`: `51.69 t/s`
+- Profiled (`RW=2, X16=1`): `g_in` `4.663 → 4.522 ms` (`-3.0%`), `mixer_gdp` `0.913 → 0.845 ms` (`-7.4%`), `mixer_dsa` `0.501 → 0.438 ms` (`-12.6%`), total GPU-timed `19.063 → 18.589 ms` (`-0.474 ms/tok`). *(A streaming `k_gemv_q8h_stream` prototype regressed to `50.84 t/s` and was removed.)*
+- `RW` sweep (`X16=1`, DPP, `hit=0.8272`, `ssd=0`): `rw=1`: `52.79 t/s` | `rw=2`: `53.15 t/s` | **`rw=4`: `54.08 t/s`**.
+- Clean unprofiled `off/on/on/off` (`NCX_HIP_Q8H_M1=1 NCX_HIP_Q8H_RW=4 NCX_HIP_Q8H_X16=1`, `hit=0.8272`, `ssd=0`, `rss=25.16 GiB`):
+  - `OFF`: `52.57` / `52.66 t/s` (**mean `52.62 t/s`**)
+  - `ON `: **`54.16`** / **`53.27 t/s`** (**mean `53.72 t/s`**, **`+1.10 t/s` / `+2.1%`**)
+- Greedy parity (`gen`, prompt `0`, `40p → 256g`, `OFF` vs `ON RW=4`): **`256/256` exact match** (`52.7 → 54.1 t/s`).
+- Deployed to `build-nemochonk-gsq/strata-nemochonk` and enabled in `start-compact.sh`.
