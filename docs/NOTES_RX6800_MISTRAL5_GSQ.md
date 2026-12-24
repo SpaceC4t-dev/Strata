@@ -486,8 +486,93 @@ prompts:
 prefill** and **`1.61×` faster DMTP-5 decode**.
 
 ### Deployment status
-- `build-nemochonk-gsq/strata-nemochonk` updated to `481820d88`, and
-  `NCX_DECODE_PACK_CACHE_MIB=768` added to `start.sh` and `start-lan.sh`.
-- `--dmtp5` + `NCX_MTP_DEPTH=3 NCX_DCUT=0` is benchmarked in CLI `spec` mode;
-  enabling it in `--serve` (`strata.json`) is not yet tested on sampled
-  `temperature=1.0` requests.
+- `build-nemochonk-gsq/strata-nemochonk` updated to match the pushed branch
+  (with `DC_Q6_K` exact rescoring + `NCX_SERVE_SUPER=1` `mtp_live` catch-up).
+- `start.sh` and `start-lan.sh` now use `NCX_DECODE_PACK_CACHE_MIB=2048` and
+  leave `DMTP-5` **off** by default for real-text `--serve` workloads (see
+  section below). Users running highly repetitive/templated greedy workloads
+  can opt back in with `--spec 1 --dmtp5 <path>` and `NCX_SPEC_MTP=1`.
+
+## `DC_Q6_K` Exact Rescoring Fix & `NCX_SERVE_SUPER=1` + `mtp_live`
+
+### 1. Missing `case DC_Q6_K:` in `iq_lane_dot_sb_f32` (`ncx_iq_codec.cuh`)
+- On `GSQ-RCO IQ3_XXS`, `lm_head` uses `DC_Q6_K`. `iq_lane_dot_sb_f32` had no
+  `case DC_Q6_K:`, so every exact rescore in `k_mtp_proxy_head` returned
+  `0.0f`, forcing raw 2-bit proxy argmax and `prob ≈ 5e-6`.
+- Added `case DC_Q6_K:` matching `gguf_mixed_group<DC_Q6_K>` bit-for-bit.
+- Result on `bench-prompts.json` prompt 0 (synthetic repeating sequence
+  `[1,100,200..900] × 4`, `128K` ctx, `NCX_DECODE_PACK_CACHE_MIB=768`,
+  `gen=256`, exact `256/256` greedy match on all):
+  - `DEPTH=3, DCUT=0.25`: `44.2 t/s` (`×1.41`, `tau=3.81`, `188/195 = 96.4%`, `draft=2.7 / verify=78.0 ms`)
+  - **`DEPTH=3, DCUT=0.35`**: **`44.8 t/s` (`×1.44–1.47`, `tau=3.81`, `188/192 = 97.9%`, `draft=2.7 / verify=76.7 ms`)**
+  - **`DEPTH=3, DCUT=0.45`**: **`45.1 t/s` (`×1.44`, `tau=3.81`, `188/192 = 97.9%`, `draft=2.6 / verify=76.2 ms`)**
+  - `DEPTH=4, DCUT=0.35`: `38.8 t/s` (`×1.23`, `tau=4.06`, `verify=95.4 ms`)
+  - `DEPTH=5, DCUT=0.35`: `41.3 t/s` (`×1.33`, `tau=4.49`, `199/220 = 90.5%`, `verify=98.6 ms`)
+  - `DEPTH=5, DCUT=0.50`: `40.5 t/s` (`×1.29`, `tau=4.27`, `verify=95.8 ms`)
+  - `DEPTH=3, DCUT=0.35, NCX_MTP_HOT_EXPERTS=128`: `43.6 t/s` (`×1.39`, `tau=3.66`, `verify=75.7 ms`; `hot-64` wins and saves `106 MiB` VRAM)
+  - **`spec2` CLI (same prompt 0)**: **`47.2 t/s` (`×1.40`, `plain=33.7 t/s`, `156/158 = 98.7%`, `T1=33.84 ms, T3=66.49 ms, T4=70.65 ms, draft=1.64 ms/cycle`, `256/256` exact)**
+
+### 2. `NCX_SERVE_SUPER=1` with `mtp_live` (`ncx_serve.inc`)
+- Previously `NCX_SERVE_SUPER=1` was disabled whenever `mtp_live` was true,
+  falling back to repeated `4096`-token `e.forward()` calls (`4×` expert
+  uploads).
+- Removed `!mtp_live` from the `super_cap` guard and ran
+  `nc_wide_read_rmsnorm` + `mtp_prefill_chunk()` on tail chunks after
+  `e.prefill_super()`.
+- Verified in live `--serve`: a `4,626`-token prompt uploaded `27.47 GiB`
+  (`10,956` copies = `1×`) in `6.40 s` prefill (and `5,121` tokens uploaded
+  `27.49 GiB` / `10,965` copies in `7.08 s` with `DMTP-5` on, `27.13 GiB` /
+  `10,809` copies in `6.99 s` with `DMTP-5` off).
+
+## Real-Text `DMTP-5` & `NCX_DECODE_PACK_CACHE_MIB=2048` Findings (RX 6800, `128K` ctx)
+
+`bench-prompts.json` prompt 0 is a synthetic repeating sequence
+(`[1,100,200..900] × 4`). Testing three real natural-language/code prompts
+(`explain_quicksort`, `rust_cli`, `prose_history`, tokenized with the model's
+own tokenizer) exposed two critical facts:
+
+1. **Real-text `DMTP-5` acceptance is `25–33%` (`tau=1.57–1.79`), not `98%`**,
+   and `T=2..4` verify windows activate far more cold `HOME_PACK` experts.
+   - Unconditional `strata-nemochonk spec` (`768 MiB` cache, `gen=128`):
+     `plain=22.3 t/s`, `dmtp5=10.8 t/s (×0.48)`, `draft=2.0 ms`, `verify=133.3 ms`,
+     **`83,585 MiB` NVMe read** (`~138 MiB/tok` after load).
+   - `spec2` (`768 MiB` cache, `gen=256`): `plain=26.4 t/s`, `spec=24.6 t/s (×0.93)`,
+     window costs `T1=34.98 ms, T2=85.35 ms, T3=123.22 ms, T4=152.85 ms` (`Spec2`
+     correctly skipped `685/727` cycles).
+2. **Bumping `NCX_DECODE_PACK_CACHE_MIB` from `768` → `2048` MiB** cut real-text
+   NVMe reads per token by **~8.8×** (`~138 → ~15.6 MiB/tok`) with `28.8 GiB`
+   RSS (`3.8 GiB` RAM available):
+   - `spec2` (`2048 MiB` cache, `gen=256`): `rust_cli` plain `26.5 → 32.3 t/s`,
+     `prose_history` plain `27.8 → 32.2 t/s`, `explain_quicksort` `25.0` cold
+     fill → `27.8 t/s` warm; `T1` dropped `34.98 → 29.84 ms` (`-14.7%`).
+   - `4096 MiB` pushed memory pressure too close to `31.2 GiB` (`Swap: 0B`) and
+     stalled on the second prompt (though warm `explain_quicksort` reached
+     `30.8 t/s`). Keep **`2048 MiB`** as the safe ceiling until
+     `DecodePackCache` is packed tightly / `mmap` duplication is removed.
+
+### Live `--serve` A/B (`NCX_DECODE_PACK_CACHE_MIB=2048`, `NCX_SERVE_SUPER=1`, `128K` ctx)
+
+| Request | `DMTP-5` ON | `DMTP-5` OFF | Result |
+|---|---:|---:|---|
+| `greedy_cold` (`n=250/252`) | `6.05 t/s`, `p99=2,313 ms`, `24.0 GiB` NVMe | **`8.13 t/s`**, `p99=1,998 ms`, `6.45 GiB` NVMe | `3.7×` less NVMe (cache warm-up) |
+| `greedy_warm` (`n=250`) | `16.30 t/s`, `p99=154.3 ms`, `15.2 GiB` NVMe | **`30.80 t/s`**, **`p99=59.3 ms`**, **`2.03 GiB` NVMe** | **`+89%` speed, `2.6×` p99, `7.5×` less NVMe** |
+| `sampled_1.0` (`n=254/249`) | `28.57 t/s`, `p99=105.1 ms`, `2.72 GiB` NVMe | **`31.86 t/s`**, **`p99=58.9 ms`**, **`1.59 GiB` NVMe** | **`+11.5%` speed, `1.8×` p99, `1.7×` less NVMe** |
+| `prefill_4k_greedy` (`5,121` tok, `n=100`) | `16.73 t/s`, `p99=109.5 ms`, `14.9 GiB` NVMe (`MTP 35/59`) | **`32.04 t/s`**, **`p99=39.7 ms`**, **`9.92 GiB` NVMe** | **`+91.5%` speed, `2.8×` p99, `1.5×` less NVMe** |
+
+With `DMTP-5` off, `strata-nemochonk` keeps `+370 MiB` VRAM (`4,402` hot slots
+instead of `4,238`, `+164` experts) and avoids `mtp_kv_only` / speculative
+NVMe thrashing.
+
+### Next Optimization Priorities
+1. **Tighten `DecodePackCache` & unify `fetch_expert` with it:** currently
+   `DecodePackCache` allocates fixed `2.74 MiB` max-size slots (`~13%` waste),
+   and `missing` overflow past `NCX_CPU_MAX_PAGEABLE=10` bypasses it with
+   un-cached synchronous `O_DIRECT` reads. Also investigate the `~6.8 GiB` gap
+   between explicit buffers (`22 GiB`) and measured RSS (`28.8 GiB`) — reclaiming
+   `3–5 GiB` could fit nearly all `34 GiB` of experts in RAM and eliminate
+   cold-request NVMe stalls permanently.
+2. **Non-spec decode overhead (`~32 → ~38–40 t/s` DDR4 ceiling):** fuse `g_in`
+   (`5.49 ms/tok`, `18.5%`) and remove per-layer heap `std::vector` allocations
+   in host miss classification (`ncx_main.cu:4365–4410`, `115 µs/layer`).
+3. **Prefill (`1,234 → ~1,400–1,534 t/s` GPU ceiling):** GDP scan (`3.85 s`),
+   MoE `NN` padding (`eff=76%`), and 3-deep staging (`B2_wait_cp=1.07 s`).

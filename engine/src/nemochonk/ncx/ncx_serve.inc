@@ -782,7 +782,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
         static const bool serve_super = std::getenv("NCX_SERVE_SUPER") && std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0;
         const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
-        const int super_cap = (serve_super && !has_new_img_tokens && e.pp_on && e.pp_lm_on && !e.prof && !mtp_live)
+        const int super_cap = (serve_super && !has_new_img_tokens && e.pp_on && e.pp_lm_on && !e.prof)
             ? std::max(e.pp_T, e.pp_super_T) : 0;
         while (o < n) {
             const int rem = (pre_tail > o) ? (pre_tail - o) : (n - o);
@@ -791,6 +791,20 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (super_cap > 0 && T > 8) {
                 if (pre_tail > o && o + T > pre_tail) T = pre_tail - o;
                 e.prefill_super(ids.data() + o, T, o + T == n);
+                if (mtp_live) {
+                    const int C = e.pp_T;
+                    const int S_sup = (T + C - 1) / C;
+                    const int first_cell = std::max(0, (n - 1) - e.mtp.W_mtp);
+                    for (int c = 0; c < S_sup; ++c) {
+                        const int coff = c * C;
+                        const int Tc = std::min(C, T - coff);
+                        if (o + coff + Tc <= first_cell) continue;
+                        if (!(o + T == n && c == S_sup - 1)) {
+                            nc_wide_read_rmsnorm(e.d_lm_streams + (size_t)coff * R * H, e.readout, e.final_norm, e.d_final_h, Tc, H, R, EPS, e.st, e.pack.is_gguf, nullptr);
+                        }
+                        mtp_prefill_chunk(e, ids.data(), o + coff, Tc, n, have_prev);
+                    }
+                }
                 used_super = true;
             } else {
                 if (pre_tail > o && o + T > pre_tail) T = pre_tail - o;

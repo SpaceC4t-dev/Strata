@@ -745,6 +745,21 @@ __device__ __forceinline__ float iq_lane_dot_sb_f32(int code, const uint8_t* sb,
             }
             return fmaf(acc, dl, -ml * xsum);
         }
+        case DC_Q6_K: {
+            const int half = ib >> 2;
+            const int plane = ib & 3;
+            const int lo_sh = (plane >= 2) ? 4 : 0;
+            const int hi_sh = plane * 2;
+            const uint8_t* ql = sb + 64 * half + 32 * (plane & 1) + l * 8;
+            const uint8_t* qh = sb + 128 + 32 * half + l * 8;
+            const float dl = iq_fp16(iq_rd16(sb + 208)) * static_cast<float>(static_cast<int8_t>(sb[192 + (lane >> 1)]));
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int q = static_cast<int>(((ql[k] >> lo_sh) & 15u) | (((qh[k] >> hi_sh) & 3u) << 4)) - 32;
+                acc = fmaf(static_cast<float>(q), xv[k], acc);
+            }
+            return acc * dl;
+        }
         case DC_Q8_0: {
             const uint8_t* blk = sb + ib * 34;
             const float d = iq_fp16(iq_rd16(blk));
