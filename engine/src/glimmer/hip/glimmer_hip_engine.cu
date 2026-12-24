@@ -14,6 +14,7 @@
 #include "glimmer_hip_kernels.cuh"
 #include "glimmer_hip_quant.cuh"
 #include "glimmer_hip_wmma.cuh"
+#include "glimmer_rdna2_gemm.cuh"
 #include "nc_elastic_hip.hpp"
 
 #include "../glimmer_cpu_ffn.hpp"
@@ -351,7 +352,7 @@ __global__ void __launch_bounds__(256) k_fp8_amax_reduce(
     }
 }
 
-enum class ActBufFormat { Invalid, Fp16, Bf16, Fp8, NvFp4, MxFp8, NvFp4Lt };
+enum class ActBufFormat { Invalid, Fp16, Bf16, Fp8, NvFp4, MxFp8, NvFp4Lt, SoaI8 };
 enum class LogitMode { None, LastRaw, AllRaw, LastGreedyArgmax, AllGreedyArgmax };
 
 struct DeviceWorkspace {
@@ -699,8 +700,14 @@ struct GlimmerEngine::Impl {
     bool prof_rounds = false;
     const bool tap_pinned = (std::getenv("GLIMMER_TAP_PINNED") != nullptr &&
                              std::atoi(std::getenv("GLIMMER_TAP_PINNED")) != 0);
-    const bool enable_kv_flash_fp32 = (std::getenv("GLIMMER_KV_FLASH_FP32") != nullptr &&
-                                       std::atoi(std::getenv("GLIMMER_KV_FLASH_FP32")) != 0);
+    const bool enable_kv_flash_fp32 = [&]() {
+        if (const char* e = std::getenv("GLIMMER_KV_FLASH_FP32"); e && *e) return std::atoi(e) != 0;
+        int dev = 0;
+        if (hipGetDevice(&dev) != hipSuccess) return false;
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
+        return !hip_compat::gcn_has_wmma(prop.gcnArchName);
+    }();
     const bool enable_sm61_dp4a = (std::getenv("GLIMMER_SM61_DP4A") != nullptr &&
                                    std::atoi(std::getenv("GLIMMER_SM61_DP4A")) != 0);
     bool allow_sm61_dp4a(const DeviceWorkspace& w) const {
@@ -1906,7 +1913,10 @@ struct GlimmerEngine::Impl {
             }
             size_t reserve = ws[d].is_uma
                 ? std::max<size_t>(4ull << 30, total_b / 8u)
-                : std::max<size_t>(768ull << 20, total_b / 16u);
+                : std::max<size_t>(256ull << 20, total_b / 64u);
+            if (const char* er = std::getenv("GLIMMER_IQ_RESERVE_MIB"); er && *er) {
+                reserve = static_cast<size_t>(std::max(0, std::atoi(er))) << 20;
+            }
 #ifdef _WIN32
             if (!ws[d].is_uma) {
                 // Keep generous dedicated WDDM headroom (especially under paged batching) so IQ repack never spills.
@@ -2142,8 +2152,12 @@ struct GlimmerEngine::Impl {
                     w.x_f16_fmt = ActBufFormat::Fp16;
                     w.q8_1_valid = false;
                 }
-                if (!hip_wmma::gemm_f16(w.x_f16, static_cast<const __half*>(mat.d_ptr), y_f32,
-                                        T, N, K, N, 1.0f, w.stream, w.has_wmma)) {
+                const bool ok = w.has_wmma
+                    ? hip_wmma::gemm_f16(w.x_f16, static_cast<const __half*>(mat.d_ptr), y_f32,
+                                         T, N, K, N, 1.0f, w.stream, true)
+                    : rdna2_gemm::gemm_f16(w.x_f16, static_cast<const __half*>(mat.d_ptr), y_f32,
+                                           T, N, K, N, 1.0f, w.stream);
+                if (!ok) {
                     throw CudaError("hip_wmma::gemm_f16 failed N=" + std::to_string(N) +
                                     " T=" + std::to_string(T) + " K=" + std::to_string(K));
                 }
@@ -2156,9 +2170,14 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Bf16;
                 w.q8_1_valid = false;
             }
-            if (!hip_wmma::gemm_bf16(reinterpret_cast<const __nv_bfloat16*>(w.x_f16),
-                                     static_cast<const __nv_bfloat16*>(mat.d_ptr), y_f32,
-                                     T, N, K, N, 1.0f, w.stream, w.has_wmma)) {
+            const bool ok = w.has_wmma
+                ? hip_wmma::gemm_bf16(reinterpret_cast<const __nv_bfloat16*>(w.x_f16),
+                                      static_cast<const __nv_bfloat16*>(mat.d_ptr), y_f32,
+                                      T, N, K, N, 1.0f, w.stream, true)
+                : rdna2_gemm::gemm_bf16(reinterpret_cast<const __nv_bfloat16*>(w.x_f16),
+                                        static_cast<const __nv_bfloat16*>(mat.d_ptr), y_f32,
+                                        T, N, K, N, 1.0f, w.stream);
+            if (!ok) {
                 throw CudaError("hip_wmma::gemm_bf16 failed N=" + std::to_string(N) +
                                 " T=" + std::to_string(T) + " K=" + std::to_string(K));
             }
@@ -2235,7 +2254,36 @@ struct GlimmerEngine::Impl {
             return;
         }
 
-        // 4b. RDNA2 (gfx103x) FP16 tiled prefill (zero rocBLAS!).
+        // 4b. RDNA2 (gfx103x) INT8 sdot4 tiled prefill (zero rocBLAS, zero extra VRAM!).
+        // Same-stream execution needs only one panel at a time, so use the FULL tile_deq_pool_bytes (2x larger tiles!).
+        static const bool use_rdna2_i8_pf = (std::getenv("GLIMMER_RDNA2_PREFILL") == nullptr ||
+                                             std::atoi(std::getenv("GLIMMER_RDNA2_PREFILL")) != 0);
+        if (use_rdna2_i8_pf && (K & 255) == 0 && rdna2_gemm::supports_i8p16_qtype(qt)) {
+            const int max_tile_rows = rdna2_gemm::i8p16_max_tile_rows(w.tile_deq_pool_bytes, K);
+            if (max_tile_rows >= 16) {
+                auto* x_soa = static_cast<uint8_t*>(w.q8_1);
+                if (w.x_f16_fmt != ActBufFormat::SoaI8) {
+                    rdna2_gemm::quantize_x_soa_i8(x_f32, x_soa, T, K, w.stream);
+                    w.x_f16_fmt = ActBufFormat::SoaI8;
+                    w.q8_1_valid = false;
+                }
+                const float alpha = nvfp4_s;
+                const bool is_p32 = (qt == 52 || qt == 53 || qt == 23 || qt == 8 || qt == 42);
+                for (int row0 = 0; row0 < N; row0 += max_tile_rows) {
+                    const int tile_n = std::min(max_tile_rows, N - row0);
+                    uint8_t* panel = w.tile_deq_buf;
+                    if (!rdna2_gemm::dequant_tile_i8p16(qt, mat.d_ptr, panel, row0, tile_n, K, w.stream)) {
+                        throw std::runtime_error("rdna2_gemm::dequant_tile_i8p16 failed qtype=" + std::to_string(qt));
+                    }
+                    if (!rdna2_gemm::gemm_i8p16_sdot4(x_soa, panel, y_f32 + row0, T, tile_n, K, N, alpha, w.stream, is_p32)) {
+                        throw CudaError("rdna2_gemm::gemm_i8p16_sdot4 failed qtype=" + std::to_string(qt));
+                    }
+                }
+                return;
+            }
+        }
+
+        // 4c. RDNA2 (gfx103x) FP16 tiled prefill fallback (zero rocBLAS!).
         if (w.x_f16_fmt != ActBufFormat::Fp16) {
             kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
             w.x_f16_fmt = ActBufFormat::Fp16;

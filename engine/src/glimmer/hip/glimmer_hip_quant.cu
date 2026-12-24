@@ -3861,10 +3861,593 @@ k_glimmer_ffn_swiglu_up_q81(const uint8_t* __restrict__ W_up,
     }
 }
 
+template <NcQuantType QT>
+__host__ __device__ constexpr bool rdna2_has_mtile_qt() noexcept {
+    return QT == NcQuantType::Q8_0 || QT == NcQuantType::Q2_K || QT == NcQuantType::Q3_K ||
+           QT == NcQuantType::Q4_K || QT == NcQuantType::Q5_K || QT == NcQuantType::Q6_K ||
+           QT == NcQuantType::IQ4_XS || QT == NcQuantType::Q2_0 || QT == NcQuantType::NVFP4 ||
+           QT == NcQuantType::RP_Q2 || QT == NcQuantType::RP_Q3 ||
+           QT == NcQuantType::RP_Q4_IQ3S || QT == NcQuantType::RP_Q4_IQ3XXS;
+}
+
+template <NcQuantType QT, int NC, bool SWIGLU_UP>
+__global__ void __launch_bounds__(256, 2)
+k_glimmer_gemv_q8_1_r1_mt(const uint8_t* __restrict__ W,
+                          const Q81Block* X,
+                          float* Y,
+                          int T, int N, int K) {
+    __shared__ IqSmemLayout<QT> s_iq;
+    iq_stage_smem<QT>(s_iq, static_cast<int>(threadIdx.x), 256);
+
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int lane    = static_cast<int>(threadIdx.x & 31);
+    const int row     = static_cast<int>(blockIdx.x) * 8 + warp_id;
+    if (row >= N) return;
+
+    const size_t rb = kq_row_bytes_ct<QT>(K);
+    const uint8_t* wr[1] = { W + (size_t)row * rb };
+
+    float acc[1][NC];
+    #pragma unroll
+    for (int j = 0; j < NC; ++j) acc[0][j] = 0.0f;
+
+    q81_dot_dispatch<QT, NC, 1>(wr, K, X, T, lane, 0, 1, s_iq, acc);
+
+    #pragma unroll
+    for (int j = 0; j < NC; ++j) {
+        if (j < T) {
+            const float s = kq_warp_sum(acc[0][j]);
+            if (lane == 0) {
+                const int64_t idx = (int64_t)j * N + row;
+                if constexpr (SWIGLU_UP) {
+                    const float g = pdl::ld_act(Y + idx);
+                    Y[idx] = (g / (1.0f + expf(-g))) * s;
+                } else {
+                    Y[idx] = s;
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// RDNA2 (gfx103x) LDS-Staged, Register-Unpacked, int4-LDS Wave32 sdot4 GEMM
+// for T=4..16 (DFlash verify & small batched decode).
+// All 10 Muse-Glimmer / DFlash quant types share ONE zero-bank-conflict sdot4 core!
+// ============================================================================
+
+template <NcQuantType QT>
+__host__ __device__ constexpr bool rdna2_sb256_supported() noexcept {
+    return QT == NcQuantType::Q2_K || QT == NcQuantType::Q3_K || QT == NcQuantType::Q4_K ||
+           QT == NcQuantType::IQ4_XS || QT == NcQuantType::Q8_0 || QT == NcQuantType::Q2_0 ||
+           QT == NcQuantType::RP_Q2 || QT == NcQuantType::RP_Q3 ||
+           QT == NcQuantType::RP_Q4_IQ3S || QT == NcQuantType::RP_Q4_IQ3XXS;
+}
+
+template <NcQuantType QT>
+__host__ __device__ constexpr bool rdna2_sb256_two_scales() noexcept {
+    return QT == NcQuantType::Q2_K || QT == NcQuantType::Q3_K ||
+           QT == NcQuantType::RP_Q2 || QT == NcQuantType::RP_Q3;
+}
+
+template <NcQuantType QT>
+__host__ __device__ constexpr bool rdna2_sb256_has_min() noexcept {
+    return QT == NcQuantType::Q2_K || QT == NcQuantType::Q4_K;
+}
+
+template <NcQuantType QT>
+__device__ __forceinline__ void rdna2_unpack_blk32(
+    const uint8_t* wr, int sb, int ib,
+    int (&w)[8], float& dl0, float& dl1, float& ml0, float& ml1) {
+    if constexpr (QT == NcQuantType::RP_Q4_IQ3S) {
+        const uint8_t* p = wr + (size_t)136u * sb;
+        const float d = pdl::ld_cs_f16_f32(p + 132u);
+        const uint32_t sc8 = pdl::ld_cs_u32(p + 128u);
+        dl0 = d * static_cast<float>(1 + 2 * static_cast<int>((sc8 >> (4 * ib)) & 0x0Fu));
+        const uint8_t* qp = p + (size_t)(ib * 16);
+        const uint32_t q0 = pdl::ld_cs_u32(qp + 0u);
+        const uint32_t q1 = pdl::ld_cs_u32(qp + 4u);
+        const uint32_t q2 = pdl::ld_cs_u32(qp + 8u);
+        const uint32_t q3 = pdl::ld_cs_u32(qp + 12u);
+        w[0] = hip_dev::vsub4(static_cast<int>((q0 & 0x0F0F0F0Fu) << 1), 0x0F0F0F0F);
+        w[1] = hip_dev::vsub4(static_cast<int>((q1 & 0x0F0F0F0Fu) << 1), 0x0F0F0F0F);
+        w[2] = hip_dev::vsub4(static_cast<int>((q2 & 0x0F0F0F0Fu) << 1), 0x0F0F0F0F);
+        w[3] = hip_dev::vsub4(static_cast<int>((q3 & 0x0F0F0F0Fu) << 1), 0x0F0F0F0F);
+        w[4] = hip_dev::vsub4(static_cast<int>(((q0 >> 4) & 0x0F0F0F0Fu) << 1), 0x0F0F0F0F);
+        w[5] = hip_dev::vsub4(static_cast<int>(((q1 >> 4) & 0x0F0F0F0Fu) << 1), 0x0F0F0F0F);
+        w[6] = hip_dev::vsub4(static_cast<int>(((q2 >> 4) & 0x0F0F0F0Fu) << 1), 0x0F0F0F0F);
+        w[7] = hip_dev::vsub4(static_cast<int>(((q3 >> 4) & 0x0F0F0F0Fu) << 1), 0x0F0F0F0F);
+    } else if constexpr (QT == NcQuantType::RP_Q4_IQ3XXS) {
+        const uint8_t* p = wr + (size_t)136u * sb;
+        const float d = pdl::ld_cs_f16_f32(p + 132u);
+        const uint32_t sc8 = pdl::ld_cs_u32(p + 128u);
+        dl0 = d * (0.5f + static_cast<float>((sc8 >> (4 * ib)) & 0x0Fu));
+        const uint8_t* qp = p + (size_t)(ib * 16);
+        const int2 v0 = hip_dev::iq3xxs_lut16(pdl::ld_cs_u32(qp + 0u));
+        const int2 v1 = hip_dev::iq3xxs_lut16(pdl::ld_cs_u32(qp + 4u));
+        const int2 v2 = hip_dev::iq3xxs_lut16(pdl::ld_cs_u32(qp + 8u));
+        const int2 v3 = hip_dev::iq3xxs_lut16(pdl::ld_cs_u32(qp + 12u));
+        w[0] = v0.x; w[1] = v1.x; w[2] = v2.x; w[3] = v3.x;
+        w[4] = v0.y; w[5] = v1.y; w[6] = v2.y; w[7] = v3.y;
+    } else if constexpr (QT == NcQuantType::RP_Q3) {
+        const uint8_t* p = wr + (size_t)108u * sb;
+        const float d = pdl::ld_cs_f16_f32(p + 104u);
+        const uint8_t scb = pdl::ld_cs_u8(p + 96u + ib);
+        dl0 = d * (0.125f + 0.25f * static_cast<float>(scb & 0x0Fu));
+        dl1 = d * (0.125f + 0.25f * static_cast<float>(scb >> 4));
+        const uint32_t v0 = pdl::ld_cs_u32(p + (size_t)(ib * 12 + 0));
+        const uint32_t v1 = pdl::ld_cs_u32(p + (size_t)(ib * 12 + 4));
+        const uint32_t v2 = pdl::ld_cs_u32(p + (size_t)(ib * 12 + 8));
+        w[0] = hip_dev::rp_q3_unpack4(v0 & 0x07070707u);
+        w[1] = hip_dev::rp_q3_unpack4((v0 >> 3) & 0x07070707u);
+        w[2] = hip_dev::rp_q3_unpack4(v1 & 0x07070707u);
+        w[3] = hip_dev::rp_q3_unpack4((v1 >> 3) & 0x07070707u);
+        w[4] = hip_dev::rp_q3_unpack4(v2 & 0x07070707u);
+        w[5] = hip_dev::rp_q3_unpack4((v2 >> 3) & 0x07070707u);
+        w[6] = hip_dev::rp_q3_unpack4(((v0 >> 6) & 0x03030303u) | ((v1 >> 4) & 0x04040404u));
+        w[7] = hip_dev::rp_q3_unpack4(((v2 >> 6) & 0x03030303u) | ((v1 >> 5) & 0x04040404u));
+    } else if constexpr (QT == NcQuantType::RP_Q2) {
+        const uint8_t* p = wr + (size_t)80u * sb;
+        const float d = pdl::ld_cs_f16_f32(p + 76u) * 0.125f;
+        const uint8_t scb = pdl::ld_cs_u8(p + 68u + ib);
+        dl0 = d * static_cast<float>(2 * static_cast<int>(scb & 0x0Fu) + 1);
+        dl1 = d * static_cast<float>(2 * static_cast<int>(scb >> 4) + 1);
+        const uint32_t d4 = pdl::ld_cs_u32(p + 64u) >> (ib * 4);
+        const bool n0 = (d4 & 1u) != 0u, n1 = (d4 & 2u) != 0u;
+        const bool n2 = (d4 & 4u) != 0u, n3 = (d4 & 8u) != 0u;
+        const uint32_t q0 = pdl::ld_cs_u32(p + (size_t)(ib * 8));
+        const uint32_t q1 = pdl::ld_cs_u32(p + (size_t)(ib * 8 + 4));
+        w[0] = hip_dev::rp_q2_unpack4(static_cast<uint8_t>(q0 & 0xFFu), n0);
+        w[1] = hip_dev::rp_q2_unpack4(static_cast<uint8_t>((q0 >> 8) & 0xFFu), n0);
+        w[2] = hip_dev::rp_q2_unpack4(static_cast<uint8_t>((q0 >> 16) & 0xFFu), n1);
+        w[3] = hip_dev::rp_q2_unpack4(static_cast<uint8_t>(q0 >> 24), n1);
+        w[4] = hip_dev::rp_q2_unpack4(static_cast<uint8_t>(q1 & 0xFFu), n2);
+        w[5] = hip_dev::rp_q2_unpack4(static_cast<uint8_t>((q1 >> 8) & 0xFFu), n2);
+        w[6] = hip_dev::rp_q2_unpack4(static_cast<uint8_t>((q1 >> 16) & 0xFFu), n3);
+        w[7] = hip_dev::rp_q2_unpack4(static_cast<uint8_t>(q1 >> 24), n3);
+    } else if constexpr (QT == NcQuantType::IQ4_XS) {
+        const uint8_t* p = wr + (size_t)136u * sb;
+        const uint32_t h0 = pdl::ld_cs_u32(p + 0u);
+        const uint32_t sl = pdl::ld_cs_u32(p + 4u);
+        const float d = __half2float(__ushort_as_half(static_cast<uint16_t>(h0 & 0xFFFFu)));
+        const uint32_t sh = h0 >> 16;
+        const int ls = static_cast<int>(((sl >> (4 * ib)) & 15u) | (((sh >> (2 * ib)) & 3u) << 4));
+        dl0 = d * static_cast<float>(ls - 32);
+        const uint8_t* qp = p + 8u + (size_t)ib * 16u;
+        const uint32_t q0 = pdl::ld_cs_u32(qp + 0u);
+        const uint32_t q1 = pdl::ld_cs_u32(qp + 4u);
+        const uint32_t q2 = pdl::ld_cs_u32(qp + 8u);
+        const uint32_t q3 = pdl::ld_cs_u32(qp + 12u);
+        w[0] = static_cast<int>(kq_unpack_iq4nl_4(q0, false));
+        w[1] = static_cast<int>(kq_unpack_iq4nl_4(q1, false));
+        w[2] = static_cast<int>(kq_unpack_iq4nl_4(q2, false));
+        w[3] = static_cast<int>(kq_unpack_iq4nl_4(q3, false));
+        w[4] = static_cast<int>(kq_unpack_iq4nl_4(q0, true));
+        w[5] = static_cast<int>(kq_unpack_iq4nl_4(q1, true));
+        w[6] = static_cast<int>(kq_unpack_iq4nl_4(q2, true));
+        w[7] = static_cast<int>(kq_unpack_iq4nl_4(q3, true));
+    } else if constexpr (QT == NcQuantType::Q4_K) {
+        const uint8_t* p = wr + (size_t)144u * sb;
+        const uint4 hdr = pdl::ld_cs_u4(p);
+        const int g = ib >> 1;
+        const int hi_half = ib & 1;
+        const uint32_t sh = static_cast<uint32_t>(g & 1) * 16u;
+        const bool hi = (g >= 2);
+        const uint32_t a0 = hdr.y >> sh, a1 = hdr.z >> sh, a2 = hdr.w >> sh;
+        const float d    = __half2float(__ushort_as_half(static_cast<uint16_t>(hdr.x & 0xFFFFu)));
+        const float dmin = __half2float(__ushort_as_half(static_cast<uint16_t>(hdr.x >> 16)));
+        const uint32_t scp = hi ? ((a2 & 0x0F0Fu) | (((a0 >> 6) & 0x0303u) << 4)) : (a0 & 0x3F3Fu);
+        const uint32_t mnp = hi ? (((a2 >> 4) & 0x0F0Fu) | (((a1 >> 6) & 0x0303u) << 4)) : (a1 & 0x3F3Fu);
+        dl0 = d * static_cast<float>(hi_half ? ((scp >> 8) & 0xFFu) : (scp & 0xFFu));
+        ml0 = dmin * static_cast<float>(hi_half ? ((mnp >> 8) & 0xFFu) : (mnp & 0xFFu));
+        const uint8_t* qp = p + 16 + 32 * g;
+        const uint4 v0 = pdl::ld_cs_u4(qp + 0);
+        const uint4 v1 = pdl::ld_cs_u4(qp + 16);
+        const uint32_t rsh = static_cast<uint32_t>(hi_half * 4);
+        w[0] = static_cast<int>((v0.x >> rsh) & 0x0F0F0F0Fu);
+        w[1] = static_cast<int>((v0.y >> rsh) & 0x0F0F0F0Fu);
+        w[2] = static_cast<int>((v0.z >> rsh) & 0x0F0F0F0Fu);
+        w[3] = static_cast<int>((v0.w >> rsh) & 0x0F0F0F0Fu);
+        w[4] = static_cast<int>((v1.x >> rsh) & 0x0F0F0F0Fu);
+        w[5] = static_cast<int>((v1.y >> rsh) & 0x0F0F0F0Fu);
+        w[6] = static_cast<int>((v1.z >> rsh) & 0x0F0F0F0Fu);
+        w[7] = static_cast<int>((v1.w >> rsh) & 0x0F0F0F0Fu);
+    } else if constexpr (QT == NcQuantType::Q2_K) {
+        const uint8_t* p = wr + (size_t)84u * sb;
+        const int n = ib >> 2;
+        const int s = ib & 3;
+        const uint32_t dm_u = pdl::ld_cs_u32(p + 80u);
+        const float d    = __half2float(__ushort_as_half(static_cast<uint16_t>(dm_u & 0xFFFFu)));
+        const float dmin = __half2float(__ushort_as_half(static_cast<uint16_t>(dm_u >> 16)));
+        const uint16_t scp = pdl::ld_cs_u16(p + static_cast<size_t>(ib * 2));
+        dl0 = d    * static_cast<float>(scp & 0xFu);
+        ml0 = dmin * static_cast<float>((scp >> 4) & 0xFu);
+        dl1 = d    * static_cast<float>((scp >> 8) & 0xFu);
+        ml1 = dmin * static_cast<float>((scp >> 12) & 0xFu);
+        const uint32_t sh = static_cast<uint32_t>(2 * s);
+        const uint8_t* qp0 = p + 16u + 32u * n;
+        const uint8_t* qp1 = qp0 + 16u;
+        w[0] = static_cast<int>((pdl::ld_cs_u32(qp0 + 0u)  >> sh) & 0x03030303u);
+        w[1] = static_cast<int>((pdl::ld_cs_u32(qp0 + 4u)  >> sh) & 0x03030303u);
+        w[2] = static_cast<int>((pdl::ld_cs_u32(qp0 + 8u)  >> sh) & 0x03030303u);
+        w[3] = static_cast<int>((pdl::ld_cs_u32(qp0 + 12u) >> sh) & 0x03030303u);
+        w[4] = static_cast<int>((pdl::ld_cs_u32(qp1 + 0u)  >> sh) & 0x03030303u);
+        w[5] = static_cast<int>((pdl::ld_cs_u32(qp1 + 4u)  >> sh) & 0x03030303u);
+        w[6] = static_cast<int>((pdl::ld_cs_u32(qp1 + 8u)  >> sh) & 0x03030303u);
+        w[7] = static_cast<int>((pdl::ld_cs_u32(qp1 + 12u) >> sh) & 0x03030303u);
+    } else if constexpr (QT == NcQuantType::Q3_K) {
+        const uint8_t* p = wr + (size_t)110u * sb;
+        const int n = ib >> 2;
+        const int s = ib & 3;
+        const float d = pdl::ld_cs_f16_f32(p + 108u);
+        auto get_sc = [&](int t) -> int {
+            const uint8_t sb_lo = pdl::ld_cs_u8(p + 96 + (t & 7));
+            const uint8_t sb_hi = pdl::ld_cs_u8(p + 104 + (t & 3));
+            const int lo4 = (t < 8) ? (sb_lo & 15) : (sb_lo >> 4);
+            const int hi2 = (sb_hi >> (2 * (t >> 2))) & 3;
+            return (lo4 | (hi2 << 4)) - 32;
+        };
+        dl0 = d * static_cast<float>(get_sc(2 * ib + 0));
+        dl1 = d * static_cast<float>(get_sc(2 * ib + 1));
+        const int hm_bit = 4 * n + s;
+        const uint32_t qsh = static_cast<uint32_t>(2 * s);
+        const uint8_t* qp = p + 32u + 32u * n;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t hmw = pdl::ld_cs_u32_a2(p + 4u * k);
+            const uint32_t qsw = pdl::ld_cs_u32_a2(qp + 4u * k);
+            const uint32_t lo2 = (qsw >> qsh) & 0x03030303u;
+            const uint32_t hb  = (hmw >> hm_bit) & 0x01010101u;
+            w[k] = static_cast<int>(lo2 | (((~hb) & 0x01010101u) * 0xFCu));
+        }
+    } else if constexpr (QT == NcQuantType::Q8_0) {
+        const uint8_t* p = wr + (size_t)34u * (sb * 8 + ib);
+        dl0 = pdl::ld_cs_f16_f32(p);
+        const uint8_t* q = p + 2;
+        const uintptr_t mis = reinterpret_cast<uintptr_t>(q) & 2u;
+        const uint32_t* qp = reinterpret_cast<const uint32_t*>(q - mis);
+        if (mis) {
+            const uint32_t u0 = pdl::ld_cs_u32(qp + 0);
+            const uint32_t u1 = pdl::ld_cs_u32(qp + 1);
+            const uint32_t u2 = pdl::ld_cs_u32(qp + 2);
+            const uint32_t u3 = pdl::ld_cs_u32(qp + 3);
+            const uint32_t u4 = pdl::ld_cs_u32(qp + 4);
+            const uint32_t u5 = pdl::ld_cs_u32(qp + 5);
+            const uint32_t u6 = pdl::ld_cs_u32(qp + 6);
+            const uint32_t u7 = pdl::ld_cs_u32(qp + 7);
+            const uint32_t u8 = static_cast<uint32_t>(pdl::ld_cs_u16(q + 30));
+            w[0] = static_cast<int>((u0 >> 16) | (u1 << 16));
+            w[1] = static_cast<int>((u1 >> 16) | (u2 << 16));
+            w[2] = static_cast<int>((u2 >> 16) | (u3 << 16));
+            w[3] = static_cast<int>((u3 >> 16) | (u4 << 16));
+            w[4] = static_cast<int>((u4 >> 16) | (u5 << 16));
+            w[5] = static_cast<int>((u5 >> 16) | (u6 << 16));
+            w[6] = static_cast<int>((u6 >> 16) | (u7 << 16));
+            w[7] = static_cast<int>((u7 >> 16) | (u8 << 16));
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) w[k] = static_cast<int>(pdl::ld_cs_u32(qp + k));
+        }
+    } else if constexpr (QT == NcQuantType::Q2_0) {
+        const uint8_t* p = wr + (size_t)18u * (sb * 4 + (ib >> 1));
+        const int hf = ib & 1;
+        dl0 = pdl::ld_cs_f16_f32(p);
+        const uint32_t r0 = pdl::ld_cs_u32_a2(p + 2u + static_cast<size_t>(hf) * 8u);
+        const uint32_t r1 = pdl::ld_cs_u32_a2(p + 6u + static_cast<size_t>(hf) * 8u);
+        w[0] = static_cast<int>(kq_unpack_q2_0_4(static_cast<uint8_t>(r0 & 0xFFu)));
+        w[1] = static_cast<int>(kq_unpack_q2_0_4(static_cast<uint8_t>((r0 >> 8) & 0xFFu)));
+        w[2] = static_cast<int>(kq_unpack_q2_0_4(static_cast<uint8_t>((r0 >> 16) & 0xFFu)));
+        w[3] = static_cast<int>(kq_unpack_q2_0_4(static_cast<uint8_t>(r0 >> 24)));
+        w[4] = static_cast<int>(kq_unpack_q2_0_4(static_cast<uint8_t>(r1 & 0xFFu)));
+        w[5] = static_cast<int>(kq_unpack_q2_0_4(static_cast<uint8_t>((r1 >> 8) & 0xFFu)));
+        w[6] = static_cast<int>(kq_unpack_q2_0_4(static_cast<uint8_t>((r1 >> 16) & 0xFFu)));
+        w[7] = static_cast<int>(kq_unpack_q2_0_4(static_cast<uint8_t>(r1 >> 24)));
+    }
+}
+
+template <NcQuantType QT, int TC, int R, int WPB, bool SWIGLU_UP>
+__global__ void __launch_bounds__(WPB * 32, 2)
+k_rdna2_q81_sb256_mt(const uint8_t* __restrict__ W,
+                     const Q81Block* __restrict__ X,
+                     float* __restrict__ Y,
+                     int T, int N, int K) {
+    static_assert(TC == 8 || TC == 16, "TC must be 8 or 16");
+    constexpr int NG = TC / 4;
+    constexpr bool TWO_SC = rdna2_sb256_two_scales<QT>();
+    constexpr bool HAS_MIN = rdna2_sb256_has_min<QT>();
+    constexpr int SA_DIM = HAS_MIN ? 2 : 1;
+
+    // Zero-bank-conflict int4 reader layout: [k][jg][lane][t_sub]
+    __shared__ alignas(16) int s_xq[8][NG][32][4];
+    __shared__ alignas(16) float s_dx[NG][32][4];
+    __shared__ alignas(16) int s_sa[SA_DIM][NG][32][4];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int sbl = lane >> 3;
+    const int ib = lane & 7;
+    const int row0 = (static_cast<int>(blockIdx.x) * WPB + warp_id) * R;
+
+    const int nsb = K >> 8;
+    const int nb32 = K >> 5;
+    const size_t rb = kq_row_bytes_ct<QT>(K);
+    const uint8_t* wr[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int rr = (row0 + r < N) ? (row0 + r) : (N - 1);
+        wr[r] = W + static_cast<size_t>(rr) * rb;
+    }
+
+    float acc[R][TC];
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int j = 0; j < TC; ++j) acc[r][j] = 0.0f;
+
+    // 256 threads = 8 warps. Each warp (warp_id 0..7) stages tokens matching lane=(sbl,ib).
+    // For TC=16 (4 groups * 4 tokens = 16 tokens): 2 tokens per warp (warp_id, warp_id+8).
+    // For TC=8 (2 groups * 4 tokens = 8 tokens): 1 token per warp (warp_id).
+    for (int sb0 = 0; sb0 < nsb; sb0 += 4) {
+        const int sb = sb0 + sbl;
+        const bool sb_ok = (sb < nsb);
+        const int blk = (sb << 3) + ib;
+
+        constexpr int T_PER_WARP = (TC + WPB - 1) / WPB;
+        #pragma unroll
+        for (int tw = 0; tw < T_PER_WARP; ++tw) {
+            const int t = warp_id + tw * WPB;
+            if (t < TC) {
+                const int jg = t >> 2;
+                const int ts = t & 3;
+                if (sb_ok && t < T) {
+                    const Q81Block* xb = X + static_cast<size_t>(t) * nb32 + blk;
+                    const float da = __low2float(pdl::ld_act(&xb->ds));
+                    const int* xq32 = reinterpret_cast<const int*>(xb->qs);
+                    s_dx[jg][lane][ts] = da;
+                    int sa0 = 0, sa1 = 0;
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const int a0 = pdl::ld_act(xq32 + k);
+                        const int a1 = pdl::ld_act(xq32 + 4 + k);
+                        s_xq[k][jg][lane][ts] = a0;
+                        s_xq[4 + k][jg][lane][ts] = a1;
+                        if constexpr (HAS_MIN) {
+                            sa0 = GLIMMER_DP4A(0x01010101, a0, sa0);
+                            sa1 = GLIMMER_DP4A(0x01010101, a1, sa1);
+                        }
+                    }
+                    if constexpr (HAS_MIN) {
+                        s_sa[0][jg][lane][ts] = sa0;
+                        s_sa[1][jg][lane][ts] = sa1;
+                    }
+                } else {
+                    s_dx[jg][lane][ts] = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) s_xq[k][jg][lane][ts] = 0;
+                    if constexpr (HAS_MIN) {
+                        s_sa[0][jg][lane][ts] = 0;
+                        s_sa[1][jg][lane][ts] = 0;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        if (row0 < N && sb_ok) {
+            int w[R][8];
+            float dl0[R], dl1[R], ml0[R], ml1[R];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                dl0[r] = 0.0f; dl1[r] = 0.0f; ml0[r] = 0.0f; ml1[r] = 0.0f;
+                rdna2_unpack_blk32<QT>(wr[r], sb, ib, w[r], dl0[r], dl1[r], ml0[r], ml1[r]);
+            }
+
+            #pragma unroll
+            for (int jg = 0; jg < NG; ++jg) {
+                const int j0 = jg * 4;
+                const float4 dx4 = reinterpret_cast<const float4*>(s_dx[jg])[lane];
+                int isum0[R][4], isum1[R][4];
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        isum0[r][c] = 0;
+                        if constexpr (TWO_SC || HAS_MIN) isum1[r][c] = 0;
+                    }
+                }
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int4 a = reinterpret_cast<const int4*>(s_xq[k][jg])[lane];
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        isum0[r][0] = GLIMMER_DP4A(w[r][k], a.x, isum0[r][0]);
+                        isum0[r][1] = GLIMMER_DP4A(w[r][k], a.y, isum0[r][1]);
+                        isum0[r][2] = GLIMMER_DP4A(w[r][k], a.z, isum0[r][2]);
+                        isum0[r][3] = GLIMMER_DP4A(w[r][k], a.w, isum0[r][3]);
+                    }
+                }
+                #pragma unroll
+                for (int k = 4; k < 8; ++k) {
+                    const int4 a = reinterpret_cast<const int4*>(s_xq[k][jg])[lane];
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        if constexpr (TWO_SC || HAS_MIN) {
+                            isum1[r][0] = GLIMMER_DP4A(w[r][k], a.x, isum1[r][0]);
+                            isum1[r][1] = GLIMMER_DP4A(w[r][k], a.y, isum1[r][1]);
+                            isum1[r][2] = GLIMMER_DP4A(w[r][k], a.z, isum1[r][2]);
+                            isum1[r][3] = GLIMMER_DP4A(w[r][k], a.w, isum1[r][3]);
+                        } else {
+                            isum0[r][0] = GLIMMER_DP4A(w[r][k], a.x, isum0[r][0]);
+                            isum0[r][1] = GLIMMER_DP4A(w[r][k], a.y, isum0[r][1]);
+                            isum0[r][2] = GLIMMER_DP4A(w[r][k], a.z, isum0[r][2]);
+                            isum0[r][3] = GLIMMER_DP4A(w[r][k], a.w, isum0[r][3]);
+                        }
+                    }
+                }
+                const float dxa[4] = { dx4.x, dx4.y, dx4.z, dx4.w };
+                if constexpr (HAS_MIN && TWO_SC) {
+                    // Q2_K: distinct (dl0, ml0) and (dl1, ml1) per 16-elem half.
+                    const int4 s0 = reinterpret_cast<const int4*>(s_sa[0][jg])[lane];
+                    const int4 s1 = reinterpret_cast<const int4*>(s_sa[1][jg])[lane];
+                    const int sa0a[4] = { s0.x, s0.y, s0.z, s0.w };
+                    const int sa1a[4] = { s1.x, s1.y, s1.z, s1.w };
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            const float t0 = dl0[r] * q81_i32_to_f32(isum0[r][c]) - ml0[r] * q81_i32_to_f32(sa0a[c]);
+                            const float t1 = dl1[r] * q81_i32_to_f32(isum1[r][c]) - ml1[r] * q81_i32_to_f32(sa1a[c]);
+                            acc[r][j0 + c] = fmaf(dxa[c], t0 + t1, acc[r][j0 + c]);
+                        }
+                    }
+                } else if constexpr (HAS_MIN) {
+                    // Q4_K: single (dl0, ml0) across all 32 elems.
+                    const int4 s0 = reinterpret_cast<const int4*>(s_sa[0][jg])[lane];
+                    const int4 s1 = reinterpret_cast<const int4*>(s_sa[1][jg])[lane];
+                    const int sa_tot[4] = { s0.x + s1.x, s0.y + s1.y, s0.z + s1.z, s0.w + s1.w };
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            const int it = isum0[r][c] + isum1[r][c];
+                            const float term = dl0[r] * q81_i32_to_f32(it) - ml0[r] * q81_i32_to_f32(sa_tot[c]);
+                            acc[r][j0 + c] = fmaf(dxa[c], term, acc[r][j0 + c]);
+                        }
+                    }
+                } else if constexpr (TWO_SC) {
+                    // Q3_K, RP_Q2, RP_Q3: distinct (dl0, dl1) per 16-elem half.
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            const float term = fmaf(dl0[r], q81_i32_to_f32(isum0[r][c]),
+                                                    dl1[r] * q81_i32_to_f32(isum1[r][c]));
+                            acc[r][j0 + c] = fmaf(dxa[c], term, acc[r][j0 + c]);
+                        }
+                    }
+                } else {
+                    // RP_Q4_IQ3S, RP_Q4_IQ3XXS, IQ4_XS, Q8_0, Q2_0: single dl0 per 32 elems.
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            acc[r][j0 + c] = fmaf(dl0[r] * dxa[c], q81_i32_to_f32(isum0[r][c]), acc[r][j0 + c]);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row0 >= N) return;
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = row0 + r;
+        if (row < N) {
+            #pragma unroll
+            for (int j = 0; j < TC; ++j) {
+                if (j < T) {
+                    const float s = kq_warp_sum(acc[r][j]);
+                    if (lane == 0) {
+                        const int64_t idx = static_cast<int64_t>(j) * N + row;
+                        if constexpr (SWIGLU_UP) {
+                            const float g = pdl::ld_act(Y + idx);
+                            Y[idx] = (g / (1.0f + expf(-g))) * s;
+                        } else {
+                            Y[idx] = s;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+inline int rdna2_mt_mode() noexcept {
+    static const int mode = []() {
+        const char* env = std::getenv("GLIMMER_RDNA2_VERIFY");
+        if (env && *env) return std::atoi(env);
+        int dev = 0;
+        if (hipGetDevice(&dev) != hipSuccess) return 0;
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return 0;
+        return strata::glimmer::hip_compat::gcn_has_wmma(prop.gcnArchName) ? 0 : 2;
+    }();
+    return mode;
+}
+
 template <NcQuantType QT, bool SWIGLU_UP = false>
 void launch_glimmer_gemv_q8_1_t(const uint8_t* W, const Q81Block* X, float* Y,
                                 int T, int N, int K, cudaStream_t stream) {
     const int nb32 = K >> 5;
+#if defined(STRATA_GLIMMER_HIP)
+    if constexpr (rdna2_sb256_supported<QT>()) {
+        if (T >= 4 && (K & 255) == 0) {
+            const int mode = rdna2_mt_mode();
+            if (mode == 2) {
+                for (int t0 = 0; t0 < T; ) {
+                    const int rem = T - t0;
+                    const int tc = (rem > 16) ? 16 : rem;
+                    const Q81Block* xt = X + static_cast<size_t>(t0) * nb32;
+                    float* yt = Y + static_cast<size_t>(t0) * N;
+                    if constexpr (QT == NcQuantType::Q8_0) {
+                        if (N <= 512) {
+                            if (tc <= 8) pdl::launch(k_rdna2_q81_sb256_mt<QT, 8, 1, 8, SWIGLU_UP>, dim3(static_cast<unsigned>((N + 7) / 8)), dim3(256), 0, stream, W, xt, yt, tc, N, K);
+                            else         pdl::launch(k_rdna2_q81_sb256_mt<QT, 16, 1, 8, SWIGLU_UP>, dim3(static_cast<unsigned>((N + 7) / 8)), dim3(256), 0, stream, W, xt, yt, tc, N, K);
+                            t0 += tc;
+                            continue;
+                        }
+                    }
+                    if (N <= 512 && K >= 1024) {
+                        if (tc <= 8) pdl::launch(k_glimmer_gemv_q8_1_ksplit<QT, 8, 4, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(128), 0, stream, W, xt, yt, tc, N, K);
+                        else         pdl::launch(k_glimmer_gemv_q8_1_ksplit<QT, 16, 4, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(128), 0, stream, W, xt, yt, tc, N, K);
+                    } else if (tc <= 8) {
+                        constexpr int R = 2, WPB = 8;
+                        pdl::launch(k_rdna2_q81_sb256_mt<QT, 8, R, WPB, SWIGLU_UP>, dim3(static_cast<unsigned>((N + R * WPB - 1) / (R * WPB))), dim3(WPB * 32), 0, stream, W, xt, yt, tc, N, K);
+                    } else {
+                        constexpr int R = 2, WPB = 8;
+                        pdl::launch(k_rdna2_q81_sb256_mt<QT, 16, R, WPB, SWIGLU_UP>, dim3(static_cast<unsigned>((N + R * WPB - 1) / (R * WPB))), dim3(WPB * 32), 0, stream, W, xt, yt, tc, N, K);
+                    }
+                    t0 += tc;
+                }
+                return;
+            }
+        }
+    }
+    if constexpr (rdna2_has_mtile_qt<QT>()) {
+        if (T >= 4 && rdna2_mt_mode() == 1) {
+            for (int t0 = 0; t0 < T; ) {
+                const int rem = T - t0;
+                const int tc = (rem > 16) ? 16 : rem;
+                const Q81Block* xt = X + static_cast<size_t>(t0) * nb32;
+                float* yt = Y + static_cast<size_t>(t0) * N;
+                if (tc <= 4) {
+                    if (N <= 1024 && K >= 1024) {
+                        pdl::launch(k_glimmer_gemv_q8_1_ksplit<QT, 4, 4, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(128), 0, stream, W, xt, yt, tc, N, K);
+                    } else {
+                        pdl::launch(k_glimmer_gemv_q8_1_r1_mt<QT, 4, SWIGLU_UP>, dim3(static_cast<unsigned>((N + 7) / 8)), dim3(256), 0, stream, W, xt, yt, tc, N, K);
+                    }
+                } else if (tc <= 8) {
+                    if (N <= 1024 && K >= 1024) {
+                        pdl::launch(k_glimmer_gemv_q8_1_ksplit<QT, 8, 4, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(128), 0, stream, W, xt, yt, tc, N, K);
+                    } else {
+                        pdl::launch(k_glimmer_gemv_q8_1_r1_mt<QT, 8, SWIGLU_UP>, dim3(static_cast<unsigned>((N + 7) / 8)), dim3(256), 0, stream, W, xt, yt, tc, N, K);
+                    }
+                } else {
+                    if (N <= 512 && K >= 1024) {
+                        pdl::launch(k_glimmer_gemv_q8_1_ksplit<QT, 16, 4, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(128), 0, stream, W, xt, yt, tc, N, K);
+                    } else {
+                        pdl::launch(k_glimmer_gemv_q8_1_r1_mt<QT, 16, SWIGLU_UP>, dim3(static_cast<unsigned>((N + 7) / 8)), dim3(256), 0, stream, W, xt, yt, tc, N, K);
+                    }
+                }
+                t0 += tc;
+            }
+            return;
+        }
+    }
+#endif
     for (int t0 = 0; t0 < T; t0 += 3) {
         const int tc = (T - t0 < 3) ? (T - t0) : 3;
         const Q81Block* xt = X + static_cast<size_t>(t0) * nb32;

@@ -397,6 +397,7 @@ if(STRATA_ENABLE_HIP)
   set(_glimmer_gpu_srcs
     hip/glimmer_hip_engine.cu
     hip/glimmer_hip_quant.cu
+    hip/glimmer_rdna2_gemm.cu
     hip/glimmer_vision_hip.cu
   )
   set_source_files_properties(${_glimmer_gpu_srcs} PROPERTIES LANGUAGE HIP)
