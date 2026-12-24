@@ -400,3 +400,94 @@ Two small CPU worker trials used the same requests. With
 and 31.85 tok/s. With `NCX_CPU_SPIN_US=600`, it was 32.44 and
 32.27 tok/s. Both overlapped the control runs. Across the four
 trials the first token gap was 594–632 ms.
+
+## Non-speculative Decode Roofline (RX 6800 + Ryzen 7 3700X)
+
+Average packed expert size: `33.98 GiB / (28 × 512) = 2.43 MiB (2.545 MB)`.
+Each token activates `280` experts (`712.6 MB`) plus `3.96 GiB (4.25 GB)` trunk.
+At `~36%` VRAM hit rate (`strata-promo-gpu-profile.log`, `31.93 tok/s`):
+
+| Phase | Bytes / tok | Hardware Floor | Measured (`31.93 tok/s`) |
+|---|---:|---:|---:|
+| Off-VRAM experts (`64%` ≈ 179) | `456.1 MB` | `10.9–13.0 ms` (`35–42 GB/s` DDR4) | `14.31 ms` (`31.9 GB/s` eff.) |
+| Trunk weights (`3.96 GiB`) | `4.25 GB` | `8.30 ms` (`512 GB/s` VRAM) | `12.34 ms` |
+| VRAM experts (`36%` ≈ 101) | `256.5 MB` | `0.50 ms` (`512 GB/s` VRAM) | `2.67 ms` |
+| Cold NVMe (`~1.08` reads/tok) | `2.75 MB` | `0.77 ms` (`3.56 GB/s` `O_DIRECT`) | *(inside `x_combine`)* |
+| **Serialized total** | — | **`~19.7–22.6 ms`** | **`29.62 ms`** |
+
+PCIe H2D (`25.6 GB/s`) and the 8 CPU cores share the same dual-channel DDR4
+memory controller on the Ryzen 7 3700X, so splitting misses over PCIe does not
+add bandwidth above DDR4 peak. Realistic non-speculative ceiling on this box is
+**`~36–40 tok/s`** (`25–28 ms/tok`); `30.1–31.9 tok/s` is already ~78–86% of
+that ceiling.
+
+*Comparison with earlier notes:* `NOTES_RX6800_MISTRAL.md` (2026-12-21, engine
+`0.1.88`) measured `Compact.strata` at `493.7 tok/s` 16K prefill and
+`39.0–47.4 tok/s` decode (median `44.95 tok/s`) with `23.23 GiB` pinned RAM.
+The `69–111 tok/s` RX 6800 decode numbers in `NOTES_RX6800_GYRO.md` and
+`NOTES_RX6800_NEXT_OPTIMIZATIONS.md` are for `Qwen4-35B-A3B`, not Mistral.
+
+## DMTP-5 Speculative Decoding (`GSQ-RCO IQ3_XXS`, RX 6800, `128K` ctx)
+
+Tested `NemoChonk-Nano-95B-A7B-DMTP5.strata` (`1.00 GiB`, downloaded from
+`strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata`) with
+`/tmp/strata-mistral-decode-build/strata-nemochonk spec` (`481820d88`),
+`NCX_DECODE_PACK_CACHE_MIB=768`, `--ctx 131072 --cpu-experts 8 --ram-gib 14
+--vram-gib 15.3`, `bench-prompts.json` prompt 0, `--gen 256`.
+
+DMTP-5 auto-selected compact `hot-64` mode (`64/512` experts, `204 MiB`, total
+VRAM delta **`370.0 MiB / 0.361 GiB`**, leaving `4,238` main hot VRAM slots).
+
+| Settings | Plain | DMTP-5 | Speedup | `tau` | Accepted / Drafted | `draft` / `verify` | Agreement |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Default (`dcut=0.35`, p0, gen 128) | `28.0 t/s` | `29.8 t/s` | `×1.06` | `1.98` | `63/64` (`98.4%`) | `1.5 ms` / *(p1: `89.2 ms`)* | `128/128` |
+| `DEPTH=5 DCUT=0.20` | `31.0 t/s` | `31.8 t/s` | `×1.03` | `1.99` | `127/128` (`99.2%`) | `1.3` / `58.5 ms` | `256/256` |
+| `DEPTH=5 DCUT=0.05` | `31.4 t/s` | `32.0 t/s` | `×1.02` | `1.99` | `127/128` (`99.2%`) | `1.3` / `58.2 ms` | `256/256` |
+| `DEPTH=2 DCUT=0` | `31.6 t/s` | `37.7 t/s` | `×1.19` | `2.87` | `166/178` (`93.3%`) | `2.0` / `69.8 ms` | `256/256` |
+| **`DEPTH=3 DCUT=0`** | `31.4 t/s` | **`41.1 t/s`** | **`×1.31`** | **`3.71`** | **`187/206` (`90.8%`)** | `2.7` / `82.0 ms` | **`256/256`** |
+| **`DEPTH=3 DCUT=0 NCX_SPEC_CPU=0`** | `30.3 t/s` | **`41.5 t/s`** | **`×1.37`** | **`3.71`** | **`187/206` (`90.8%`)** | `2.7` / `81.2 ms` | **`256/256`** |
+| `DEPTH=4 DCUT=0` | `30.2 t/s` | `34.0 t/s` | `×1.13` | `4.13` | `194/247` (`78.5%`) | `3.3` / `111.9 ms` | `256/256` |
+| `DEPTH=4 DCUT=0 NCX_SPEC_CPU=0` | `31.2 t/s` | `34.0 t/s` | `×1.09` | `4.13` | `194/247` (`78.5%`) | `3.3` / `112.0 ms` | `256/256` |
+| `DEPTH=5 DCUT=0` | `31.4 t/s` | `31.4 t/s` | `×1.00` | `4.57` | `200/279` (`71.7%`) | `4.0` / `134.6 ms` | `256/256` |
+| `DEPTH=5 DCUT=0 NCX_SPEC_CPU=0` | `31.3 t/s` | `31.6 t/s` | `×1.01` | `4.57` | `200/279` (`71.7%`) | `4.0` / `133.7 ms` | `256/256` |
+| `DEPTH=7 DCUT=0` | `31.6 t/s` | `24.2 t/s` | `×0.77` | `5.12` | `206/347` (`59.4%`) | `5.1` / `199.1 ms` | `256/256` |
+| `DEPTH=4 DCUT=0 CPX=4/4` | `13.8 t/s` | `24.9 t/s` | `×1.80` | `4.06` | `193/251` (`76.9%`) | `3.6` / `153.7 ms` | `256/256` |
+
+**Key finding:** With any positive `NCX_DCUT` (`0.05`–`0.35`), `d_out->prob` in
+`ncx_mtp_kernels.cuh:1050` (`1.0f / fmaxf(1.0f, z_tot)`) broke every cycle at
+`d=1` (`drafted == cycles`), despite `99.2%` acceptance on draft 0. Setting
+`NCX_MTP_DEPTH=3 NCX_DCUT=0` lifts throughput past the non-speculative DDR4
+ceiling to **`41.1–41.5 tok/s` (`×1.31–1.37`)** with `100%` exact greedy
+agreement. *(Note: `NCX_SPEC_CPU=0` matches `cpu_max_pinned=10` in the `spec`
+CLI; it mainly governs `serve`.)*
+
+On `bench-prompts.json` prompt 1 (cold SSD tail, `gen=128`, default `dcut`):
+plain was `6.2 t/s` (`20.661 s`) and DMTP-5 was `5.5 t/s` (`23.222 s`,
+`tau=1.94`, `62/66` accepted, `128/128` exact).
+
+## Head-to-Head: `GSQ-RCO IQ3_XXS` vs `Compact.strata` (RX 6800, `128K` ctx)
+
+Same binary (`481820d88`), same flags (`NCX_DECODE_PACK_CACHE_MIB=768`), same
+prompts:
+
+| Metric (`128K` ctx) | `GSQ-RCO IQ3_XXS` | `Compact.strata` |
+|---|---:|---:|
+| **16K Prefill (clean wall)** | **`13.28 s` (`1,233.9 tok/s`)** | `26.26 s` (`623.8 tok/s`) |
+| **Plain decode (`gen=256`, p0)** | `30.3–31.6 tok/s` | **`32.9 tok/s`** |
+| **DMTP-5 (`DEPTH=3, DCUT=0`)** | **`41.5 tok/s` (`×1.37`)** | `25.7 tok/s` (`×0.78`) |
+| **DMTP-5 `tau` / acceptance** | **`3.71` (`187/206 = 90.8%`)** | `1.77` (`111/431 = 25.8%`) |
+| **DMTP-5 `draft` / `verify` ms** | `2.7` / `81.2 ms` | `2.5` / `65.0 ms` |
+| **Greedy match** | `256/256` (`100%`) | `256/256` (`100%`) |
+| **Hot VRAM slots (w/ DMTP-5)** | **`4,238`** | `3,565` |
+| **RAM used (`--ram-gib 14, pg=6`)** | `27.60 GiB` | **`21.15 GiB`** |
+| **Load time** | `16.4–21.3 s` | **`14.1–14.7 s`** |
+
+`GSQ-RCO IQ3_XXS` stays the recommended pack on RX 6800: **`1.98×` faster 16K
+prefill** and **`1.61×` faster DMTP-5 decode**.
+
+### Deployment status
+- `build-nemochonk-gsq/strata-nemochonk` updated to `481820d88`, and
+  `NCX_DECODE_PACK_CACHE_MIB=768` added to `start.sh` and `start-lan.sh`.
+- `--dmtp5` + `NCX_MTP_DEPTH=3 NCX_DCUT=0` is benchmarked in CLI `spec` mode;
+  enabling it in `--serve` (`strata.json`) is not yet tested on sampled
+  `temperature=1.0` requests.
