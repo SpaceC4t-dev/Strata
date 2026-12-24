@@ -76,9 +76,22 @@ __device__ __forceinline__ void quant128(const float (&v)[4], float& scale, uint
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
+#if defined(STRATA_USE_HIP) && ( \
+    defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1200__) || defined(__gfx1201__))
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+    return v;
+#else
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
+#endif
 }
 
 // Cleanroom IEEE-754 zero-I2F conversion for signed |v| <= 4194303 (2^22 - 1):
@@ -113,9 +126,27 @@ __device__ __forceinline__ int unit_int(const SbRaw& r, int x0, int x1, const ui
         n = __dp4a((int)(r.c & S1), x1, n);
         return d - 2 * n;
     } else {
+#if defined(STRATA_USE_HIP)
+        // Branchless register-only S3_K unpack (q in 0..7 -> 2q-7 in {-7,-5,-3,-1,1,3,5,7}), 0 LDS.
+        const uint32_t lo0 = r.a & 0xFFu, hi0 = r.b & 0xFu;
+        const uint32_t sel0 = (lo0 & 3u) | ((hi0 & 1u) << 2)
+                            | ((((lo0 >> 2) & 3u) | (((hi0 >> 1) & 1u) << 2)) << 8)
+                            | ((((lo0 >> 4) & 3u) | (((hi0 >> 2) & 1u) << 2)) << 16)
+                            | ((((lo0 >> 6) & 3u) | (((hi0 >> 3) & 1u) << 2)) << 24);
+        const uint32_t lo1 = (r.a >> 8) & 0xFFu, hi1 = (r.b >> 4) & 0xFu;
+        const uint32_t sel1 = (lo1 & 3u) | ((hi1 & 1u) << 2)
+                            | ((((lo1 >> 2) & 3u) | (((hi1 >> 1) & 1u) << 2)) << 8)
+                            | ((((lo1 >> 4) & 3u) | (((hi1 >> 2) & 1u) << 2)) << 16)
+                            | ((((lo1 >> 6) & 3u) | (((hi1 >> 3) & 1u) << 2)) << 24);
+        const int w0 = (int)__builtin_amdgcn_perm(0x07050301u, 0xFFFDFBF9u, sel0);
+        const int w1 = (int)__builtin_amdgcn_perm(0x07050301u, 0xFFFDFBF9u, sel1);
+        int s = __dp4a(w0, x0, 0);
+        return __dp4a(w1, x1, s);
+#else
         const uint32_t i0 = (r.a & 0xFFu) | ((r.b & 0xFu) << 8), i1 = ((r.a >> 8) & 0xFFu) | ((r.b >> 4) << 8);
         int s = __dp4a((int)lut[i0], x0, 0);
         return __dp4a((int)lut[i1], x1, s);
+#endif
     }
 }
 template <int C, bool X16>
@@ -210,14 +241,25 @@ __global__ void __launch_bounds__(256) k_w1q(const ExpDesc* __restrict__ tab, co
     __shared__ __align__(16) int8_t xr[X16 ? COLS : 16];
     __shared__ float xsc[6];
     __shared__ __align__(16) float hs[128];
+#if defined(STRATA_USE_HIP)
+    __shared__ uint2 s_e8p[256];
+    const uint32_t* lut = nullptr;
+#else
     __shared__ __align__(16) uint32_t lut[4096];
+#endif
     const int idx = (int)blockIdx.y + p_off;
     const int p = pl ? pl[idx] : idx;
     const int t = p / K10;
     const ExpDesc d = tab[ids[p]];
     if (d.base == nullptr) return;  // sp-moe: expert not in the pool (device-side residency table): another launch computes this pair
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+#if defined(STRATA_USE_HIP)
+    if (d.c1 == DC_E8P) s_e8p[threadIdx.x] = *reinterpret_cast<const uint2*>(e8p + threadIdx.x * 8);
+    const uint8_t* e8p_eff = (d.c1 == DC_E8P) ? reinterpret_cast<const uint8_t*>(s_e8p) : e8p;
+#else
     if (d.c1 == DC_S3) init_s3_lut(lut);
+    const uint8_t* e8p_eff = e8p;
+#endif
     const int chunk = blockIdx.x;
     // sp-micro: MXFP4 weights do not depend on the activation: request group 0 now, so its DRAM latency overlaps the prologue below
     const bool mx = d.c1 == DC_MX;
@@ -275,8 +317,8 @@ __global__ void __launch_bounds__(256) k_w1q(const ExpDesc* __restrict__ tab, co
         for (int g = 0; g < 4; ++g) {
             const int r0 = chunk * 128 + warp * 16 + g * 4;
             float acc[4];
-            if (d.c1 == DC_E8P) w1_group<DC_E8P, X16>(d, r0, lane, xh, xlo, xl, e8p, lut, acc);
-            else w1_group<DC_S3, X16>(d, r0, lane, xh, xlo, xl, e8p, lut, acc);
+            if (d.c1 == DC_E8P) w1_group<DC_E8P, X16>(d, r0, lane, xh, xlo, xl, e8p_eff, lut, acc);
+            else w1_group<DC_S3, X16>(d, r0, lane, xh, xlo, xl, e8p_eff, lut, acc);
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float v = warp_sum(acc[j]);
@@ -394,13 +436,24 @@ __global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, co
     __shared__ __align__(16) int8_t xq[COLS];
     __shared__ __align__(16) int8_t xr[X16 ? COLS : 16];
     __shared__ float xsc[32];
+#if defined(STRATA_USE_HIP)
+    __shared__ uint2 s_e8p[256];
+    const uint32_t* lut = nullptr;
+#else
     __shared__ __align__(16) uint32_t lut[4096];
+#endif
     const int idx = (int)blockIdx.y + p_off;
     const int p = pl ? pl[idx] : idx;
     const ExpDesc d = tab[ids[p]];
     if (d.base == nullptr) return;  // see k_w1q
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+#if defined(STRATA_USE_HIP)
+    if (d.c2 == DC_E8P) s_e8p[threadIdx.x] = *reinterpret_cast<const uint2*>(e8p + threadIdx.x * 8);
+    const uint8_t* e8p_eff = (d.c2 == DC_E8P) ? reinterpret_cast<const uint8_t*>(s_e8p) : e8p;
+#else
     if (d.c2 == DC_S3) init_s3_lut(lut);
+    const uint8_t* e8p_eff = e8p;
+#endif
     const int r0 = blockIdx.x * (8 * RW) + warp * RW;
     // sp-micro: MXFP4 words of the first half of the rows are requested before the activation is staged and the barrier is passed
     const bool mx = d.c2 == DC_MX;
@@ -419,8 +472,8 @@ __global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, co
         w2_mx_load<RW>(d, r0, lane, 8, wb, eb);  // second half in flight while the first is multiplied
         w2_mx_mul<RW, X16>(0, lane, xq, xr, xsc, wa, ea, acc);
         w2_mx_mul<RW, X16>(8, lane, xq, xr, xsc, wb, eb, acc);
-    } else if (d.c2 == DC_E8P) w2_rows<DC_E8P, RW, X16>(d, r0, lane, xq, xr, xsc, e8p, lut, acc);
-    else w2_rows<DC_S3, RW, X16>(d, r0, lane, xq, xr, xsc, e8p, lut, acc);
+    } else if (d.c2 == DC_E8P) w2_rows<DC_E8P, RW, X16>(d, r0, lane, xq, xr, xsc, e8p_eff, lut, acc);
+    else w2_rows<DC_S3, RW, X16>(d, r0, lane, xq, xr, xsc, e8p_eff, lut, acc);
     #pragma unroll
     for (int j = 0; j < RW; ++j) {
         const float v = warp_sum(acc[j]);

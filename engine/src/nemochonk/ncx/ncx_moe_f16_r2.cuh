@@ -310,19 +310,32 @@ inline void launch_dec_w2T(const ExpDesc* tab, const int* e_list, int b0, int nb
 }
 
 inline int pick_m_r2(int b_cap, int c) {
+    static const bool tight = std::getenv("NCX_MOEF16_TIGHT") && std::atoi(std::getenv("NCX_MOEF16_TIGHT")) != 0;
     // Measured RX 6800 gfx1030 rocBLAS NN sweet spots (avoids W2 M=256/M=768 cliffs; 320 beats 256!).
     if (b_cap == 1) {
+        if (tight) {
+            for (int m : {4096, 4608, 5120, 5632, 6144, 7168}) if (c <= m) return m;
+            return 8192;
+        }
         if (c <= 4096) return 4096;
         if (c <= 6144) return 6144;
         return 8192;
     }
     if (b_cap == 2) {
+        if (tight) {
+            for (int m : {2048, 2304, 2560, 2816, 3072, 3328, 3584}) if (c <= m) return m;
+            return 4096;
+        }
         if (c <= 2560) return 2560;
         if (c <= 3072) return 3072;
         if (c <= 3584) return 3584;
         return 4096;
     }
     if (b_cap == 4) {
+        if (tight) {
+            for (int m : {832, 896, 960, 1024, 1152, 1280, 1408, 1536, 1664, 1792, 1920}) if (c <= m) return m;
+            return 2048;
+        }
         if (c <= 1024) return 1024;
         if (c <= 1280) return 1280;
         if (c <= 1536) return 1536;

@@ -742,3 +742,24 @@ Previously `launch_gemv_dm_bf16` fell through to the `sm_86` `RW=1` kernel
   - `ON `: **`54.16`** / **`53.27 t/s`** (**mean `53.72 t/s`**, **`+1.10 t/s` / `+2.1%`**)
 - Greedy parity (`gen`, prompt `0`, `40p → 256g`, `OFF` vs `ON RW=4`): **`256/256` exact match** (`52.7 → 54.1 t/s`).
 - Deployed to `build-nemochonk-gsq/strata-nemochonk` and enabled in `start-compact.sh`.
+
+### `Compact.strata` Live `--serve`, `DMTP-5` Follow-Up, `sm86q` 0-LDS `DC_S3`/DPP/`s_e8p`, and Tight Prefill Buckets
+
+1. **Real-text `DMTP-5` `spec2` on `9387ad037` (`Compact.strata`, `pg=10`, `ssd=0`, `fp32`, `NCX_HIP_Q8H_M1=1`):**
+   - `NCX_SPEC_CPU=1`: plain **`48.4 t/s`** (`+1.3 t/s` vs pre-`Q8H` `47.1`), `spec2` **`50.9 t/s` (`×1.05`, `tau=1.31`)** — `explain_quicksort` `48.2 → 49.0 t/s` (`256/256` identical), `rust_cli` `49.1 → 53.5 t/s`, `prose_history` `44.9 → 48.8 t/s`.
+   - `NCX_SPEC_CPU=0` (GPU-only): plain `40.5 t/s`, `spec2` `41.8 t/s` (`-9.1 t/s`; `explain_quicksort` still diverged at `182/256`). Keep `NCX_SPEC_CPU=1`.
+2. **Live multi-turn `--serve` check (`start-compact.sh`, `127.0.0.1:8091`, `15.3 s` load, `ssd=0`):**
+   - `turn1_cold` (`14p → 86g`): **`42.4 t/s`** (`23.58 ms/tok`).
+   - `turn2_code` (`24p → 129g`): **`40.4 t/s`** (`24.73 ms/tok`).
+   - `turn3_long_pf` (`3,312p → 64g`): **`793.8 t/s` prefill** (`4.17 s`, `1×` upload `23.71 GiB`, `92 ms` restore), **`41.2 t/s` decode**.
+3. **Kernel & prefill follow-up (`ncx_sm86_experts.cuh`, `ncx_moe_f16_r2.cuh`, `ncx_main.cu`):**
+   - `sm86q::warp_sum`: bit-exact `16→8→4→2→1` DPP reduction on HIP.
+   - `k_w1q` / `k_w2q`: replaced **`16 KiB` `lut[4096]`** + 16-iter `init_s3_lut()` with branchless register `v_perm_b32` (`0x07050301u`, `0xFFFDFBF9u`) for `DC_S3`, and staged `DC_E8P` table in `2 KiB` `s_e8p[256]` (net **`-14 KiB` LDS/block**).
+   - `NCX_MOEF16_TIGHT=1`: finer `pick_m_r2` buckets for `b_cap=1/2/4` (skips RX 6800 `768` cliff).
+   - `NCX_PP_RESTORE_FAST=1`: issues `HOME_PINNED` `cudaMemcpyAsync` immediately in `fetch_experts_batch` instead of deferring behind `HOME_PAGEABLE` staging.
+4. **Verified A/B (`Compact.strata`, `pg=10`, `ssd=0`, `fp32`, `128K` ctx, `OLD 9387ad037` vs `NEW`):**
+   - Decode `off/on/on/off` (`512p → 256g`, `hit=0.8272`, `ssd=0`, `rss=25.16 GiB`): `OLD` `54.19 / 54.05` (**`54.12 t/s`**, `18.574 ms/tok`) → `NEW` `54.24 / 54.19` (**`54.22 t/s`**, `18.546 ms/tok`; `x_w1` `1.753 → 1.643 ms`, `x_w2` `1.513 → 1.602 ms`).
+   - `16K` prefill: `OLD` `1,063.6 t/s` (`1,305 ms` restore) → `NEW base` `1,063.9 t/s` → `+restore_fast` `1,064.4 t/s` (`1,297 ms` restore) → `+moef16_tight` **`1,069.4 t/s`** → `+both` **`1,071.2 t/s`** (`15.29 s`, `1,300 ms` restore).
+   - Greedy parity (`OLD` vs `NEW + both`): prompt `0` (`40p → 256g`) **`256/256` exact match** (`54.2 → 54.1 t/s`); prompt `1` (`8200p → 64g`) **`64/64` exact match** (`prefill 8.002 → 7.978 s`, `decode 39.2 → 39.2 t/s`).
+   - Not run: CUDA/SYCL builds (HIP-guarded); `Compact` vs `GSQ-RCO` qualitative grading.
+   - Deployed to `build-nemochonk-gsq/strata-nemochonk` and enabled `NCX_MOEF16_TIGHT=1 NCX_PP_RESTORE_FAST=1` in `start-compact.sh`.

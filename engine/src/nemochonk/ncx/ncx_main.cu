@@ -3771,6 +3771,15 @@ void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cud
         pp_note_stg_slot(slot);
         const ncx::Expert& x = pack.experts[(size_t)g];
         if (tier.pin_off[(size_t)g] >= 0) {
+#if defined(STRATA_USE_HIP)
+            static const bool imm_pin = std::getenv("NCX_PP_RESTORE_FAST") && std::atoi(std::getenv("NCX_PP_RESTORE_FAST")) != 0;
+            if (imm_pin) {
+                CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)slot],
+                                   tier.h_pin + tier.pin_off[(size_t)g], x.bytes, cudaMemcpyHostToDevice, cs));
+                tier.fetch_bytes += x.bytes;
+                continue;
+            }
+#endif
             dsts.push_back(tier.d_pool + tier.slot_off[(size_t)slot]);
             srcs.push_back(tier.h_pin + tier.pin_off[(size_t)g]);
             sizes.push_back(x.bytes);
