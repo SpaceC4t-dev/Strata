@@ -157,11 +157,33 @@ Muse-Glimmer-1.5-30B is a **dense** model (`25.17B` active params = `50.34 GOPs/
 
 ---
 
-## 6. Not Tested / Limitations
+## 6. Faster prefill at 64K context
+
+The [engine changes and command](https://github.com/SpaceC4t-dev/Strata/blob/6725f0b/docs/GLIMMER_RX6800_PREFILL.md)
+are on `opt/rx6800-gsq`. The two local HTTP profiles now use optimized
+engines. Both passed local completion requests with 5 and 2,121 prompt tokens.
+
+On the same RX 6800, these runs used 65,536 context, automatic FP16 KV,
+DFlash, 2,048-token chunks and 32 greedy output tokens. The fast profile
+sets `GLIMMER_RDNA2_FULL_TILES=1`, `GLIMMER_RDNA2_SINGLE_EXP=1` and
+`GLIMMER_RDNA2_PREFILL_G=128`. The last two can change output. The main
+profile keeps the original scale groups and softmax arithmetic.
+
+| Synthetic prompt | Previous fast build | Updated fast build | Runs per build |
+| ---: | ---: | ---: | ---: |
+| 2,048 tokens | 446.5 tok/s | 452.9 tok/s | 2 |
+| 4,096 tokens | 407.9 tok/s | 416.2 tok/s | 1 |
+
+The [raw results](benchmarks/rx6800-glimmer-pp.txt) label the previous
+build `gated` and the update `scale`. The update computes the valid key
+range once per attention tile and loads scales with consecutive lanes.
+All 32 generated IDs matched within each prompt length. These runs
+compare two fast builds. They do not establish parity with original scales.
+
+## 7. Not Tested / Limitations
 
 - **Full 128K-filled KV cache** was not benchmarked; 128K runs measured configuration/allocation and prompts up to `2,048` tokens.
 - **Other backends and GPUs** (CUDA, RDNA3, RDNA4, SYCL, Metal, multi-GPU) were not built or tested.
-- **HTTP server mode** and `/mnt/nvme/gguf/muse-glimmer/strata-glimmer-iq3_xxs.json` were not updated; the JSON still points to the prebuilt binary.
 - **Perplexity evaluation** for opt-in `GLIMMER_RDNA2_PREFILL_G=64|128` was not run.
 - **`k_gqa_flash_prefill_q8`** (still 4 rows × 8 heads FP32) was not optimized.
 - **Fusing `G=64|128` into `deq`** (eliminating the separate repack kernel) was not implemented.
