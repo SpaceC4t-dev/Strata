@@ -821,3 +821,34 @@ All flags are opt-in (default paths unchanged) and guarded for HIP (`STRATA_USE_
    - `prompt[1]` (`775` tok, merge sort complexity): **`16/16` leading tokens exact match**, then coherent non-repeating continuation mentioning `Timsort`.
 5. **Not run:** CUDA/SYCL builds (HIP-guarded); tuning `sdot4` above `36.1 TOPS` (toward the `67.2 TOPS` raw peak); custom `sdot4` MoE kernel (`MXFP4`/`S3_K`/`E8P`).
    - Deployed to `build-nemochonk-gsq/strata-nemochonk` and enabled `NCX_R2_SDOT4_S8=1` in `start-compact.sh`.
+
+### Decode Profile & `NCX_CPU_INT8=1` Check on `ccdf2cb49` (`Compact.strata`, `512p → 256g`, `128K` ctx, `pg=10`, `ssd=0`)
+
+- **`NCX_CPU_INT8=1` A/B (`off/on/on/off`, unprofiled, synthetic prompt `0`, `ssd=0`):**
+  - `OFF` (`fp32`): `54.06 / 53.94 t/s` (**mean `54.00 t/s`**, `hit=0.795`)
+  - `ON ` (`int8`): **`55.17 / 55.10 t/s`** (**mean `55.14 t/s`**, **`+1.14 t/s` / `+2.1%`**, `hit=0.794`). *(Previously hurt `DMTP-5` acceptance, so plain decode only.)*
+- **GPU-timed decode profile (`NCX_PROF=1 NCX_W1W2_SUBPROF=1`, `fp32`, `18.581 ms/tok`, `48.66 t/s` profiled):**
+  - `g_in` **`4.524 ms`** (`24.3%`) — `S8_K` `k_gemv_q8h` (`RW=4`, DPP); together with `ffn_dense` (`0.971 ms`, `5.2%`), `mixer_gdp` (`0.866 ms`, `4.7%`), and `mixer_dsa` (`0.447 ms`, `2.4%`) = `6.808 ms/tok` (`36.6%`, near RX 6800 VRAM peak).
+  - `x_combine` **`3.429 ms`** (`18.5%`) — waiting on CPU AVX2 misses (`~20.5%` miss rate).
+  - `x_w1` **`1.604 ms`** (`8.6%`) + `x_w2` **`1.554 ms`** (`8.4%`) = `3.158 ms` (`17.0%`).
+  - `moe_router` **`1.202 ms`** (`6.5%`), `x_prep` **`1.082 ms`** (`5.8%`), `dsa_idx` **`0.701 ms`** (`3.8%`), `moe_norm_up` **`0.681 ms`** (`3.7%`), `g_fused` **`0.580 ms`** (`3.1%`), `g_pre` **`0.297 ms`** (`1.6%`), `dsa_mqa` **`0.182 ms`** (`1.0%`), `pre`+`moe_experts`+`ffn_moe_rest`+`other`+`lastnorm` `0.481 ms`.
+  - Pool layer step (`7,168` steps): D2H + sync wait `357.7 us`, host work after sync **`35.1 us`** (`~0.98 ms/tok` across 28 MoE layers).
+
+### TODO — `Compact.strata` Next Steps (RX 6800 `gfx1030`)
+
+**Prefill (`1,531 t/s` cold / `1,576 t/s` warm `16K`, `10.40s`):**
+- [ ] **Tune `k_s8_gemm_128x64_r2` (`36.1 → ~48–55 TOPS`, est. `-700 to -1,000 ms`):** inspect ISA (`llvm-objdump`), fix `sB` `ds_read_b128` bank conflicts and transpose `ds_write_b32` overhead, test occupancy/tile variants.
+- [ ] **Batched `sdot4` MoE (`w1g + w2g = 2,810 ms`, #1 remaining bucket, est. `-500 to -1,100 ms`):** replace FP16 batched decode+GEMM with `int8` + per-64 scale + batched `sdot4`; `2×` smaller scratch also doubles `M` capacity in `128 MiB` Infinity Cache (`ovf → 0`).
+- [ ] **Investigate `rtr+dn` jump (`554 → 653 ms`) and BF16 `up`/`down`/`gate` (`~1.1 s`, est. `-250 to -400 ms`).**
+- [ ] **Faster `pp_end()` restore (`346 ms → ~120 ms`) and async `pp_shadow` D2H (`168 → ~50 ms`)** — est. `-150 to -220 ms` cold/warm, zero accuracy change.
+- [ ] **Live multi-turn `--serve` smoke check on `ccdf2cb49`** (verify RAM headroom `~25.5 / 31.2 GiB` and latency via `start-compact.sh`).
+
+**Decode (`54.0 t/s` `fp32` / `55.1 t/s` `NCX_CPU_INT8=1`, `512p → 256g`, `ssd=0`):**
+- [ ] **Attack `x_combine` (`3.429 ms/tok`, `18.5%` — #1 headroom):** sweep `NCX_CPU_MAX_PINNED`/`PAGEABLE`/`ADMIT`/`PROMO_BUDGET`, test SMT/thread count on Ryzen 7 3700X (8 vs 16 threads), and profile AVX2/int8 CPU expert kernel throughput.
+- [ ] **Trim `pool layer step` host work (`35.1 us × 28 ≈ 0.98 ms/tok`) & `x_prep` (`1.082 ms/tok`, `5.8%`).**
+- [ ] **Validate `NCX_CPU_INT8=1` quality on real-text prompts** (plain decode only; re-check `DMTP-5` separately on `ccdf2cb49`).
+- [ ] **Re-sweep `NCX_HIP_Q8H_RW` (`4` vs `8`), `W1R`/`W2P`, and `g_pre`+`g_in` fusion** (`g_in` `4.524 ms`, `x_w1+x_w2` `3.158 ms`, `g_pre` `0.297 ms`).
+- [ ] **Check `moe_router` (`1.202 ms`) + `moe_norm_up` (`0.681 ms`)** (`10.1%` combined BF16 `M=1` + norm/topk).
+
+**Housekeeping:**
+- [ ] Note/validate CUDA and SYCL builds (HIP-guarded paths) and run `python tools/check` before any upstream PR.
