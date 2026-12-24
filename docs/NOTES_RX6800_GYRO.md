@@ -284,9 +284,64 @@ Kept `--prefill 20480 --kv int8 --vram-reserve-mib 600` and `STRATA_GDN_PP=2` (`
 
 ---
 
-## 10. Verification Status
+## 10. Gyro-S v3 Follow-Up: `k8v4` `qsa_pattn`, `--kv-resident`, and `GDN_PP=3` (`2026-12-24`)
 
-- **2026-12-24 (`Gyro-S v3`):** `tq_pascal_bench --bench` passed (`0 failures`); `bench_gyro_v3.py` + `n32k` needle check passed (`391`, `KRYPTON-4729`, `NEBULA-9184`). Exploratory `iq_kernels.cu` and `qsa_pattn.cu` edits were reverted and `build-fn/strata` was rebuilt cleanly.
+Built and measured on the same RX 6800 16 GB (`gfx1030`) + Ryzen 7 3700X + `31.2 GiB` RAM host (`build-fn/strata`, `gyro-s-v3-128k.json`).
+
+### Changes Kept
+
+1. **`--kv-resident 20480` pinned in `user_args` (`vram_fit.py`):** Previously `--kv-resident 20480` was only in `args`, so `strata serve`'s `vram_fit.py` rewrote it down to `4096` (`KV_RESIDENT_MIN`), causing KV-streaming `OVERFLOW` warnings on 18K (`93.55%` VRAM hit, `102.4 MiB` from RAM) and 36K (`89.81%`). Pinning `"--kv-resident", "20480"` in `user_args` eliminated all overflow warnings on `p4_16k` with the same prefill (`10,604 ms` vs `10,605 ms` on `14,743` tok) and higher decode hit rate (`87.1%` vs `82.9%`).
+2. **`k8v4` (`pools.v_q4 != nullptr`) support in [qsa_pattn.cu](../engine/src/kernels/cuda/qsa_pattn.cu):** Added `ps_value_d4_kernel<VQ4>` (using two `__ldg` `uint16_t` reads per 4-nibble `block_q4_0` group, no alignment warnings) so hybrid `--kv k8v4` runs the fast `qsa_pattn` path instead of falling back to `qsa_decode_attn_batch`. Under `STRATA_PREFILL_TIMING=1` (`14,738` tok, `0 ms` KFD pause), `qsa attn` with `k8v4` dropped from **`2,927 ms` -> `1,203–1,219 ms` (`-58%` to `-59%`)**, giving `+56` expert cache slots (`9,763` vs `9,707` for `int8`) and `-358 MiB` pinned RAM (`1.20 GiB` vs `1.55 GiB`).
+3. **`STRATA_GDN_PP=3` (`gdn_rec_quad2c_t_kernel<true>` in [kernels.cu](../engine/src/prefill/kernels.cu)):** Replaced the 16 `ds_bpermute_b32` LDS shuffles per token in `gdn_rec_quad2c_kernel` with register-to-register wave32 DPP `row_xmask:8` (`0x168`) + `v_permlanex16`. Cut `gdn recurrence` on `14,738` tokens from **`661 ms` -> `624 ms` (`-5.6%`)**.
+4. **Wave32 DPP in `i8_had128_quantize_kernel` + GFX10 LDS-only `iq_sync_lds()` ([i8_expert.cuh](../engine/src/kernels/cuda/i8_expert.cuh), [iq_kernels.cu](../engine/src/kernels/cuda/iq_kernels.cu)):** Replaced `__shfl_xor_sync` inside `i8_had128_quantize_kernel` with DPP/`permlanex16`, and enabled `s_waitcnt lgkmcnt(0)` + `s_barrier` (with workgroup local release/acquire fences) in `iq_sync_lds()` for `gfx1030–1032`.
+5. **Opt-in switches added (default off):** `STRATA_I8_GG=1` (`I8BSmem<T, GG>` / `i8b_kernel<T, GU, GG>`) and `STRATA_DENSE_I8_SLICE_MIB` (default `16`).
+
+### Measured Results (`gyro-s-v3-128k`, `p4_16k` = `14,743` tok, `n32k` = `29,461` tok)
+
+| Arm | Slots / Pinned KV | `p3_2k6` PP / TG | `p4_16k` PP / TG | `p1_warm` PP / TG | `n32k` PP / TG & notes |
+| --- | --- | --- | --- | --- | --- |
+| `kv_4096_warm` (`int8`) | `9,905` / `1.55 GiB` | `842.8 / 46.2` | `1,390.2 / 41.8` (`OVERFLOW`) | `121.7 / 43.6` | — |
+| `kv_20480` (`int8`) | `9,707` / `1.55 GiB` | `148.3 / 42.0` (`12.9 s` KFD) | `1,390.4 / 43.8` (`87.1%` hit) | `120.3 / 41.2` | — |
+| `clean_pp2_k8v4` (`GDN_PP=2`) | `9,763` / `1.20 GiB` | `215.5 / 42.6` (`5.2 s` KFD) | `1,358.2 / 45.3` (`0 ms` KFD) | `124.0 / 41.5` | `KRYPTON-4729` OK |
+| `clean_pp3_s32_k8v4` (`SLICE=32`) | `9,763` / `1.20 GiB` | `220.1 / 34.1` (`6.6 s` KFD) | `1,362.2 / 42.1` (`112 ms` KFD) | `109.2 / 41.4` | — |
+| **`clean_pp3_k8v4_32k` (kept)** | **`9,763` / `1.20 GiB`** | **`536.6 / 42.6`** (`0 ms` KFD) | **`1,365.0 / 43.1`** (`0 ms` KFD) | **`136.7 / 43.5`** (`0 ms` KFD) | **`1,407.1 / 55.0`** (`88.4%` hit, `0 ms` KFD, `NEBULA-9184` OK) |
+
+*Timing note (`STRATA_PREFILL_TIMING=1` on `p4_16k`, `14,738` tok, `gdn_pp2_k8v4`):* **`9,674 ms` pure GPU timeline (`1,523 tok/s`)** — `dense_i8` total `~3,432 ms` (35.5%), MoE `i8b` `3,230 ms` (33.4%), `qsa attn` (`k8v4`) `1,219 ms` (12.6%), `gdn recurrence` `695 ms` (7.2%; `624 ms` with `GDN_PP=3` vs `661 ms` baseline), `dequant` stall `56 ms` (0.6%). Host chunk setup/wait/PLE inside `PfTimer` totaled `~1 ms`.
+
+### Tested and Rejected
+
+- **`STRATA_PATTN_FUSED=1` (online-softmax fused score+value, removed):** `11,751 ms` (`k8v4`) / `11,846 ms` (`int8`) vs `10,851` / `11,236 ms` two-pass (`+800–900 ms` slower; 4× V re-reads and high register pressure from `qa/qb[12]`).
+- **Pure-FP32 WY chunked GDN scan (`GCH=32`, `GDV=8`, `54 KB` LDS, removed):** `gdn recurrence` regressed from `695 ms` -> `1,049 ms` (`+51%`) on 15K and `118 ms` -> `189 ms` (`+60%`) on 3K.
+- **`STRATA_I8_GG=1` (global L1 codebook in `i8b_kernel`, left opt-in off):** `gemm gate/up` went `3,190 ms` -> `4,176 ms` in `t_k8v4` vs `t_i8_gg1` (LDS `s_grid` wins on `gfx1030`, though `t_i8_gg1` also had a `6.2 s` KFD pause).
+- **`STRATA_DENSE_I8_ROT_BLOCK=256`:** `1,330.9 tok/s` (`-4.3%`, disables `quant_rows_v3`).
+- **`STRATA_DENSE_I8_MIN_N=512`:** `1,324.1 tok/s` (`-4.8%`, drops `hc down` back to FP16).
+- **`STRATA_DENSE_I8_SLICE_MIB=64`:** shaved `~22 ms` off `gdn`/`qsa` projections but raised `hc down` (`373 -> 426 ms`).
+
+### Realistic Ceiling & NVMe Fallback Degradation (`24.02 GiB` experts, `9,763` VRAM slots)
+
+With DFlash2 + `k8v4` + `--kv-resident 20480` + `--vram-reserve-mib 600`, **`9,763` experts (`39.7%`, `9.54 GiB`)** live in VRAM and **`14,813` (`60.3%`, `14.48 GiB`)** remain outside VRAM — fitting inside the `~24–26 GiB` free OS page cache on this `31.2 GiB` RAM host. Once warm, steady-state runs are **RAM/PCIe-bound**, not NVMe-bound.
+
+- **Warm-RAM realistic ceiling (this box):**
+  - **Prefill (15K–30K):** `~1,600–1,800 t/s` (currently `1,365–1,407 t/s`; `9,674 ms` = `1,523 t/s` pure GPU at 14.7K, capped by `dense_i8` `35.5%` + MoE `i8b` `33.4%` + `qsa attn` `12.6%` + `gdn rec` `6.5%`).
+  - **Prefill (3K):** `~850–1,000 t/s` (currently `536.6 t/s`, capped by `15.55 GB` PCIe stream floor `0.55 s` + launch/dequant overhead).
+  - **Decode (mixed / 15K–30K):** `~55–65 t/s` (currently `42.6–55.0 t/s`; `50–76%` of decode time is `decode waited` on `16–17%` misses).
+  - **Decode (warm/repetitive):** `~70–80 t/s` (earlier `p1_fib` ckpt peaked at `69.0 t/s`).
+- **Calculated NVMe fallback ceilings (`2.50 GB/s` seq / `1.50 GB/s` random, `480 × 1.05 MB` = `503.8 MB/tok` un-deduped):**
+  - `88%` hit (`60.5 MB/tok` missed): `41.4 t/s` seq / `24.8 t/s` random (`82.7 t/s` seq with ~2× DFlash2 batch dedup).
+  - `84%` hit (`80.6 MB/tok` missed): `31.0 t/s` seq / `18.6 t/s` random (`62.0 t/s` seq with ~2× dedup).
+  - `79%` hit (`105.8 MB/tok` missed): `23.6 t/s` seq / `14.2 t/s` random (`47.3 t/s` seq with ~2× dedup).
+  - 1-chunk prefill (`15.55 GB` streamed): `6.22 s` floor at `2.50 GB/s` (`~458 t/s` max at 3K, `~2,371 t/s` max at 14.7K); `10.37 s` floor at `1.50 GB/s` (`~275 t/s` at 3K, `~1,422 t/s` at 14.7K).
+- **Observed cold NVMe & KFD degradation (measured in logs):**
+  - **`p3_2k6` prefill:** `536.6 t/s` warm (`4,645 ms` GPU) -> `~215 t/s` cold (`13,216 ms` GPU, `dequant` stall `9,227 ms`) = **`-60%` (`2.5–2.8×` slower)**.
+  - **`p4_16k` prefill:** `1,365–1,523 t/s` warm (`9,674 ms` GPU) -> `970–1,071 t/s` (`13,758 ms` GPU) = **`-25%` to `-35%`** (up to `-50%` fully cold).
+  - **`p1_fib` decode:** `43.5 t/s` warm (`60.3 MB` OS read) -> `31.8 t/s` cold (`6,439 MB` OS read, `428` major faults) = **`-27%`**.
+  - **Worst tail (KFD page-move pause):** `p2_tool` dropped to **`5.4 t/s`** (`4,887 ms` pause) and `p3_2k6` to **`135–150 t/s`** (`12–14 s` pause) — **`5–8×` tail spike**.
+
+---
+
+## 11. Verification Status
+
+- **2026-12-24 (`Gyro-S v3` follow-up):** `native_grouped_parity` (`STRATA_TQ_SUB8=1`: `0 failures`), `qsa_pattn_parity` (`468 cases, 0 differ -> PASS`), `native_i8_parity` (`STRATA_EXPERT_I8_TQ=1`, both `GG=0` and `GG=1`: `all ok`, identical RMS `2.207e-03–2.622e-03` on `TQK6/TQK7`), `tq_pascal_bench --bench` (`0 failures`), `bench_gyro.py` (`KRYPTON-4729`, `NEBULA-9184` OK). Not run: `STRATA_ORACLE_GGML_DIR` parity (not present locally) and Flash-Next MTP vs DFlash2 A/B (no Flash-Next MTP pack downloaded yet; only Qwen4's `mtp-rt-blk40` is on disk).
 - **2026-12-18 (`Gyro-S` / `Gyro-M`):**
 - **`tq_pascal_bench` (`STRATA_TQ_SUB8=0` & `STRATA_TQ_SUB8=1`, `gfx1030`):** passed (`0 failures`, identical `SUM` checksums across `TQ2_T`, `TQK6`, `TQK7`, and `TQP5-7`; `--bench` on `16` groups of `TQK6`/`TQK7` improved `130.5 -> 104.4 us` at `m=1` and `321.1 -> 215.1 us` at `m=8`).
 - **`native_grouped_parity` (`STRATA_TQ_SUB8=1 ./build-fn/native_grouped_parity`, `gfx1030`):** passed (`0 failures`, bitwise equal across IQ/Q2/Q3/Q4/Q5/Q6/Q8 grouped shapes).
@@ -301,7 +356,7 @@ Kept `--prefill 20480 --kv int8 --vram-reserve-mib 600` and `STRATA_GDN_PP=2` (`
 
 ---
 
-## 11. What's Next
+## 12. What's Next
 
 1. **Remaining Gyro-S v3 prefill targets (`11,501 ms` GPU + `~1,589 ms` untimed gap at 18K):**
    - Profile the `~1,589 ms` gap between `prompt_ms` (`13,090 ms`) and timed GPU prefill (`11,501 ms`).

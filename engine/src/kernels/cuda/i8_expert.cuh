@@ -135,7 +135,17 @@ i8_had128_quantize_kernel(const float* __restrict__ x, const float* __restrict__
         const bool up = (lane & mask) != 0;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+            const int xi = __float_as_int(v[k]);
+            float p;
+            if (mask == 16) p = __int_as_float(__builtin_amdgcn_permlanex16(xi, xi, 0x76543210u, 0xfedcba98u, false, false));
+            else if (mask == 8) p = __int_as_float(__builtin_amdgcn_update_dpp(xi, xi, 0x168, 0xF, 0xF, false));
+            else if (mask == 4) p = __int_as_float(__builtin_amdgcn_update_dpp(xi, xi, 0x164, 0xF, 0xF, false));
+            else if (mask == 2) p = __int_as_float(__builtin_amdgcn_update_dpp(xi, xi, 0x162, 0xF, 0xF, false));
+            else p = __int_as_float(__builtin_amdgcn_update_dpp(xi, xi, 0x161, 0xF, 0xF, false));
+#else
             const float p = __shfl_xor_sync(0xffffffffu, v[k], mask);
+#endif
             v[k] = up ? (p - v[k]) : (v[k] + p);
         }
     };
@@ -1020,9 +1030,9 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
 // other tiles in the same order (so the output is bit-identical); the stage is 64 values (two sub-blocks) because 128 rows x 128 values would not fit.
 // Per stage: thread (row tid / 2, sub-block tid % 2) decodes one sub-block, thread (entry tid / 2, q8_1 block tid % 2) stages one activation block.
 constexpr int I8B_BM = 128, I8B_LD = 20, I8B_KS = 64;
-template <int T>
+template <int T, bool GG = false>
 struct I8BSmem {
-    static constexpr int GW = (i8_grid_words(T) + 3) / 4 * 4;
+    static constexpr int GW = GG ? 0 : (i8_grid_words(T) + 3) / 4 * 4;
     static constexpr int SG = i8_sign_type(T) ? 512 : 0;
     static constexpr int SZ_W = 128 * I8B_LD, SZ_A = 128 * I8B_LD, SZ_R = 2 * 128 * 4, SZ_D = 2 * 128, SZ_S = i8_min_type(T) ? 2 * 128 : 0;
     static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + 2 * SZ_W, o_r = o_a + 2 * SZ_A, o_d = o_r + 2 * SZ_R, o_s = o_d + 2 * SZ_D, o_src = o_s + 2 * SZ_S,
@@ -1089,14 +1099,15 @@ __device__ __forceinline__ void i8_load_bp(I8P bp, int ib, uint32_t (&r)[I8NR<T>
     }
 }
 
-template <int T, bool GU>
+template <int T, bool GU, bool GG = false>
 __global__ void __launch_bounds__(I8_NT)
 i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
            const int32_t* __restrict__ tile_off, const int32_t* __restrict__ ent_idx, const block_q8_1* __restrict__ A,
            block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L, int bisect) {
-    using SM = I8BSmem<T>;
+    using SM = I8BSmem<T, GG>;
     extern __shared__ uint4 i8_dyn[];
     uint32_t* const smem = (uint32_t*) i8_dyn;
+    const uint32_t* const s_grid_r = GG ? i8_grid_src<T>() : smem;
     uint32_t* const s_grid = smem;
     uint32_t* const s_sg = smem + SM::o_sg;
     uint32_t* const s_w = smem + SM::o_w;
@@ -1124,7 +1135,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     const int ns = K / I8B_KS;
     const size_t wrb = GU ? L.gu_row : L.d_row;
 
-    if constexpr (i8_grid_words(T) > 4) {
+    if constexpr (!GG && i8_grid_words(T) > 4) {
         const uint32_t* src = i8_grid_src<T>();
         for (int i = tid; i < i8_grid_words(T); i += I8_NT) s_grid[i] = src[i];
     }
@@ -1179,7 +1190,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         float base, minv = 0.0f;
         const int ibs = (2 * st + wp) & 7;
         i8_pack<T>(r, ibs, w);
-        i8_convert<T>(w, s_grid, (const uint2*) s_sg, kv, q, m0, m1, base, ibs, &minv);
+        i8_convert<T>(w, s_grid_r, (const uint2*) s_sg, kv, q, m0, m1, base, ibs, &minv);
         uint4* dst = (uint4*) (s_w + b * SM::SZ_W + wr * I8B_LD + wp * 8);
         dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
         dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
@@ -1371,18 +1382,25 @@ void i8_launch_tm(const I8Args& a, cudaStream_t s) {
     }
     i8_launch_tm_g<T, GU, TM, false>(a, s);
 }
-template <int T, bool GU>
-void i8b_launch(const I8Args& a, cudaStream_t s) {
-    constexpr size_t smem = I8BSmem<T>::bytes;
+template <int T, bool GU, bool GG>
+void i8b_launch_g(const I8Args& a, cudaStream_t s) {
+    constexpr size_t smem = I8BSmem<T, GG>::bytes;
 #if !defined(__HIPCC__)
-    if (smem > 48 * 1024) cudaFuncSetAttribute(i8b_kernel<T, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    if (smem > 48 * 1024) cudaFuncSetAttribute(i8b_kernel<T, GU, GG>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
 #endif
     const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 64 : a.L.n_embd / 128));
     if constexpr (GU)
-        i8b_kernel<T, true><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.h_out, a.L, a.bisect);
+        i8b_kernel<T, true, GG><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.h_out, a.L, a.bisect);
     else
-        i8b_kernel<T, false><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_dst, a.hq, nullptr, a.out, a.L, a.bisect);
+        i8b_kernel<T, false, GG><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_dst, a.hq, nullptr, a.out, a.L, a.bisect);
     i8_note_launch(GU, 8, smem);
+}
+template <int T, bool GU>
+void i8b_launch(const I8Args& a, cudaStream_t s) {
+    if constexpr (i8_gg_type(T)) {
+        if (a.gg) { i8b_launch_g<T, GU, true>(a, s); return; }
+    }
+    i8b_launch_g<T, GU, false>(a, s);
 }
 // shared memory of the instances of a gate/up and a down type for tile code tm (2, 3, 4: rows of 16 entries; 8: variant B), and the device's limit per block
 template <int T>
@@ -1390,8 +1408,8 @@ size_t i8_sm(int tm, bool gg = false) {
 #if !defined(__HIPCC__)
     if (tm == 5) return I8HSmem<T>::bytes;
 #endif
-    if (gg && i8_gg_type(T) && tm != 8) return tm <= 2 ? I8Smem<T, 2, true>::bytes : tm == 3 ? I8Smem<T, 3, true>::bytes : I8Smem<T, 4, true>::bytes;
-    return tm == 8 ? I8BSmem<T>::bytes : tm <= 2 ? I8Smem<T, 2>::bytes : tm == 3 ? I8Smem<T, 3>::bytes : I8Smem<T, 4>::bytes;
+    if (gg && i8_gg_type(T)) return tm == 8 ? I8BSmem<T, true>::bytes : tm <= 2 ? I8Smem<T, 2, true>::bytes : tm == 3 ? I8Smem<T, 3, true>::bytes : I8Smem<T, 4, true>::bytes;
+    return tm == 8 ? I8BSmem<T, false>::bytes : tm <= 2 ? I8Smem<T, 2>::bytes : tm == 3 ? I8Smem<T, 3>::bytes : I8Smem<T, 4>::bytes;
 }
 size_t i8_smem_bytes(int gu, int dt, int tm, bool gg = false) {
     const size_t a = gu == 16 ? i8_sm<16>(tm, gg) : gu == 17 ? i8_sm<17>(tm, gg) : gu == 18 ? i8_sm<18>(tm, gg) : gu == 21 ? i8_sm<21>(tm, gg) : gu == 23 ? i8_sm<23>(tm, gg) :

@@ -713,8 +713,13 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
                          (long long) T, (long long) N, (long long) K);
         return false;
     }
-    // activation slices of at most 16 MiB of int8
-    int64_t R = std::max<int64_t>(128, ((16ll << 20) / K) / 128 * 128);
+    // activation slices of at most STRATA_DENSE_I8_SLICE_MIB (default 16) MiB of int8
+    static const int64_t slice_mib = [] {
+        const char* v = std::getenv("STRATA_DENSE_I8_SLICE_MIB");
+        const int x = v ? std::atoi(v) : 16;
+        return (int64_t) (x > 0 && x <= 256 ? x : 16);
+    }();
+    int64_t R = std::max<int64_t>(128, ((slice_mib << 20) / K) / 128 * 128);
     if (R > T) R = T;
     int64_t sw_bytes = buf.sw_n * 4, sx_bytes = buf.sx_n * 4;
     if (!grow((void**) &buf.xq, buf.xq_bytes, R * K, st) || !grow((void**) &buf.sw, sw_bytes, N * 4, st) ||

@@ -13,6 +13,7 @@
 // Only the default variant of the contributor's PR (#3943) is kept: ps_score_x_kernel + ps_value_d4_kernel.
 #include "strata/kernels/qsa_pattn.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/kv_q4.hpp"
 #include "strata/core/geometry.hpp"
 
 #include <cuda_runtime.h>
@@ -39,7 +40,7 @@ int pattn_mode() {
         if (x == 0) return 0;
 #if STRATA_PATTN_BUILT
         std::fprintf(stderr, "strata pattn: STRATA_PATTN_SM60=%d: the prompt path's QSA attention on the sm_6x score / "
-                             "value kernels (bit for bit qsa_decode_attn_batch; int8 K/V)\n", x);
+                             "value kernels (bit for bit qsa_decode_attn_batch; int8 K/V or k8v4)\n", x);
         return 1;
 #else
         std::fprintf(stderr, "strata pattn: STRATA_PATTN_SM60 is set, but this build has no sm_6x kernels "
@@ -288,6 +289,8 @@ __global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __r
 // ps_value_d4_kernel: the value kernel with four dims a thread (64 threads, one CTA per (KV head, query)): a cell's four
 // codes are one 32-bit load (a warp reads 128 contiguous bytes), its weights G / 4 broadcast float4 reads.
 // V loads run four cells ahead. Per (dim, head) the fold and the merge are ps_value_kernel's.
+// VQ4=true supports hybrid K8V4 (INT8 K, rotated Q4_0 V): 8 block_q4_0 blocks (144 B) per row.
+template <bool VQ4 = false>
 __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const int32_t* __restrict__ steps,
                                                          const float* __restrict__ blocks, int n_kv_heads, int n_chunks,
                                                          float* __restrict__ attn) {
@@ -346,9 +349,19 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
 #pragma unroll
             for (int d = 0; d < 4; ++d) a[d][h] = 0.0f;
         const auto fold4 = [&](int cl, uint32_t codes, float sc) {
-            const float v0 = (float) (int8_t) (codes & 0xFF) * sc, v1 = (float) (int8_t) ((codes >> 8) & 0xFF) * sc;
-            const float v2 = (float) (int8_t) ((codes >> 16) & 0xFF) * sc, v3 = (float) (int8_t) (codes >> 24) * sc;
-            const float v[4] = {v0, v1, v2, v3};
+            float v[4];
+            if constexpr (VQ4) {
+                const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&codes);
+                const int hi = (t >> 2) & 1;
+#pragma unroll
+                for (int d = 0; d < 4; ++d)
+                    v[d] = (float) (hi ? ((int) (bytes[d] >> 4) - 8) : ((int) (bytes[d] & 0x0F) - 8)) * sc;
+            } else {
+                v[0] = (float) (int8_t) (codes & 0xFF) * sc;
+                v[1] = (float) (int8_t) ((codes >> 8) & 0xFF) * sc;
+                v[2] = (float) (int8_t) ((codes >> 16) & 0xFF) * sc;
+                v[3] = (float) (int8_t) (codes >> 24) * sc;
+            }
             const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
 #pragma unroll
             for (int h = 0; h < G; h += 4) {
@@ -365,8 +378,16 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
         const auto vld = [&](int cl, uint32_t& codes, float& sc) {
             const long long r = srow[cl];
             const long long rr = r >= 0 ? r : 0;
-            codes = __ldg(reinterpret_cast<const uint32_t*>(p.v_q + rr * HD + d0));
-            sc = __half2float(__ushort_as_half(__ldg(p.v_scale + rr * NSC + g)));
+            if constexpr (VQ4) {
+                constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
+                const block_q4_0* blk4 = reinterpret_cast<const block_q4_0*>(p.v_q4 + rr * bytes_per_head) + (t >> 3);
+                const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk4->qs + ((t & 3) << 2));
+                codes = (uint32_t) __ldg(q16) | ((uint32_t) __ldg(q16 + 1) << 16);
+                sc = __half2float(__ushort_as_half(__ldg(&blk4->d)));
+            } else {
+                codes = __ldg(reinterpret_cast<const uint32_t*>(p.v_q + rr * HD + d0));
+                sc = __half2float(__ushort_as_half(__ldg(p.v_scale + rr * NSC + g)));
+            }
         };
         if (!masked) {
             int cl = 0;
@@ -456,13 +477,15 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
                               int64_t n_q, void* stream) {
     if (n_q <= 0) return true;
     if constexpr (G != 8 && G != 12) return false;
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
-        !pools.page_table || qsa_pools_fp8(pools) || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_q4 != nullptr ||
-        pools.v_q4 != nullptr || !pools.k_scale || !pools.v_scale)
+    const bool vq4 = (pools.v_q4 != nullptr);
+    const bool ok_kv = !qsa_pools_fp8(pools) && pools.k_q != nullptr && pools.k_scale != nullptr && pools.k_q4 == nullptr &&
+                       (vq4 ? (pools.v_q == nullptr) : (pools.v_q != nullptr && pools.v_scale != nullptr));
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table || !ok_kv)
         return false;
     const cudaStream_t st = (cudaStream_t) stream;
-    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
     const float scale = 1.0f / sqrtf((float) HD);
+    if (!scratch) return false;
+    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
 #if defined(__HIPCC__)
     const int cpb = n_chunks;   // q loaded once a query (the notes: RX 6800, the same bits)
 #else
@@ -485,8 +508,12 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
         const dim3 g1c((unsigned) ((n_chunks + cpb - 1) / cpb), g1.y, g1.z);
         ps_score_x_kernel<1><<<g1c, THREADS, 0, st>>>(qb, pools, ib, sb, (int) s.n_head_kv, (int) s.page_size, scale,
                                                       scratch, n_chunks, (int) cap, cpb);
-        ps_value_d4_kernel<<<g2, 64, 0, st>>>(pools, sb, scratch, (int) s.n_head_kv, n_chunks,
-                                              attn + (size_t) t0 * s.n_head * HD);
+        if (vq4)
+            ps_value_d4_kernel<true><<<g2, 64, 0, st>>>(pools, sb, scratch, (int) s.n_head_kv, n_chunks,
+                                                        attn + (size_t) t0 * s.n_head * HD);
+        else
+            ps_value_d4_kernel<false><<<g2, 64, 0, st>>>(pools, sb, scratch, (int) s.n_head_kv, n_chunks,
+                                                         attn + (size_t) t0 * s.n_head * HD);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
