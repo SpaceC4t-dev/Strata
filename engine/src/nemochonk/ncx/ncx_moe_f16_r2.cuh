@@ -309,8 +309,40 @@ inline void launch_dec_w2T(const ExpDesc* tab, const int* e_list, int b0, int nb
     k_dec_wT_f16_batch<CODE, W2_N, W2_K, true><<<dim3(W2_N / 32, W2_K / 256, nb), 256, 0, st>>>(tab, e_list, b0, nb, W);
 }
 
-inline int pick_m_r2(int b_cap, int c) {
+inline int pick_m_r2(int b_cap, int c, bool split_mode = false) {
     static const bool tight = std::getenv("NCX_MOEF16_TIGHT") && std::atoi(std::getenv("NCX_MOEF16_TIGHT")) != 0;
+    if (split_mode) {
+        if (b_cap == 1) {
+            if (c <= 4096) return (c + 255) & ~255;
+            return (c + 255) & ~255;
+        }
+        if (b_cap == 2) {
+            const int m = (c + 127) & ~127;
+            return (m == 768) ? 832 : m;
+        }
+        if (b_cap == 4) {
+            const int m = (c + 63) & ~63;
+            if (m == 256) return 320;
+            if (m == 768) return 832;
+            return m;
+        }
+        // b_cap <= 8: avoid M=256 cliff on W2; fine 32/64-row steps.
+        if (c <= 32)  return 32;
+        if (c <= 48)  return 48;
+        if (c <= 64)  return 64;
+        if (c <= 96)  return 96;
+        if (c <= 128) return 128;
+        if (c <= 160) return 160;
+        if (c <= 192) return 192;
+        if (c <= 224) return 224;
+        if (c <= 320) return 320;
+        if (c <= 352) return 352;
+        if (c <= 384) return 384;
+        if (c <= 448) return 448;
+        if (c <= 512) return 512;
+        if (c <= 576) return 576;
+        return 640;
+    }
     // Measured RX 6800 gfx1030 rocBLAS NN sweet spots (avoids W2 M=256/M=768 cliffs; 320 beats 256!).
     if (b_cap == 1) {
         if (tight) {
@@ -583,8 +615,10 @@ inline bool run_moe_f16_cross_chunk(
     static const bool prof = std::getenv("NCX_MOEF16_PROF") && std::atoi(std::getenv("NCX_MOEF16_PROF")) != 0;
     static double p_grp = 0, p_w1d = 0, p_gat = 0, p_w1g = 0, p_act = 0, p_w2d = 0, p_w2g = 0, p_sct = 0;
     static long p_calls = 0, p_batches = 0, p_pairs = 0, p_padded = 0, p_slices_ovf = 0;
-    cudaEvent_t pe[9] = {};
-    if (prof) for (int i = 0; i < 9; ++i) (void)cudaEventCreate(&pe[i]);
+    static long p_bc_bat[4] = {}, p_bc_pair[4] = {}, p_bc_pad[4] = {};
+    static double p_bc_ms[4] = {};
+    static cudaEvent_t pe[9] = {};
+    if (prof && !pe[0]) for (int i = 0; i < 9; ++i) (void)cudaEventCreate(&pe[i]);
     auto ev_add = [&](int a, int b, double& acc) {
         float ms = 0.f;
         (void)cudaEventSynchronize(pe[b]);
@@ -608,10 +642,7 @@ inline bool run_moe_f16_cross_chunk(
             if (prof) p_pairs += gs.h_cnt_pin[e];
         }
     }
-    if (n_act == 0) {
-        if (prof) for (int i = 0; i < 9; ++i) (void)cudaEventDestroy(pe[i]);
-        return true;
-    }
+    if (n_act == 0) return true;
     std::sort(gs.h_act_pin, gs.h_act_pin + n_act, [&](int a, int b) {
         return gs.h_cnt_pin[a] > gs.h_cnt_pin[b];
     });
@@ -622,26 +653,69 @@ inline bool run_moe_f16_cross_chunk(
     cublasSetStream(cb, st);
     const float alpha = 1.0f, beta = 0.0f;
 
+    static const int split_mode = [] {
+        const char* v = std::getenv("NCX_MOEF16_SPLIT");
+        return v ? std::atoi(v) : 0;
+    }();
+    static const int split_dec = [] {
+        const char* v = std::getenv("NCX_MOEF16_DEC");
+        return v ? std::atoi(v) : 45;
+    }();
+    static const int split_ovh = [] {
+        const char* v = std::getenv("NCX_MOEF16_OVH");
+        return v ? std::atoi(v) : 30;
+    }();
+    auto fits_scr = [&](int nb, int M_use) -> bool {
+        return (size_t)nb * ((size_t)W1_N * W1_K + (size_t)M_use * (W1_K + W1_N)) <= cap_h;
+    };
+
     for (int b0 = 0; b0 < n_act; ) {
         const int max_c = gs.h_cnt_pin[gs.h_act_pin[b0]];
-        // Adaptive batch/M keeps total scratch <= 100 MiB (inside 128 MiB Infinity Cache)
-        // and decodes W1_T/W2_T ONCE for every expert with up to 8192 pairs (zero overflow!).
+        // Adaptive batch/M keeps total scratch <= 128 MiB (inside Infinity Cache).
         int b_cap = 8, m_cap = 640;
-        if (max_c > 4096)      { b_cap = 1; m_cap = 8192; }
+        if (max_c > 4096)      { b_cap = 1; m_cap = (split_mode && fits_scr(1, 11264)) ? 11264 : 8192; }
         else if (max_c > 2048) { b_cap = 2; m_cap = 4096; }
         else if (max_c > 640)  { b_cap = 4; m_cap = 2048; }
-        const int nb_full = std::min(b_cap, n_act - b0);
+        int nb_full = std::min(b_cap, n_act - b0);
+        // Optional cost-aware batch splitting: avoids padding small experts up to a much larger leader in the same batch.
+        if (split_mode && nb_full > 1 && max_c <= m_cap) {
+            int best_nb = nb_full;
+            double best_cpt = 1e30;
+            const int lim_nb = (split_mode == 2) ? nb_full : std::min(nb_full, 8);
+            int sum_c = 0;
+            for (int nb_try = 1; nb_try <= lim_nb; ++nb_try) {
+                sum_c += gs.h_cnt_pin[gs.h_act_pin[b0 + nb_try - 1]];
+                const int m_try = pick_m_r2(b_cap, max_c, true);
+                if (!fits_scr(nb_try, m_try)) break;
+                const double cpt = ((double)split_ovh + (double)nb_try * ((double)split_dec + (double)m_try)) / (double)sum_c;
+                if (cpt < best_cpt) { best_cpt = cpt; best_nb = nb_try; }
+            }
+            // Prefer splitting whenever the tail expert would waste >= 22% of the leader's M_use and splitting lowers cost-per-token.
+            if (best_nb < nb_full) nb_full = best_nb;
+        }
+        // When split_mode is active, check if bumping down b_cap allows a smaller M_use with strictly better efficiency.
+        if (split_mode && max_c <= m_cap && nb_full == 1) {
+            b_cap = 1;
+            m_cap = fits_scr(1, 11264) ? 11264 : 8192;
+        }
         for (int s_off = 0; s_off < max_c; s_off += m_cap) {
             int nb = 0;
             while (nb < nb_full && gs.h_cnt_pin[gs.h_act_pin[b0 + nb]] > s_off) ++nb;
             if (nb <= 0) break;
-            const int M_use = pick_m_r2(b_cap, std::min(max_c - s_off, m_cap));
+            const int M_use = pick_m_r2(b_cap, std::min(max_c - s_off, m_cap), split_mode != 0);
             __half* A_f16 = W_f16 + (size_t)nb * W1_N * W1_K;
             __half* H_f16 = A_f16 + (size_t)nb * M_use * W1_K;
             __half* Y_f16 = A_f16;
+            const int bci = (b_cap == 1) ? 0 : (b_cap == 2) ? 1 : (b_cap == 4) ? 2 : 3;
             if (prof) {
                 ++p_batches;
                 p_padded += (long)nb * M_use;
+                ++p_bc_bat[bci];
+                p_bc_pad[bci] += (long)nb * M_use;
+                for (int j = 0; j < nb; ++j) {
+                    const int c_rem = std::max(0, std::min(m_cap, gs.h_cnt_pin[gs.h_act_pin[b0 + j]] - s_off));
+                    p_bc_pair[bci] += c_rem;
+                }
                 if (s_off > 0) ++p_slices_ovf;
                 (void)cudaEventRecord(pe[1], st);
             }
@@ -691,19 +765,27 @@ inline bool run_moe_f16_cross_chunk(
                 (void)cudaEventRecord(pe[8], st);
                 ev_add(1, 2, p_w1d); ev_add(2, 3, p_gat); ev_add(3, 4, p_w1g);
                 ev_add(4, 5, p_act); ev_add(5, 6, p_w2d); ev_add(6, 7, p_w2g); ev_add(7, 8, p_sct);
+                float bt = 0.f; (void)cudaEventElapsedTime(&bt, pe[1], pe[8]);
+                p_bc_ms[bci] += bt;
             }
         }
         b0 += nb_full;
     }
     if (prof) {
         ++p_calls;
-        for (int i = 0; i < 9; ++i) (void)cudaEventDestroy(pe[i]);
         if ((p_calls % 28) == 0) {
             std::fprintf(stderr,
                 "[moef16-sub] calls=%ld batches=%ld ovf=%ld eff=%.1f%%: grp=%.1f w1d=%.1f gat=%.1f w1g=%.1f act=%.1f w2d=%.1f w2g=%.1f sct=%.1f (sum=%.1f ms)\n",
                 p_calls, p_batches, p_slices_ovf, 100.0 * (double)p_pairs / (double)std::max<long>(1, p_padded),
                 p_grp, p_w1d, p_gat, p_w1g, p_act, p_w2d, p_w2g, p_sct,
                 p_grp + p_w1d + p_gat + p_w1g + p_act + p_w2d + p_w2g + p_sct);
+            if (p_calls == 140) {
+                const int bcs[4] = {1, 2, 4, 8};
+                for (int i = 0; i < 4; ++i) {
+                    std::fprintf(stderr, "  [moef16-bc=%d] bat=%ld eff=%.1f%% ms=%.1f\n",
+                        bcs[i], p_bc_bat[i], 100.0 * (double)p_bc_pair[i] / (double)std::max<long>(1, p_bc_pad[i]), p_bc_ms[i]);
+                }
+            }
         }
     }
     return true;

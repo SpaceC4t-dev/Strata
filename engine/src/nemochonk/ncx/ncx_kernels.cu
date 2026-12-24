@@ -1496,6 +1496,36 @@ void launch_dequant_q8(const int8_t* q, const float* sc, int N, int K, bool fwht
     k_dequant_q8<<<N, 128, 0, st>>>(q, sc, K, fwht ? 1 : 0, out);
 }
 
+#if defined(STRATA_USE_HIP)
+// Coalesced S8_K -> FP16 [N, K] with warp-level FWHT128 (0 LDS, 0 barriers).
+__global__ void __launch_bounds__(256) k_dequant_q8_f16(
+    const int8_t* __restrict__ q, const float* __restrict__ sc, int N, int K, int fwht, __half* __restrict__ out) {
+    const int row = blockIdx.x;
+    if (row >= N) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nch = K >> 7;
+    for (int ch = warp; ch < nch; ch += 8) {
+        const size_t base = (size_t)row * (size_t)K + (size_t)ch * 128 + (size_t)lane * 4;
+        const char4 q4 = *reinterpret_cast<const char4*>(q + base);
+        const float s = sc[base >> 6];
+        float v[4] = {(float)q4.x * s, (float)q4.y * s, (float)q4.z * s, (float)q4.w * s};
+        if (fwht) warp_fwht128(v, lane);
+        __half h[4] = {
+            __float2half_rn(fminf(fmaxf(v[0], -65504.0f), 65504.0f)),
+            __float2half_rn(fminf(fmaxf(v[1], -65504.0f), 65504.0f)),
+            __float2half_rn(fminf(fmaxf(v[2], -65504.0f), 65504.0f)),
+            __float2half_rn(fminf(fmaxf(v[3], -65504.0f), 65504.0f))
+        };
+        *reinterpret_cast<uint2*>(out + base) = *reinterpret_cast<const uint2*>(h);
+    }
+}
+void launch_dequant_q8_f16(const int8_t* q, const float* sc, int N, int K, bool fwht, __half* out, cudaStream_t st) {
+    if ((K & 127) != 0) return;
+    k_dequant_q8_f16<<<N, 256, 0, st>>>(q, sc, N, K, fwht ? 1 : 0, out);
+}
+#endif
+
 // nc-fastmtp: the indexer's top-k rows come out of k_dsa_radix_topk / k_dsa_emit11 in the order threads won an atomicAdd, so the
 // attention summed the chosen keys in a different order from run to run (and from a window to a single row). Sort every row ascending
 // (the set is exact; invalid -1 entries go last) so the bits depend only on the data. One block per row, n <= 2048.

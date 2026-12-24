@@ -717,6 +717,9 @@ struct Engine {
     std::vector<void*> pp_saved;
     struct PPEvict { int slot; int g; uint64_t last; };
     std::vector<PPEvict> pp_ev;
+    std::vector<uint8_t> pp_shadow_buf;
+    std::unordered_map<int, size_t> pp_shadow_off;
+    bool pp_shadow_pack = [] { const char* v = std::getenv("NCX_PP_SHADOW_PACK"); return v && std::atoi(v) != 0; }();
     uint8_t* pp_arena = nullptr;
     double pp_t_begin = 0, pp_t_end = 0;
     size_t pp_arena_bytes = 0;
@@ -1335,6 +1338,22 @@ struct Engine {
         } else if (trunk_f16(w, x, M, y, nullptr, d_wscratch)) {
         } else {
 #if defined(STRATA_USE_HIP)
+            static const bool r2_f16_s8 = [] {
+                const char* v = std::getenv("NCX_R2_F16_S8");
+                return v && std::atoi(v) != 0;
+            }();
+            if (r2_f16_s8 && w.q && M >= 16 && (w.K & 127) == 0) {
+                const size_t need = (size_t)w.N * (size_t)w.K;
+                if (!d_wscratch) {
+                    wscratch_elems = std::max(wscratch_elems, need);
+                    d_wscratch = dalloc<bf16>(wscratch_elems);
+                }
+                if (wscratch_elems >= need) {
+                    __half* wf16 = reinterpret_cast<__half*>(d_wscratch);
+                    ncx::launch_dequant_q8_f16(w.q, w.sc, w.N, w.K, w.fwht, wf16, st);
+                    if (nc_f16w_linear(cb, x, wf16, y, M, w.N, w.K, st)) return;
+                }
+            }
             if (ncx::launch_gemm_q8_wmma_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, y, st)) return;  // f16 WMMA straight from the int8 weights (no bf16 copy of the matrix)
 #endif
             if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
@@ -1375,6 +1394,15 @@ struct Engine {
             return;
         }
 #if defined(STRATA_USE_HIP)
+        static const bool r2_f16_s8_act = [] {
+            const char* v = std::getenv("NCX_R2_F16_S8");
+            return v && std::atoi(v) != 0;
+        }();
+        if (!w.bf && r2_f16_s8_act && w.q && M >= 16 && (w.K & 127) == 0) {
+            nc_clamped_relu2_inplace(x, (int64_t)M * w.K, CLAMP, st);
+            qlin(w, x, M, y);
+            return;
+        }
         if (!w.bf && M > 8 && ncx::launch_gemm_q8_wmma_act_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, CLAMP, y, st)) return;
 #endif
         nc_clamped_relu2_inplace(x, (int64_t)M * w.K, CLAMP, st);
@@ -3517,6 +3545,31 @@ int Engine::pp_begin(int n_tokens, int tmax) {
         const int g = tier.slot_g[(size_t)s];
         if (g >= 0) { pp_ev.push_back({s, g, tier.last[(size_t)s]}); tier.res[(size_t)g] = -1; tier.slot_g[(size_t)s] = -1; }
     }
+    if (pp_shadow_pack && !pp_ev.empty()) {
+        size_t need_b = 0;
+        std::vector<std::pair<int, int>> to_save;
+        for (const PPEvict& v : pp_ev) {
+            if (source_home(v.g) == HOME_PACK && !pp_shadow_off.count(v.g)) {
+                need_b += pack.experts[(size_t)v.g].bytes;
+                to_save.push_back({v.slot, v.g});
+            }
+        }
+        if (!to_save.empty()) {
+            const double ts0 = now_s();
+            const size_t base = pp_shadow_buf.size();
+            pp_shadow_buf.resize(base + need_b);
+            size_t cur = base;
+            for (auto& sg : to_save) {
+                const size_t nb = pack.experts[(size_t)sg.second].bytes;
+                pp_shadow_off[sg.second] = cur;
+                CK(cudaMemcpy(pp_shadow_buf.data() + cur, tier.d_pool + tier.slot_off[(size_t)sg.first], nb, cudaMemcpyDeviceToHost));
+                cur += nb;
+            }
+            if (std::getenv("NCX_LM_PROF") && std::atoi(std::getenv("NCX_LM_PROF")) != 0)
+                std::fprintf(stderr, "[pp-shadow] saved %zu pack experts (%.1f MiB) in %.0f ms\n",
+                             to_save.size(), need_b / 1048576.0, 1e3 * (now_s() - ts0));
+        }
+    }
     pp_evicted = tier.nhot_active - k;
     pp_old_nslots = tier.nslots;
     pp_old_nscratch = tier.nscratch;
@@ -3695,7 +3748,21 @@ void Engine::pp_end() {
     }
     std::fill(tab_dirty.begin(), tab_dirty.end(), 1);
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
-    if (!r_gs.empty()) fetch_experts_batch(r_gs.data(), r_slots.data(), (int)r_gs.size(), stc);
+    if (!r_gs.empty()) {
+        if (std::getenv("NCX_LM_PROF") && std::atoi(std::getenv("NCX_LM_PROF")) != 0) {
+            size_t c_pin = 0, c_pg = 0, c_pk = 0, b_pin = 0, b_pg = 0, b_pk = 0;
+            for (int g : r_gs) {
+                const TierHome h = source_home(g);
+                const size_t nb = pack.experts[(size_t)g].bytes;
+                if (h == HOME_PINNED) { ++c_pin; b_pin += nb; }
+                else if (h == HOME_PAGEABLE) { ++c_pg; b_pg += nb; }
+                else { ++c_pk; b_pk += nb; }
+            }
+            std::fprintf(stderr, "[pp-restore-home] pin=%zu(%.1fMiB) pg=%zu(%.1fMiB) pack=%zu(%.1fMiB)\n",
+                         c_pin, b_pin / 1048576.0, c_pg, b_pg / 1048576.0, c_pk, b_pk / 1048576.0);
+        }
+        fetch_experts_batch(r_gs.data(), r_slots.data(), (int)r_gs.size(), stc);
+    }
     tier.fetch_bytes = fb;
     CK(cudaEventRecord(ev_copy, stc));
     CK(cudaStreamWaitEvent(st, ev_copy, 0));  // everything queued on the compute stream from here on sees the restored slots
@@ -3798,7 +3865,15 @@ void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cud
             j.stage = si;
             j.dst = tier.h_stage + (size_t)si * tier.slot_bytes;
             j.bytes = x.bytes;
-            if (home == HOME_PACK) { j.pack = &pack; j.exp = &x; j.off = x.off; ++tier.ssd_reads; }
+            if (home == HOME_PACK) {
+                auto it = pp_shadow_pack ? pp_shadow_off.find(g) : pp_shadow_off.end();
+                if (it != pp_shadow_off.end()) {
+                    j.home = HOME_PAGEABLE;
+                    j.src = pp_shadow_buf.data() + it->second;
+                } else {
+                    j.pack = &pack; j.exp = &x; j.off = x.off; ++tier.ssd_reads;
+                }
+            }
             else j.src = tier.h_pageable.data() + tier.pageable_off[(size_t)g];
             if (!pp_read_pool) pp_read_pool.reset(new PPReadPool);
             pp_read_pool->submit(&j);
@@ -5029,7 +5104,15 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
         qlin(g.wo, d_gdp_onorm, T, d_mixer);
         return;
     }
+    static const bool gdp_subprof = std::getenv("NCX_GDP_SUBPROF") && std::atoi(std::getenv("NCX_GDP_SUBPROF")) != 0;
+    static double gp_in = 0, gp_pp = 0;
+    static int gp_n = 0;
+    static cudaEvent_t gpe[3] = {};
+    if (gdp_subprof && !gpe[0]) for (int i = 0; i < 3; ++i) (void)cudaEventCreate(&gpe[i]);
+    const bool do_gp = gdp_subprof && T >= 16;
+    if (do_gp) CK(cudaEventRecord(gpe[0], st));
     run_in(d_gdp_fused);
+    if (do_gp) CK(cudaEventRecord(gpe[1], st));
     pmark("g_in");
     const bool rec = record_hist && T <= HIST_SLOTS && g.ssm_hist != nullptr;
     // sp-mega: conv + recurrence + o-norm of a decode token/window in one launch (bit-identical; NCX_GDP_FUSE=0 = unfused launches)
@@ -5052,6 +5135,15 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
         ncx::launch_gdp_prefill_fused(d_gdp_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias,
                                       g.ssm, g.o_norm, d_gdp_o, d_gdp_onorm, d_gdp_wy, gdp_wy_bytes,
                                       T, GDP_HEADS, -1e30f, EPS, st);
+        if (do_gp) {
+            CK(cudaEventRecord(gpe[2], st));
+            CK(cudaEventSynchronize(gpe[2]));
+            float m0 = 0.f, m1 = 0.f;
+            CK(cudaEventElapsedTime(&m0, gpe[0], gpe[1]));
+            CK(cudaEventElapsedTime(&m1, gpe[1], gpe[2]));
+            gp_in += m0; gp_pp += m1; ++gp_n;
+            if ((gp_n % 80) == 0) std::fprintf(stderr, "[gdp-sub] n=%d: w_in=%.1fms fast_pp=%.1fms (sum=%.1fms)\n", gp_n, gp_in, gp_pp, gp_in + gp_pp);
+        }
         pmark("g_fast_pp");
         if (skip_wo) return;
         qlin(g.wo, d_gdp_onorm, T, d_mixer);

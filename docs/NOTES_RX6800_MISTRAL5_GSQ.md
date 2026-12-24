@@ -763,3 +763,35 @@ Previously `launch_gemv_dm_bf16` fell through to the `sm_86` `RW=1` kernel
    - Greedy parity (`OLD` vs `NEW + both`): prompt `0` (`40p → 256g`) **`256/256` exact match** (`54.2 → 54.1 t/s`); prompt `1` (`8200p → 64g`) **`64/64` exact match** (`prefill 8.002 → 7.978 s`, `decode 39.2 → 39.2 t/s`).
    - Not run: CUDA/SYCL builds (HIP-guarded); `Compact` vs `GSQ-RCO` qualitative grading.
    - Deployed to `build-nemochonk-gsq/strata-nemochonk` and enabled `NCX_MOEF16_TIGHT=1 NCX_PP_RESTORE_FAST=1` in `start-compact.sh`.
+
+### `Compact.strata` `16K` Prefill Push to `1,405 tok/s` (`NCX_R2_F16_S8=1`, `NCX_GDP_WY_R2=2`, `NCX_MOEF16_SPLIT=1`, `NCX_PP_SHADOW_PACK=1`)
+
+All flags are opt-in (default paths unchanged) and guarded for HIP (`STRATA_USE_HIP`) where applicable.
+
+1. **`NCX_R2_F16_S8=1` (`launch_dequant_q8_f16` in `ncx_kernels.hpp`/`.cu` + `qlin()`/`qlin_act()` in `ncx_main.cu`):**
+   - Coalesced `char4`→`uint2` `S8_K`→FP16 dequant with warp-level `FWHT-128` (0 LDS, 0 barriers) feeding `nc_f16w_linear` (`hipblasGemmEx` `HIP_R_16F` + FP32 acc) for `M >= 16, (K & 127) == 0`.
+   - Profiled `16K` prefill delta (`NCX_LM_PROF=1 NCX_MIX_PROF=1`, `128K` ctx, `pg=10`, `ssd=0`):
+     - `gdp`: `5,420.2 → 3,919.3 ms` (**`-27.7%`**), `gdp_wo`: `419.0 → 293.3 ms` (**`-30.0%`**)
+     - `dsa`: `1,287.6 → 1,211.8 ms` (`-5.9%`), `dsa_wo`: `280.6 → 160.4 ms` (**`-42.8%`**)
+     - `dffn`: `784.0 → 490.3 ms` (**`-37.5%`**), `B3_up+sh`: `2,015 → 1,294 ms` (**`-35.8%`**)
+     - `rtr+dn`: `644.6 → 555.2 ms` (`-13.9%`), total GPU `14.95–15.03 s → 12.11 s` (`0.739 ms/tok`)
+   - Clean unprofiled `off/on/on/off` (`16K`): `OFF` `15.37 / 15.40 s` (**`1,064.9 t/s`**) → `ON` `12.53 / 12.52 s` (**`1,307.8 t/s`**, **`+22.8%`** / `-2.86 s`).
+   - Greedy parity: prompt `1` (`8200p → 64g`) **`64/64` exact match** (`8.38 → 7.01 s`); `real[0]` (`13p`, `<16`, decode untouched) **`96/96` exact match**; `real[1]` (`21p`) matched `11` tokens before a coherent docstring tie-break. *(Synthetic prompt `0` — 40 `<SPECIAL_*>` tokens — diverged at token 2.)*
+2. **`NCX_GDP_WY_R2=2` (`ncx_gdp_prefill.cuh`):**
+   - Vectorized `uint2` loads/stores for `W`, `Qeff`, `U0`, `O0` (`4×` fewer `sM`/`sG` LDS reads), early-break `j < min(jend, mc)` in `sG`, and 4× unrolled `s0` update in `k_gdp_wy_scan_c16_r2`.
+   - `fast_pp` (`NCX_GDP_SUBPROF=1`, `n=160`): **`1,043.8 → 855.1 → 787.5 ms` (`-256.3 ms`, `-24.6%`)**. (`w_in` = `2,873.5 ms`, `68.3 TFLOP` = `23.8 TFLOP/s`.)
+3. **`NCX_MOEF16_SPLIT=1` (`NCX_MOEF16_OVH=400 NCX_MOEF16_DEC=100`, `ncx_moe_f16_r2.cuh`):**
+   - Cost-aware batch splitting, finer `M` buckets (skipping `256`/`768` cliffs), and `m_cap=11264` for `b_cap=1` (`ovf 85 → 42`).
+   - Before split, `[moef16-bc=*]` showed `bc=8` at `eff=63.8%` (`989` batches, `1,324.6 ms`). With `ovh=400, dec=100`: `eff` jumped **`78.3% → 90.6%`**, `moef16-sub` dropped **`3,610.1 → 3,381.4 ms` (`-228.7 ms`)**, wall `12.34 → 12.24 s` (`1,338.1 t/s`). *(Too-aggressive `ovh=30` regressed to `12.70 s` due to `4,008` batches; `ovh=10000` / no split gave `12.34 s`.)*
+4. **`NCX_PP_SHADOW_PACK=1` (`ncx_main.cu`):**
+   - `[pp-restore-home]` revealed `1,079` evicted hot slots = `pin=0, pg=602 (1,305.5 MiB), pack=477 (1,055.3 MiB)` — `477` `HOME_PACK` experts were re-read from NVMe SSD during `pp_end()` (`509–510 ms` true issue).
+   - Caches those `477` `HOME_PACK` experts in pageable host RAM on first eviction (`168 ms` one-time D2H, `ram_used_gib 24.48 → 25.51 GiB`), dropping `pp_end()` restore to **`346 ms` (`-163 ms`, `-32.1%`, zero NVMe reads)**.
+5. **Combined `off/on/on/off` (`Compact.strata`, `128K` ctx, `pg=10`, `ssd=0`, `--ids 16384,16384`):**
+   - `OFF` (`37d4004fb` flags): cold `15.40 / 15.41 s` (**`1,063.6 t/s`**), warm `15.35 / 15.38 s` (**`1,066.3 t/s`**).
+   - `ON ` (all 4 flags): cold `12.17 / 12.07 s` (**`1,351.5 t/s`**, **`+27.1%`**), warm `11.67 / 11.67 s` (**`1,403.9 t/s`**, **`+31.7%`**, **`2.87×` default `489.6 t/s`**).
+   - `8200p` prefill: `8.42 → 6.65 s` (`+26.6%`), restore `410 → 301 ms`.
+   - Final clean rebuild (`ncx_dsa_prefill.cuh` `t16` and `nc_kernels.cu` `NCX_R2_F16_MTILE` reverted): `16K` cold `12.14 s` (`1,349.3 t/s`), warm **`11.66 s` (`1,405.2 t/s`)**; `512p → 256g` decode `53.88 t/s` (`hit=0.795`, `ssd=0`, synthetic prompt `0`).
+   - Reverted/not kept: `NCX_R2_DSA=2` `t16` (`mqa 753.8 → 764.1 ms`, regressed); `NCX_R2_F16_MTILE=1` (`w_in 2,852.5 → 2,847.8 ms`, noise).
+   - **Parity note:** On synthetic prompt `1` (`8200p → 64g`), `ON`, `WY_R2=2`, and `MOEF16_SPLIT=1` each matched the earlier `OFF` run (`parity_s8_0`) **`64/64`**, while the later `OFF` run and `PP_SHADOW_PACK=1` flipped at token `3`/`4` (`0x0f0f...` vs `0 0 0...`), showing an existing non-deterministic tie on synthetic prompt `1`.
+   - **Not run:** CUDA/SYCL builds (HIP-guarded code); `rocBLAS` `INT8` (`HIP_R_8I`) GEMM exploration.
+   - Deployed to `build-nemochonk-gsq/strata-nemochonk` and enabled in `start-compact.sh`.
