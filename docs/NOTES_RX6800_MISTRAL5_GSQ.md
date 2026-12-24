@@ -290,12 +290,6 @@ pre-restore (`1,308.6 tok/s`)**, **`10.68 s` pure GPU ceiling (`1,534.1 tok/s`,
   - Clean wall (incl. restore): **`~8.8–9.5 s` (`~1,725–1,860 tok/s`)**
 
 ### Not Yet Tested / Not Run
-- Live decode A/B **without** `NCX_RR_LAYERS=1` after restart (compare against
-  `19.79 / 13.75 tok/s` and `MAJFLT=204,741` above).
-- Replacing `mmap` (`pack.map + x.off`) for `HOME_PACK` decode misses with
-  `pread_expert()` (using `O_DIRECT` or a small reusable scratch buffer) so
-  cold decode misses never trigger `mmap` major page faults or push RSS toward
-  the 31.2 GiB ceiling.
 - `NCX_SERVE_SUPER=1` single-16K-request confirmation (saw `55.13 GiB` = 2×
   batches in `27.51 s` on an unlogged-length prompt, `27.09 GiB` on 4,159 tok,
   `26.33 GiB` on 2,404 tok).
@@ -305,3 +299,104 @@ pre-restore (`1,308.6 tok/s`)**, **`10.68 s` pure GPU ceiling (`1,534.1 tok/s`,
 *Note:* `ram_order` in `ncx_main.cu:2800-2809` already places non-VRAM experts
 ahead of VRAM-resident experts, so only `~5.52 GiB` of the `33.98 GiB` model is
 cold on NVMe (`8.46` VRAM + `14.00` pinned + `6.00` pageable = `28.46 GiB`).
+
+## Cold expert cache for CPU decode
+
+Set `NCX_DECODE_PACK_CACHE_MIB=768` to try the cache on Linux HIP with
+a GGUF model and CPU experts enabled. The value caps the slab memory in
+MiB. Leave it unset or set it to zero to use the mapped pack.
+On a miss, the existing pack reader fills a reusable slab with both
+expert projections. CPU jobs that route to the same expert share the
+slab. Reads can run in parallel using the prefill read pool.
+`NCX_DIRECT_IO=1` uses direct reads when the filesystem supports them.
+
+### RX 6800 comparison on 2026-12-24
+
+The same local HIP build based on `01a985fa3` ran with the cache off,
+on, on, then off. Each run started a fresh engine and sent four
+256-token greedy requests, alternating two synthetic 4,096-token
+prompts with prefix caching disabled. The prompts were the first and
+second 4,096-token blocks of the second entry in
+`build-nemochonk-gsq/bench-prompts.json`. All requests generated 256
+tokens and reused zero prompt tokens. Runs used the 128K context,
+`--ram-gib 14`, `--vram-gib 15.3`, eight CPU workers and the launch
+flags listed above. Layer scattering and drafting were off.
+
+| Run | Cache | Decode tok/s by reply | Decode tok/s overall | p99 token gap by reply (ms) | Major faults during decode |
+| --- | --- | --- | ---: | --- | ---: |
+| 1 | Off | 21.67 / 16.82 / 30.27 / 30.66 | 23.36 | 671 / 782 / 45 / 54 | 126,630 |
+| 2 | 768 MiB | 29.52 / 29.98 / 30.80 / 29.95 | 30.06 | 58 / 44 / 45 / 47 | 0 |
+| 3 | 768 MiB | 30.18 / 29.84 / 30.83 / 29.91 | 30.19 | 56 / 50 / 46 / 49 | 0 |
+| 4 | Off | 12.19 / 15.14 / 29.99 / 30.54 | 18.68 | 1,332 / 878 / 50 / 55 | 173,558 |
+
+Across both repeats, total generated tokens divided by total decode
+time rose from 20.76 to 30.12 tok/s. Gaps over 80 ms fell from 68
+to 9. The first decode step also restores the prefill pool, which
+took about 550 ms per request in both modes. Decode-phase reads
+increased from 19.45 to 27.14 GiB across eight replies. Median
+reported prefill time was 5.31 s off and 5.27 s on. The cache
+improved the slow replies. Warm replies reached about 30 tok/s in
+both modes.
+
+One expert per MoE layer passed a bitwise comparison of the two
+weight matrices and the AVX2 output, using packed reads and the
+original mapped pointers. Greedy continuations varied between
+repeats even at the same cache setting. Both settings produced the
+same set of continuations for each prompt across this comparison.
+
+Two follow-up replies with `NCX_EARLY=1` and the cache enabled reached
+30.13 and 29.96 tok/s. With promotion disabled, the cache-off replies
+reached 12.67 and 26.98 tok/s and the cache-on replies reached 28.64 and
+29.48 tok/s. Keep the existing early-launch and promotion settings for
+this cache configuration.
+
+## Reusing CPU cache slabs for VRAM promotion
+
+A separate HIP build tried staging promotions from the CPU decode cache
+when the expert's original home was on disk. A diagnostic run found nine
+eligible promotions totaling 24.19 MiB across two 256-token replies.
+Issuing those nine uploads took 14.75 ms, including the disk reads.
+With reuse enabled, eight eligible promotions totaling 21.45 MiB
+were issued in 5.96 ms across two replies.
+
+A clean off/on/on/off run used the same two 4,096-token prompts, 128K
+context and 768 MiB cache. Each engine served three 256-token replies.
+For replies after the first in each process, the median rate after the
+first token gap was 31.02 tok/s off and 32.24 tok/s on. The first
+off run reached 32.23 and 32.29 tok/s on those replies. The slow
+replies in the second off run drove the difference between medians.
+Process reads totaled 20.40 GiB off and 21.27 GiB on across six
+replies each. The small number of eligible uploads did not explain
+the gap between runs, so the change was dropped.
+
+### Decode profile after 512 prompt tokens
+
+In a diagnostic 256-token decode with the 768 MiB cache, the 128K
+configuration reached 31.93 tok/s at depth 512. The profiling run
+used `NCX_PROF=1` and `NCX_HT=1`. The compute-stream interval
+ending at expert combine took 14.31 ms/token out of a 29.62 ms/token
+event timeline. This interval includes the host join on CPU experts
+before combine. GDP input projection took 5.49 ms/token, and the
+GPU routed W1 and W2 intervals totaled 2.67 ms/token. These event
+intervals can include waits. The final host timing reported 424 µs
+per MoE layer for router wait and classification, then 532 µs for
+the phase containing the CPU join. These host and GPU timings overlap.
+
+### Skipping redundant promotion scans
+
+Promotion candidates are ranked by heat per byte. A candidate of the
+same size and lower heat cannot beat the same victim once a hotter
+candidate has been rejected, so a separate build skipped the second
+victim search until a promotion changed the pool. A clean off/on/on/off
+run sent two 256-token requests per engine using the same 4,096-token
+prompts and 768 MiB cache. On the second request of each process, the
+rate after the first token gap was 31.18 and 31.80 tok/s off, and 32.21
+and 32.03 tok/s on. The first off run also had a 5.53 s token gap on
+its first request. The warm difference was small compared with the
+variation across runs, so the scan change was dropped.
+
+Two small CPU worker trials used the same requests. With
+`NCX_CPU_ITEMS=2`, the rate after the first token gap was 32.30
+and 31.85 tok/s. With `NCX_CPU_SPIN_US=600`, it was 32.44 and
+32.27 tok/s. Both overlapped the control runs. Across the four
+trials the first token gap was 594–632 ms.

@@ -449,6 +449,49 @@ static bool want_elastic_kv_budget(double budget_gib, int ctx) {
 #endif
 }
 
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+class DecodePackCache {
+public:
+    DecodePackCache(size_t budget_bytes, size_t slab_bytes, size_t experts)
+        : stride(slab_bytes), slot_of(experts, -1), slots(std::min(experts, budget_bytes / slab_bytes)),
+          slabs(new (std::nothrow) uint8_t[slots.size() * stride]) {}
+
+    void begin_batch() { batch_start = clock; }
+
+    uint8_t* get(int expert, bool& needs_read) {
+        if (!slabs) return nullptr;
+        int slot = slot_of[(size_t)expert];
+        needs_read = slot < 0;
+        if (needs_read) {
+            uint64_t oldest = batch_start;
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (slots[i].last < oldest) {
+                    oldest = slots[i].last;
+                    slot = (int)i;
+                    if (oldest == 0) break;
+                }
+            }
+            // A batch can use more slots than the configured cache can hold.
+            if (slot < 0) return nullptr;
+            const int evicted = slots[(size_t)slot].expert;
+            if (evicted >= 0) slot_of[(size_t)evicted] = -1;
+            slot_of[(size_t)expert] = slot;
+            slots[(size_t)slot].expert = expert;
+        }
+        slots[(size_t)slot].last = clock++;
+        return slabs.get() + (size_t)slot * stride;
+    }
+
+private:
+    struct Slot { int expert = -1; uint64_t last = 0; };
+    size_t stride;
+    std::vector<int> slot_of;
+    std::vector<Slot> slots;
+    std::unique_ptr<uint8_t[]> slabs;
+    uint64_t clock = 1, batch_start = 1;
+};
+#endif
+
 struct Engine;
 static Engine* g_prof_engine = nullptr;
 struct Engine {
@@ -511,6 +554,10 @@ struct Engine {
     Tier tier;
     bool pp_readahead = [] { const char* v = std::getenv("NCX_PP_READAHEAD"); return v ? (std::atoi(v) != 0) : true; }();
     std::unique_ptr<PPReadPool> pp_read_pool;  // destroyed before tier and pack
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    std::unique_ptr<DecodePackCache> decode_pack_cache;
+    std::vector<PPReadPool::Job> decode_pack_reads;
+#endif
     enum TierHome { HOME_VRAM = 0, HOME_PINNED = 1, HOME_PAGEABLE = 2, HOME_PACK = 3, HOME_COUNT = 4 };
     // The one source-of-truth for a nonresident expert. PAGEABLE remains ordinary host memory: only CPU code may dereference it directly.
     TierHome source_home(int g) const {
@@ -3096,6 +3143,18 @@ void Engine::setup_experts() {
         keep_homeless = kh ? (std::atoi(kh) != 0)
                            : (!peer && (tier.pin_bytes + tier.pageable_bytes < n4_local) && tier.nhot > 64);
     }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (const char* value = std::getenv("NCX_DECODE_PACK_CACHE_MIB")) {
+        const long mib = std::strtol(value, nullptr, 10);
+        if (cpool && pack.is_gguf && mib > 0) {
+            const size_t budget = (size_t)std::min<double>((double)mib * 1048576.0, n4_local);
+            if (tier.slot_bytes && budget >= tier.slot_bytes) {
+                decode_pack_cache = std::make_unique<DecodePackCache>(budget, tier.slot_bytes, total_experts);
+                std::fprintf(stderr, "[ncx] CPU decode pack cache budget: %zu MiB\n", budget >> 20);
+            }
+        }
+    }
+#endif
     const int hot_slots = tier.nhot;
     for (int s = 0; s < hot_slots && s < (int)order.size(); ++s) {
         fetch_expert(order[(size_t)s], s);
@@ -4415,6 +4474,15 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     cjobs.clear();
     cpair.clear();
     if (!cpu_list.empty()) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        // Reads and compute use the same slab for every token routed here.
+        // The previous layer has joined the CPU jobs before any slot can be reused.
+        if (decode_pack_cache) {
+            decode_pack_cache->begin_batch();
+            decode_pack_reads.clear();
+            decode_pack_reads.reserve(cpu_list.size());
+        }
+#endif
         for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
         for (int e : cpu_list) {
             const int g = base_g + e;
@@ -4423,14 +4491,35 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             const uint8_t* slab = home == HOME_PINNED ? tier.h_pin + tier.pin_off[(size_t)g]
                                   : home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g]
                                                           : pack.map + x.off;
+            const uint8_t* w2 = nullptr;
             if (home == HOME_PACK) {
-                ++tier.ssd_reads;
-                ncx_prefetch_mmap(slab, x.bytes);
+                w2 = pack.is_gguf ? pack.map + x.w2_file_off : nullptr;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+                bool needs_read = false;
+                uint8_t* cached = decode_pack_cache ? decode_pack_cache->get(g, needs_read) : nullptr;
+                if (cached) {
+                    slab = cached;
+                    w2 = nullptr;
+                    if (needs_read) {
+                        auto& read = decode_pack_reads.emplace_back();
+                        read.pack = &pack;
+                        read.exp = &x;
+                        read.dst = cached;
+                        if (!pp_read_pool) pp_read_pool = std::make_unique<PPReadPool>();
+                        pp_read_pool->submit(&read);
+                        ++tier.ssd_reads;
+                    }
+                } else
+#endif
+                {
+                    ++tier.ssd_reads;
+                    ncx_prefetch_mmap(slab, x.bytes);
+                }
             }
             for (int p : by_e[(size_t)e]) {
                 ncx::NcxCpuExpertJob j;
                 j.slab = slab;
-                j.w2_ptr = (home == HOME_PACK && pack.is_gguf) ? (pack.map + x.w2_file_off) : nullptr;
+                j.w2_ptr = w2;
                 j.w2off = h_tab_meta[(size_t)g].w2off;
                 j.c1 = h_tab_meta[(size_t)g].c1;
                 j.c2 = h_tab_meta[(size_t)g].c2;
@@ -4444,6 +4533,14 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             ++tier.cpu_expert_calls;
             ++tier.misses;
         }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        for (auto& read : decode_pack_reads) {
+            if (!pp_read_pool->wait(&read)) {
+                std::fprintf(stderr, "CPU expert read failed\n");
+                std::exit(8);
+            }
+        }
+#endif
         cpool->submit(cjobs.data(), (int)cjobs.size());
     }
     if (phase == 3 && decode_like) {
