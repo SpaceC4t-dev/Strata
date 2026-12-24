@@ -186,7 +186,7 @@ void i8_gemm_f16o(const int8_t* __restrict__ A, int64_t lda16, const int8_t* __r
 #pragma unroll
                 for (int c = 0; c < 4; ++c) {   // gr_mix_r_kernel<true>'s order
                     const float gv = __half2float(__float2half((float) acc[i][g * 4 + c] * (sa * sb[g * 4 + c])));
-                    const float x = um.R[(int64_t) t * 4 * ne + c * ne + d] * um.rs[(int64_t) t * 4 + c] * um.w[c * ne + d];
+                    const float x = __ldg(&um.R[(int64_t) t * 4 * ne + c * ne + d]) * __ldg(&um.rs[(int64_t) t * 4 + c]) * __ldg(&um.w[c * ne + d]);
                     s = fmaf(x, um_sigm(gv), s);
                 }
                 s /= 4.0f;
@@ -208,6 +208,18 @@ void i8_gemm_f16o(const int8_t* __restrict__ A, int64_t lda16, const int8_t* __r
 #pragma unroll
         for (int g = 0; g < 2; ++g) {
             const int c0 = cols[g * 4];
+            if constexpr (MODE == 1) {
+                if (c0 + 3 < N) {
+                    const float4 o = {
+                        __half2float(__float2half((float) acc[i][g * 4 + 0] * (sa * sb[g * 4 + 0]))),
+                        __half2float(__float2half((float) acc[i][g * 4 + 1] * (sa * sb[g * 4 + 1]))),
+                        __half2float(__float2half((float) acc[i][g * 4 + 2] * (sa * sb[g * 4 + 2]))),
+                        __half2float(__float2half((float) acc[i][g * 4 + 3] * (sa * sb[g * 4 + 3])))
+                    };
+                    *reinterpret_cast<float4*>(&static_cast<float*>(Cv)[(int64_t) r * ldc + c0]) = o;
+                    continue;
+                }
+            }
 #pragma unroll
             for (int jj = 0; jj < 4; ++jj) {
                 const int c = c0 + jj;
@@ -549,8 +561,11 @@ __global__ __launch_bounds__(256) void quant_rows_v3(const __half* src, int64_t 
             for (int j = 0; j < 4; ++j) m = fmaxf(m, fabsf(v[i][j]));
         }
     }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
+    m = fmaxf(m, qv3_xor<16>(m));
+    m = fmaxf(m, qv3_xor<8>(m));
+    m = fmaxf(m, qv3_xor<4>(m));
+    m = fmaxf(m, qv3_xor<2>(m));
+    m = fmaxf(m, qv3_xor<1>(m));
     if (W > 1) {
         if (lane == 0) red[wave] = m;
         __syncthreads();
@@ -569,6 +584,67 @@ __global__ __launch_bounds__(256) void quant_rows_v3(const __half* src, int64_t 
         if (b < nb) *reinterpret_cast<int32_t*>(d + (int64_t) b * 128 + lane * 4) = pack4(v[i][0], v[i][1], v[i][2], v[i][3], inv);
     }
 }
+// Fast wave32 DPP H64 rotation for K=320 (5 blocks of 64 values): 1 wave32 per row, 0 LDS, 0 barriers.
+__device__ __forceinline__ void rot_block64_x(const __half* s, int b, int lane, float (&v)[2]) {
+    const __half2 h2 = *reinterpret_cast<const __half2*>(s + (int64_t) b * 64 + lane * 2);
+    v[0] = __low2float(h2);
+    v[1] = __high2float(h2);
+    {
+        const float a = v[0], c = v[1];
+        v[0] = a + c;
+        v[1] = a - c;
+    }
+    const auto stage = [&](auto om) {
+        constexpr int m = decltype(om)::value;
+        const bool up = (lane & m) != 0;
+        const float p0 = qv3_xor<m>(v[0]), p1 = qv3_xor<m>(v[1]);
+        v[0] = up ? (p0 - v[0]) : (v[0] + p0);
+        v[1] = up ? (p1 - v[1]) : (v[1] + p1);
+    };
+    stage(std::integral_constant<int, 1>{});
+    stage(std::integral_constant<int, 2>{});
+    stage(std::integral_constant<int, 4>{});
+    stage(std::integral_constant<int, 8>{});
+    stage(std::integral_constant<int, 16>{});
+    const float nrm = rsqrtf(64.0f);
+    v[0] *= nrm;
+    v[1] *= nrm;
+}
+__global__ __launch_bounds__(256) void quant_rows_v3_64(const __half* src, int64_t lds, int8_t* dst, int64_t ldd, float* scale, int rows) {
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int64_t r = (int64_t) blockIdx.x * 8 + wave;
+    if (r >= rows) return;
+    const __half* s = src + r * lds;
+    float v[5][2];
+    float m = 0.0f;
+#pragma unroll
+    for (int b = 0; b < 5; ++b) {
+        rot_block64_x(s, b, lane, v[b]);
+        m = fmaxf(m, fmaxf(fabsf(v[b][0]), fabsf(v[b][1])));
+    }
+    m = fmaxf(m, qv3_xor<16>(m));
+    m = fmaxf(m, qv3_xor<8>(m));
+    m = fmaxf(m, qv3_xor<4>(m));
+    m = fmaxf(m, qv3_xor<2>(m));
+    m = fmaxf(m, qv3_xor<1>(m));
+    const float inv = m > 0.0f ? 127.0f / m : 0.0f;
+    if (lane == 0) scale[r] = m / 127.0f;
+    int8_t* d = dst + r * ldd;
+#pragma unroll
+    for (int b = 0; b < 5; ++b) {
+        auto q = [inv](float x) {
+            int i = __float2int_rn(x * inv);
+            return (int8_t) (i > 127 ? 127 : (i < -127 ? -127 : i));
+        };
+        *reinterpret_cast<char2*>(d + b * 64 + lane * 2) = make_char2(q(v[b][0]), q(v[b][1]));
+    }
+}
+bool launch_quant_v3_64(const __half* src, int64_t lds, int8_t* dst, int64_t ldd, float* scale, int K, int64_t rows, hipStream_t st) {
+    if (K != 320 || rows <= 0) return false;
+    hipLaunchKernelGGL(quant_rows_v3_64, dim3((unsigned) ((rows + 7) / 8)), dim3(256), 0, st, src, lds, dst, ldd, scale, (int) rows);
+    return true;
+}
+
 // quant_rows_v3's launch for K (a multiple of 128, at most 12288): the waves a row and the blocks a wave; false if none fits
 bool launch_quant_v3(const __half* src, int64_t lds, int8_t* dst, int64_t ldd, float* scale, int K, int64_t rows, hipStream_t st) {
     const int nb = K / 128;
@@ -753,8 +829,9 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
     const size_t lds = (size_t) K * 4;
     const auto qk = rot ? quant_rows_f16_i8<true> : quant_rows_f16_i8<false>;
     // the weight in place: row r's int8 over its own first K bytes, row stride 2K bytes
-    const bool v2 = rot && hb >= 128 && (dense_i8_qv2() == 1 || dense_i8_qv2() == 3);   // v2 has no 64-value block: those stay on v1
-    const bool v3 = v2 && hb == 128 && !clip && dense_i8_qv2() == 3;   // STRATA_DENSE_I8_QV2=3: quant_rows_v3 (the same bits)
+    const bool v2 = rot && ((hb >= 128 && (dense_i8_qv2() == 1 || dense_i8_qv2() == 3)) ||
+                            (hb == 64 && K == 320 && !clip && dense_i8_qv2() == 3));
+    const bool v3 = v2 && (hb == 128 || (hb == 64 && K == 320)) && !clip && dense_i8_qv2() == 3;   // STRATA_DENSE_I8_QV2=3: quant_rows_v3 / v3_64 (the same bits)
     const bool v2_check = rot && hb >= 128 && dense_i8_qv2() == 2;
     static std::atomic<bool> said_v2{false};
     if (v2 && !said_v2.exchange(true))
@@ -762,6 +839,7 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
                          : "prefill gemm: STRATA_DENSE_I8_QV2=1: the rotated quantization runs one wave per row (quant_rows_v2)\n");
     auto quant = [&](const __half* q_src, int64_t q_lds, int8_t* q_dst, int64_t q_ldd, float* q_scale, int64_t q_rows,
                      bool use_v2) {
+        if (use_v2 && v3 && hb == 64 && launch_quant_v3_64(q_src, q_lds, q_dst, q_ldd, q_scale, (int) K, q_rows, st)) return;
         if (use_v2 && v3 && launch_quant_v3(q_src, q_lds, q_dst, q_ldd, q_scale, (int) K, q_rows, st)) return;
         if (use_v2) {
             const dim3 g((unsigned) ((q_rows + 7) / 8));
