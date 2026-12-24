@@ -2805,9 +2805,19 @@ struct GlimmerEngine::Impl {
             case KvMode::Fp16:
             default: {
                 if (T > 16 && gqa16_std) {
-                    kernels::k_gqa_flash_prefill<<<dim3(static_cast<unsigned>((T + 3) / 4), static_cast<unsigned>(2 * cfg.n_kv)), 256, 0, w.stream>>>(
-                        w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
-                        w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                    static const bool single_exp = [] {
+                        const char* value = std::getenv("GLIMMER_RDNA2_SINGLE_EXP");
+                        return value && std::atoi(value) == 1;
+                    }();
+                    if (single_exp) {
+                        kernels::k_gqa_flash_prefill<true><<<dim3(static_cast<unsigned>((T + 3) / 4), static_cast<unsigned>(2 * cfg.n_kv)), 256, 0, w.stream>>>(
+                            w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                    } else {
+                        kernels::k_gqa_flash_prefill<false><<<dim3(static_cast<unsigned>((T + 3) / 4), static_cast<unsigned>(2 * cfg.n_kv)), 256, 0, w.stream>>>(
+                            w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                    }
                 } else if (do_split) {
                     if (use_fast_exp2) {
                         kernels::k_gqa_attention_fp16_split_s1<2, true><<<g1, 256, 0, w.stream>>>(

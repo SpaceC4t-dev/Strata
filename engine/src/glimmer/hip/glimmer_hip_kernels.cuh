@@ -830,6 +830,7 @@ __global__ void __launch_bounds__(256) k_gqa_attention_fp16_w(
 // GQA-tiled causal FlashAttention prefill for head_dim=128, n_head=32, n_kv=2 (group=16).
 // Grid: ((T + 3) / 4, 2 * n_kv), Block: 256 (8 warps).
 // Stages 32 KV tokens into shared memory once and reuses across 4 rows x 8 heads = 32 Q vectors.
+template <bool SingleExp = false>
 __global__ void __launch_bounds__(256, 1) k_gqa_flash_prefill(
     const float* __restrict__ q,
     const __half* __restrict__ cache_k, const __half* __restrict__ cache_v,
@@ -853,8 +854,8 @@ __global__ void __launch_bounds__(256, 1) k_gqa_flash_prefill(
     const int h_sub = (warp & 1) * 4;
     const bool row_ok = (row < T);
 
-    // Stage Q in SMEM (16 KiB, disjoint per-thread lanes) to free 16 live registers.
-    __shared__ float s_q[4][8][128];
+    // Each lane reuses its own query across all key tiles.
+    float query[4][4];
     float o0[4] = {0.f, 0.f, 0.f, 0.f};
     float o1[4] = {0.f, 0.f, 0.f, 0.f};
     float o2[4] = {0.f, 0.f, 0.f, 0.f};
@@ -866,10 +867,10 @@ __global__ void __launch_bounds__(256, 1) k_gqa_flash_prefill(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const float* qr = q + (static_cast<size_t>(row) * n_head + (h_base + h_sub + j)) * head_dim;
-            s_q[w_row][h_sub + j][lane]      = qr[lane];
-            s_q[w_row][h_sub + j][lane + 32] = qr[lane + 32];
-            s_q[w_row][h_sub + j][lane + 64] = qr[lane + 64];
-            s_q[w_row][h_sub + j][lane + 96] = qr[lane + 96];
+            query[j][0]      = qr[lane];
+            query[j][1] = qr[lane + 32];
+            query[j][2] = qr[lane + 64];
+            query[j][3] = qr[lane + 96];
         }
     }
 
@@ -900,10 +901,11 @@ __global__ void __launch_bounds__(256, 1) k_gqa_flash_prefill(
         __syncthreads();
 
         if (row_ok) {
+            // Intersect this key tile with the row's causal window once.
+            const int begin = max(0, my_k_beg - kt0);
+            const int end = min(kt_len, my_k_end - kt0);
 #pragma unroll 1
-            for (int lt = 0; lt < kt_len; ++lt) {
-                const int t_abs = kt0 + lt;
-                if (t_abs < my_k_beg || t_abs >= my_k_end) continue;
+            for (int lt = begin; lt < end; ++lt) {
                 const float k0 = __half2float(s_k[lt][lane]);
                 const float k1 = __half2float(s_k[lt][lane + 32]);
                 const float k2 = __half2float(s_k[lt][lane + 64]);
@@ -915,17 +917,25 @@ __global__ void __launch_bounds__(256, 1) k_gqa_flash_prefill(
 
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const float q0 = s_q[w_row][h_sub + j][lane];
-                    const float q1 = s_q[w_row][h_sub + j][lane + 32];
-                    const float q2 = s_q[w_row][h_sub + j][lane + 64];
-                    const float q3 = s_q[w_row][h_sub + j][lane + 96];
+                    const float q0 = query[j][0];
+                    const float q1 = query[j][1];
+                    const float q2 = query[j][2];
+                    const float q3 = query[j][3];
                     float dot = q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3;
 #pragma unroll
                     for (int d = 16; d > 0; d >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, d);
                     const float s = dot * scale;
                     const float m_new = fmaxf(m_max[j], s);
-                    const float alpha = expf(m_max[j] - m_new);
-                    const float p = expf(s - m_new);
+                    float alpha, p;
+                    if constexpr (SingleExp) {
+                        // One softmax factor is always exp(0). Evaluate only the other.
+                        const float decay = expf(-fabsf(m_max[j] - s));
+                        alpha = s > m_max[j] ? decay : 1.f;
+                        p = s > m_max[j] ? 1.f : decay;
+                    } else {
+                        alpha = expf(m_max[j] - m_new);
+                        p = expf(s - m_new);
+                    }
                     l_sum[j] = l_sum[j] * alpha + p;
                     m_max[j] = m_new;
                     o0[j] = o0[j] * alpha + p * v0;

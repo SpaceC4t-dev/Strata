@@ -5,6 +5,7 @@
 #include "glimmer_rdna2_gemm.cuh"
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
 #include <cstdio>
 #include <cstdlib>
 
@@ -633,7 +634,7 @@ k_deq_i8p16_q2_0(const uint8_t* __restrict__ src, int8_t* __restrict__ wq, __hal
 
 // Fast BK=64 / BK=128 sdot4 GEMM for arbitrary group scale G in {16, 32, 64, 128}.
 // Wait: for G=16/32 uses existing exact p16 layout; for G=64/128 uses pG layout (1 half scale per G elems).
-template <int BM, int BN, int TM, int TN, int NTHREADS, int BK, int K_GROUP>
+template <int BM, int BN, int TM, int TN, int NTHREADS, int BK, int K_GROUP, bool Full = false>
 __global__ void __launch_bounds__(NTHREADS)
 k_rdna2_gemm_i8_pg_sdot4(const int8_t* __restrict__ Xq,
                          const float* __restrict__ Dx,
@@ -672,16 +673,26 @@ k_rdna2_gemm_i8_pg_sdot4(const int8_t* __restrict__ Xq,
 
     for (int kb = 0; kb < n_kb; ++kb) {
         const int k0 = kb * BK_I32;
+        // A complete tile has one scale per row. Use consecutive lanes
+        // instead of one active lane per eight weight loads.
+        if constexpr (Full) {
+            static_assert(NQ == 1 && NTHREADS >= BM && NTHREADS >= BN);
+            if (tid < BM) sDx[0][tid] = __ldg(Dx + static_cast<size_t>(bm + tid) * nb_g + kb);
+            if (tid < BN) {
+                const size_t offset = static_cast<size_t>(bn + tid) * (K >> 4) + kb * (K_GROUP / 16);
+                sDb[0][tid] = __half2float(__ldg(Ws + offset));
+            }
+        }
         #pragma unroll
         for (int idx = tid; idx < BM * I4_ROW; idx += NTHREADS) {
             const int r = idx / I4_ROW;
             const int kh = idx - r * I4_ROW;
             const int gm = bm + r;
             int4 v = {0, 0, 0, 0};
-            if (gm < M) v = __ldg(reinterpret_cast<const int4*>(Xq32 + static_cast<size_t>(gm) * K_i32 + k0 + kh * 4));
+            if (Full || gm < M) v = __ldg(reinterpret_cast<const int4*>(Xq32 + static_cast<size_t>(gm) * K_i32 + k0 + kh * 4));
             sA[kh * 4 + 0][r] = v.x; sA[kh * 4 + 1][r] = v.y;
             sA[kh * 4 + 2][r] = v.z; sA[kh * 4 + 3][r] = v.w;
-            if (kh < NQ) sDx[kh][r] = (gm < M) ? __ldg(Dx + static_cast<size_t>(gm) * nb_g + kb * NQ + kh) : 0.0f;
+            if (!Full && kh < NQ) sDx[kh][r] = (gm < M) ? __ldg(Dx + static_cast<size_t>(gm) * nb_g + kb * NQ + kh) : 0.0f;
         }
         #pragma unroll
         for (int idx = tid; idx < BN * I4_ROW; idx += NTHREADS) {
@@ -689,10 +700,10 @@ k_rdna2_gemm_i8_pg_sdot4(const int8_t* __restrict__ Xq,
             const int kh = idx - r * I4_ROW;
             const int gn = bn + r;
             int4 v = {0, 0, 0, 0};
-            if (gn < N) v = __ldg(reinterpret_cast<const int4*>(Wq32 + static_cast<size_t>(gn) * K_i32 + k0 + kh * 4));
+            if (Full || gn < N) v = __ldg(reinterpret_cast<const int4*>(Wq32 + static_cast<size_t>(gn) * K_i32 + k0 + kh * 4));
             sB[kh * 4 + 0][r] = v.x; sB[kh * 4 + 1][r] = v.y;
             sB[kh * 4 + 2][r] = v.z; sB[kh * 4 + 3][r] = v.w;
-            if (kh < NQ) sDb[kh][r] = (gn < N) ? __half2float(__ldg(Ws + static_cast<size_t>(gn) * (K >> 4) + (kb * NQ + kh) * (K_GROUP / 16))) : 0.0f;
+            if (!Full && kh < NQ) sDb[kh][r] = (gn < N) ? __half2float(__ldg(Ws + static_cast<size_t>(gn) * (K >> 4) + (kb * NQ + kh) * (K_GROUP / 16))) : 0.0f;
         }
         __syncthreads();
 
@@ -742,11 +753,11 @@ k_rdna2_gemm_i8_pg_sdot4(const int8_t* __restrict__ Xq,
     #pragma unroll
     for (int i = 0; i < TM; ++i) {
         const int om = bm + ty * TM + i;
-        if (om < M) {
+        if (Full || om < M) {
             #pragma unroll
             for (int j = 0; j < TN; ++j) {
                 const int on = bn + tx * TN + j;
-                if (on < N) C[static_cast<size_t>(om) * ldc + on] = alpha * acc_f[i][j];
+                if (Full || on < N) C[static_cast<size_t>(om) * ldc + on] = alpha * acc_f[i][j];
             }
         }
     }
@@ -768,44 +779,32 @@ k_repack_i8_p16_to_pg(int8_t* __restrict__ wq, __half* __restrict__ ws,
     const int64_t g_idx = static_cast<int64_t>(blockIdx.x) * warps + wid;
     if (g_idx >= total_g) return;
 
-    const int r = static_cast<int>(g_idx / ng);
-    const int g = static_cast<int>(g_idx - static_cast<int64_t>(r) * ng);
-    const int nb16 = K >> 4;
-    const __half* ws_in = ws + static_cast<size_t>(r) * nb16 + g * P16_PER_G;
-    int8_t* q_ptr = wq + static_cast<size_t>(r) * K + g * G;
-
-    float sc[P16_PER_G];
+    // K is divisible by G. A lane owns one aligned word and one scale.
+    constexpr int EPT = G / 32;
+    using Word = std::conditional_t<G == 128, char4, char2>;
+    const size_t offset = static_cast<size_t>(g_idx) * G + lane * EPT;
+    auto* word = reinterpret_cast<Word*>(wq + offset);
+    const Word packed = *word;
+    const float scale = __half2float(ws[offset / 16]);
+    float vals[EPT];
     float amax = 0.0f;
     #pragma unroll
-    for (int p = 0; p < P16_PER_G; ++p) {
-        const float s = __half2float(ws_in[p]);
-        sc[p] = s;
-        // Max abs value inside each p16 block <= 127 * s (exact scan of q is only 2-4 loads/lane).
-        (void)s;
-    }
-    // Load exact values, find real amax across G elements, requantize cleanly!
-    constexpr int EPT = G / 32;
-    float vals[EPT];
-    #pragma unroll
     for (int e = 0; e < EPT; ++e) {
-        const int idx = lane + e * 32;
-        const float v = static_cast<float>(q_ptr[idx]) * sc[idx >> 4];
-        vals[e] = v;
-        amax = fmaxf(amax, fabsf(v));
+        vals[e] = static_cast<float>(reinterpret_cast<const int8_t*>(&packed)[e]) * scale;
+        amax = fmaxf(amax, fabsf(vals[e]));
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
     const float d = amax * (1.0f / 127.0f);
     const float id = (d > 0.0f) ? (127.0f / amax) : 0.0f;
+    Word result;
     #pragma unroll
     for (int e = 0; e < EPT; ++e) {
-        int q = __float2int_rn(vals[e] * id);
-        q = max(-127, min(127, q));
-        q_ptr[lane + e * 32] = static_cast<int8_t>(q);
+        const int q = __float2int_rn(vals[e] * id);
+        reinterpret_cast<int8_t*>(&result)[e] = static_cast<int8_t>(max(-127, min(127, q)));
     }
-    if (lane == 0) {
-        ws[static_cast<size_t>(r) * nb16 + g * P16_PER_G] = __float2half_rn(d);
-    }
+    *word = result;
+    if (lane == 0) ws[g_idx * P16_PER_G] = __float2half_rn(d);
 }
 
 template <int G>
@@ -861,7 +860,7 @@ inline int prefill_group_mode() noexcept {
 //   C: float  y[M, ldc]
 //   K_GROUP = 32 (exact for RP_Q4_*, IQ4_XS, Q8_0, Q2_0) or 16 (exact for RP_Q3, RP_Q2, Q3_K, Q2_K, Q4_K)
 // ============================================================================
-template <int BM, int BN, int TM, int TN, int K_GROUP>
+template <int BM, int BN, int TM, int TN, int K_GROUP, bool Full = false>
 __global__ void __launch_bounds__(256)
 k_rdna2_gemm_i8_bk64_sdot4(const int8_t* __restrict__ Xq,
                            const float* __restrict__ Dx,
@@ -912,7 +911,7 @@ k_rdna2_gemm_i8_bk64_sdot4(const int8_t* __restrict__ Xq,
             const int kh = idx & 3;
             const int gm = bm + r;
             int4 v = {0, 0, 0, 0};
-            if (gm < M) {
+            if (Full || gm < M) {
                 v = __ldg(reinterpret_cast<const int4*>(Xq32 + static_cast<size_t>(gm) * K_i32 + k0_i32 + kh * 4));
             }
             sA[kh * 4 + 0][r] = v.x;
@@ -920,7 +919,7 @@ k_rdna2_gemm_i8_bk64_sdot4(const int8_t* __restrict__ Xq,
             sA[kh * 4 + 2][r] = v.z;
             sA[kh * 4 + 3][r] = v.w;
             if ((kh & 1) == 0) {
-                sDx[kh >> 1][r] = (gm < M) ? __ldg(Dx + static_cast<size_t>(gm) * nb32 + k64 * 2 + (kh >> 1)) : 0.0f;
+                sDx[kh >> 1][r] = (Full || gm < M) ? __ldg(Dx + static_cast<size_t>(gm) * nb32 + k64 * 2 + (kh >> 1)) : 0.0f;
             }
         }
 
@@ -930,7 +929,7 @@ k_rdna2_gemm_i8_bk64_sdot4(const int8_t* __restrict__ Xq,
             const int kh = idx & 3;
             const int gn = bn + r;
             int4 v = {0, 0, 0, 0};
-            if (gn < N) {
+            if (Full || gn < N) {
                 v = __ldg(reinterpret_cast<const int4*>(Wq32 + static_cast<size_t>(gn) * K_i32 + k0_i32 + kh * 4));
             }
             sB[kh * 4 + 0][r] = v.x;
@@ -938,7 +937,7 @@ k_rdna2_gemm_i8_bk64_sdot4(const int8_t* __restrict__ Xq,
             sB[kh * 4 + 2][r] = v.z;
             sB[kh * 4 + 3][r] = v.w;
             if (kh == 0) {
-                if (gn < N) {
+                if (Full || gn < N) {
                     const __half2 h0 = __ldg(reinterpret_cast<const __half2*>(Ws + static_cast<size_t>(gn) * nb16 + k64 * 4 + 0));
                     const __half2 h1 = __ldg(reinterpret_cast<const __half2*>(Ws + static_cast<size_t>(gn) * nb16 + k64 * 4 + 2));
                     sDb[0][r] = __low2float(h0);
@@ -953,7 +952,7 @@ k_rdna2_gemm_i8_bk64_sdot4(const int8_t* __restrict__ Xq,
         __syncthreads();
 
         if constexpr (K_GROUP == 32) {
-            #pragma unroll 1
+            #pragma clang loop unroll_count(Full ? 64 / K_GROUP : 1)
             for (int q = 0; q < 2; ++q) {
                 int acc_i[TM][TN];
                 #pragma unroll
@@ -997,7 +996,7 @@ k_rdna2_gemm_i8_bk64_sdot4(const int8_t* __restrict__ Xq,
                 }
             }
         } else {
-            #pragma unroll 1
+            #pragma clang loop unroll_count(Full ? 64 / K_GROUP : 1)
             for (int q = 0; q < 4; ++q) {
                 int acc_i[TM][TN];
                 #pragma unroll
@@ -1047,11 +1046,11 @@ k_rdna2_gemm_i8_bk64_sdot4(const int8_t* __restrict__ Xq,
     #pragma unroll
     for (int i = 0; i < TM; ++i) {
         const int om = bm + ty * TM + i;
-        if (om < M) {
+        if (Full || om < M) {
             #pragma unroll
             for (int j = 0; j < TN; ++j) {
                 const int on = bn + tx * TN + j;
-                if (on < N) {
+                if (Full || on < N) {
                     C[static_cast<size_t>(om) * ldc + on] = alpha * acc_f[i][j];
                 }
             }
@@ -1201,17 +1200,32 @@ bool gemm_i8p16_sdot4(const uint8_t* x_soa_buf, const uint8_t* w_panel_buf,
     const auto* wq = reinterpret_cast<const int8_t*>(w_panel_buf);
     const auto* ws = reinterpret_cast<const __half*>(w_panel_buf + wq_bytes);
 
+    static const bool full_tiles = [] {
+        const char* value = std::getenv("GLIMMER_RDNA2_FULL_TILES");
+        return value && std::atoi(value) == 1;
+    }();
     const int gmode = prefill_group_mode();
-    if (gmode == 64 && M >= 256 && (K & 63) == 0) {
+    if (gmode == 64 && (K & 63) == 0) {
         const dim3 grid(static_cast<unsigned>((N_tile + 63) / 64), static_cast<unsigned>((M + 127) / 128));
         k_rdna2_gemm_i8_pg_sdot4<128, 64, 8, 4, 256, 64, 64><<<grid, 256, 0, stream>>>(xq, dx, wq, ws, C, M, N_tile, K, ldc, alpha);
-    } else if (gmode == 128 && M >= 256 && (K & 127) == 0) {
+    } else if (gmode == 128 && (K & 127) == 0) {
         const dim3 grid(static_cast<unsigned>((N_tile + 127) / 128), static_cast<unsigned>((M + 127) / 128));
-        k_rdna2_gemm_i8_pg_sdot4<128, 128, 8, 4, 512, 128, 128><<<grid, 512, 0, stream>>>(xq, dx, wq, ws, C, M, N_tile, K, ldc, alpha);
+        if (full_tiles && M % 128 == 0 && N_tile % 128 == 0) {
+            k_rdna2_gemm_i8_pg_sdot4<128, 128, 8, 4, 512, 128, 128, true><<<grid, 512, 0, stream>>>(xq, dx, wq, ws, C, M, N_tile, K, ldc, alpha);
+        } else {
+            k_rdna2_gemm_i8_pg_sdot4<128, 128, 8, 4, 512, 128, 128><<<grid, 512, 0, stream>>>(xq, dx, wq, ws, C, M, N_tile, K, ldc, alpha);
+        }
     } else if (M >= 256) {
         const dim3 grid(static_cast<unsigned>((N_tile + 63) / 64), static_cast<unsigned>((M + 127) / 128));
-        if (is_p32) k_rdna2_gemm_i8_bk64_sdot4<128, 64, 8, 4, 32><<<grid, 256, 0, stream>>>(xq, dx, wq, ws, C, M, N_tile, K, ldc, alpha);
-        else        k_rdna2_gemm_i8_bk64_sdot4<128, 64, 8, 4, 16><<<grid, 256, 0, stream>>>(xq, dx, wq, ws, C, M, N_tile, K, ldc, alpha);
+        // A complete tile needs no load or store guards. Keep the checked
+        // path for the last prompt chunk and non-aligned weight panels.
+        if (full_tiles && (M % 128) == 0 && (N_tile % 64) == 0) {
+            if (is_p32) k_rdna2_gemm_i8_bk64_sdot4<128, 64, 8, 4, 32, true><<<grid, 256, 0, stream>>>(xq, dx, wq, ws, C, M, N_tile, K, ldc, alpha);
+            else        k_rdna2_gemm_i8_bk64_sdot4<128, 64, 8, 4, 16, true><<<grid, 256, 0, stream>>>(xq, dx, wq, ws, C, M, N_tile, K, ldc, alpha);
+        } else {
+            if (is_p32) k_rdna2_gemm_i8_bk64_sdot4<128, 64, 8, 4, 32><<<grid, 256, 0, stream>>>(xq, dx, wq, ws, C, M, N_tile, K, ldc, alpha);
+            else        k_rdna2_gemm_i8_bk64_sdot4<128, 64, 8, 4, 16><<<grid, 256, 0, stream>>>(xq, dx, wq, ws, C, M, N_tile, K, ldc, alpha);
+        }
     } else {
         const dim3 grid(static_cast<unsigned>((N_tile + 63) / 64), static_cast<unsigned>((M + 63) / 64));
         if (is_p32) k_rdna2_gemm_i8_bk64_sdot4<64, 64, 4, 4, 32><<<grid, 256, 0, stream>>>(xq, dx, wq, ws, C, M, N_tile, K, ldc, alpha);
