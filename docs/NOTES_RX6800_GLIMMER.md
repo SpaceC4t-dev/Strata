@@ -180,10 +180,23 @@ range once per attention tile and loads scales with consecutive lanes.
 All 32 generated IDs matched within each prompt length. These runs
 compare two fast builds. They do not establish parity with original scales.
 
+### Fused G128 weight preparation
+
+The [follow-up build](https://github.com/SpaceC4t-dev/Strata/blob/50588ca/docs/GLIMMER_RX6800_PREFILL.md)
+adds `GLIMMER_RDNA2_FUSE_RP128=1` to the fast profile. Repacked weight
+types 50 through 53 now skip the intermediate panel. Other types and G64
+still use a separate pass.
+
+In the [follow-up runs](benchmarks/rx6800-glimmer-fused.txt), the same
+2,048-token prompt averaged 4.52335 seconds before and 4.46855 seconds
+after fusion (453 to 458 tok/s, two runs per build). With profiling on,
+one 512-token run per build took 1.2854 and 1.2291 seconds respectively.
+The 32 greedy IDs matched for each prompt length. The standalone GPU
+test also matched all four formats against the two-pass kernel.
+
 ## 7. Not Tested / Limitations
 
 - **Full 128K-filled KV cache** was not benchmarked; 128K runs measured configuration/allocation and prompts up to `2,048` tokens.
 - **Other backends and GPUs** (CUDA, RDNA3, RDNA4, SYCL, Metal, multi-GPU) were not built or tested.
 - **Perplexity evaluation** for opt-in `GLIMMER_RDNA2_PREFILL_G=64|128` was not run.
 - **`k_gqa_flash_prefill_q8`** (still 4 rows × 8 heads FP32) was not optimized.
-- **Fusing `G=64|128` into `deq`** (eliminating the separate repack kernel) was not implemented.
