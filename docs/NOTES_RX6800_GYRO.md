@@ -227,8 +227,67 @@ Compared to the final tuned `Gyro-M` run (`43.4 tok/s` warm `p1_fib`, `14.6` `p2
 
 ---
 
-## 9. Verification Status
+## 9. Gyro-S v3 Prefill Optimization (`2026-12-24`)
 
+Measured on the same RX 6800 16 GB (`gfx1030`) + Ryzen 7 3700X + `31.2 GiB` RAM host using `build-fn/strata` (`d24fa5830`) and **Gyro-S v3** (`Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf`, `agentionai/Qwen3.8-Flash-Next-Gyro-GGUF` commit `ca1b9e0c9a15`, `58,487,015,808` bytes, SHA-256 `68e4837df37cfa9daf095c812da34c85b1688c607c0fac78db2d77c5c0d296fc`). Rebuilt pack at `/mnt/nvme/gguf/packs/gyro-gyro-s-v3` with `iq_pack.py --compat-bf16` (`1.43 GiB` arena; `dense.bin` was byte-identical to the previous `gyro-gyro-s` pack). All runs used the clean config `~/.local/state/strata/launch/gyro-s-v3-128k.json` (DFlash2 `--spec 6 --draft-conf 0.55`, no control vector) on `http://127.0.0.1:8080/v1/chat/completions` (`temperature=0`).
+
+### Key Finding: `--kv k8v4` Bypassed `qsa_pattn_batch` on `gfx1030`
+
+Profiling the `18,024`-token prompt with `STRATA_PREFILL_TIMING=1` (`15,872 ms` GPU timeline, `1,085.3 tok/s` end-to-end) showed `qsa attn` taking **`2,922 ms` (18.4%)**. In [qsa_pattn.cu](../engine/src/kernels/cuda/qsa_pattn.cu), `qsa_pattn_batch` (`STRATA_PATTN_SM60=1`, the fast wave32 HIP prompt-attention path) rejects `pools.v_q4 != nullptr`, while `qsa_prompt_attn_batch` is CUDA-only (`STRATA_PA_SM80=0`). With `--kv k8v4`, every QSA layer allocated `+889 MiB` of `pattn` scratch and then fell back to `qsa_decode_attn_batch`.
+
+Switching to **`--kv int8`** enabled `qsa_pattn_batch` and cut `qsa attn` by **-53%** on 18K (`2,927 -> 1,379 ms`) and **-61%** on 3K (`391 -> 154 ms`), while also cutting `qsa proj` by **-15%** (`853 -> 727 ms`). Raising `--prefill` to **`20480`** processed the entire 18K prompt in one chunk (`wait copy`: `896 -> 121 ms`, `gemm gate/up`: `5,242 -> 3,813 ms`), and **`STRATA_GDN_PP=2`** (`gdn_rec_quad2c_kernel`, bit-identical) cut `gdn recurrence` by **-21.6%** on 18K (`1,072 -> 840 ms`) and **-21.8%** on 3K (`165 -> 129 ms`).
+
+### Measured A/B Sweep (`gfx1030`, `Gyro-S v3`, `bench_gyro_v3.py`)
+
+| Arm | Change | Slots | `p3_2k6` (`3,052` tok) PP / `qsa attn` | `p4_16k` (`18,029` tok) GPU ms / PP / TG | `p4_16k` `gemm` / `qsa attn` / `gdn rec` | Notes |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| **`base`** | `--prefill 8192 --kv k8v4 --vram-reserve-mib 850`, `GDN_PP=1` | `9,513` | `812.7 t/s` / `355 ms` | `15,872 ms` / `1,058.8 t/s` / `40.1` | `5,242` / `2,922` / `1,093` | `969 MiB` free, `0` KFD pauses |
+| `pcie090` | `base` + `--pcie-frac 0.90` | `9,513` | `846.9 t/s` / — | — / `1,065.9 t/s` / `38.0` | — | More cold faults; rejected |
+| **`res600`** | `base` + `--vram-reserve-mib 600` | `9,763` | `839.6 t/s` / — | — / `1,096.8 t/s` / `45.4` | — | `719 MiB` free, `p1_warm` `46.8 -> 48.8 t/s` |
+| `pf12k` | `base` + `--prefill 12288` | `9,513` | `844.3 t/s` / — | — / `1,174.1 t/s` / `41.3` | — | 18K in 2 chunks |
+| `qsa_b64` | `base` + `STRATA_QSA_ATTN_BATCH64=1` + `STRATA_GDN_REC_WARP=1` | `9,513` | `865.5 t/s` / — | — / `1,059.1 t/s` / `39.3` | — | `GDN_REC_WARP` is Volta-only; `BATCH64` regressed `pf20k_pad` (`1,247.7 t/s`) |
+| `pf12k_k8v4` | `--prefill 12288 --kv k8v4 --vram-reserve-mib 600` | `9,763` | `575.3 t/s` / `391 ms` | `14,566 ms` / `1,174.7 t/s` / `47.6` | `4,501` / `2,927` / `1,106` | `pattn` skipped on `v_q4` |
+| `pf12k_int8_nopattn` | `--prefill 12288 --kv int8 --vram-reserve-mib 600`, `PATTN_SM60=0` | `9,707` | `466.4 t/s` / `337 ms` | `14,430 ms` / `1,175.0 t/s` / `45.8` | `4,610` / `2,846` / `1,108` | Control without `qsa_pattn` |
+| **`pf12k_int8`** | `--prefill 12288 --kv int8 --vram-reserve-mib 600`, `PATTN_SM60=1` | `9,707` | `794.4 t/s` / **`154 ms`** | `12,840 ms` / **`1,313.3 t/s`** / `48.8` | `4,433` / **`1,379`** / `1,108` | `0` KFD pauses |
+| `pf16k_int8` | `--prefill 16384 --kv int8 --vram-reserve-mib 600` | `9,855` | `831.7 t/s` / `168 ms` | `12,940 ms` / `1,313.8 t/s` / `46.4` | `4,522` / `1,380` / `1,111` | Still 2 chunks at 18K |
+| `pf12k_int8_i8n8` | `pf12k_int8` + `STRATA_I8_N8=1` | `9,707` | `445.4 t/s` / `256 ms` | `13,071 ms` / `1,299.5 t/s` / `43.7` | `4,643` / `1,382` / `1,109` | Slightly slower; rejected |
+| **`pf20k_int8`** | `--prefill 20480 --kv int8 --vram-reserve-mib 600` | `9,905` | `848.8 t/s` / `154 ms` | `11,699 ms` / **`1,375.4 t/s`** / `45.7` | **`3,830`** / `1,381` / `1,072` | 18K in 1 chunk; `wait copy` `160 ms` |
+| `pf20k_pad` | `pf20k_int8` + `STRATA_PF_PAD=1` | `9,905` | `833.0 t/s` / `166 ms` | `11,718 ms` / `1,372.9 t/s` / `45.4` | `3,825` / `1,423` / `1,073` | Flat; rejected |
+| `pf20k_pad_gemm` | `pf20k_pad` + `STRATA_PF_GEMM=1` | `9,905` | `801.0 t/s` / `153 ms` | `11,754 ms` / `1,363.2 t/s` / `48.6` | `3,870` / `1,385` / `1,074` | Slightly slower; rejected |
+| `pf20k_pad_res500` | `pf20k_pad` + `--vram-reserve-mib 500` | `10,005` | `445.0 t/s` / `151 ms` | `13,692 ms` / `1,173.6 t/s` / `49.2` | `4,768` / `1,381` / `1,092` | `dequant` spiked to `939 ms`; rejected |
+| `pf32k_pad` | `--prefill 32768 --kv int8 --vram-reserve-mib 600` + `STRATA_PF_PAD=1` | `9,905` | `680.1 t/s` / `152 ms` | `12,998 ms` / `1,304.2 t/s` / `43.3` | `4,492` / `1,383` / `1,109` | Clamped below 18K single chunk; rejected |
+| `fuse_cw` | `pf12k_int8` + `STRATA_PF_FUSE_COMBINE_WRITE=1` | `9,707` | `400.0 t/s` / `151 ms` | `13,010 ms` / `1,300.5 t/s` / `45.5` | `4,547` / `1,422` / `1,111` | Slower; rejected |
+| `gdn_head0` | `pf12k_int8` + `STRATA_GDN_HEAD=0` | `9,707` | — | `13,412 ms` / `1,272.8 t/s` / — | `4,569` / `1,382` / `1,584` | `gdn rec` `+43%` slower; rejected |
+| `gdn_pipe0` | `pf12k_int8` + `STRATA_GDN_HEAD=0` + `STRATA_GDN_PIPELINE=0` | `9,707` | `780.9 t/s` / `226 ms` | `13,355 ms` / `1,272.8 t/s` / `44.9` | `4,518` / `1,382` / `1,679` | `gdn rec` `+52%` slower; rejected |
+| `i8_tm4` | `pf12k_int8` + `STRATA_I8_TM=4` | `9,707` | `483.9 t/s` / `172 ms` | `14,386 ms` / `1,186.6 t/s` / `45.1` | `5,931` / `1,378` / `1,110` | `gemm` `+34%` slower; rejected |
+| **`pf20k_pp2_r600`** | **`pf20k_int8` + `STRATA_GDN_PP=2`** | **`9,905`** | `784.0 t/s` / `154 ms` | **`11,501 ms` / `1,377.3 t/s` / `39.6`** | **`3,813`** / `1,381` / **`840`** | `KRYPTON-4729`, `0` KFD pauses (`r850`: `1,277.9 t/s`, `885 ms` `gdn rec`) |
+
+### Exploratory Kernel Patches Tested and Reverted
+
+- **`tq_states4` coalesced `u32`+`u16` loads for `TQK6`/`TQK7` (`iq_kernels.cu`):** bit-identical in `tq_pascal_bench` (`0 failures`, matching `SUM` checksums), but `BENCH grouped TQK6/TQK7` went `105.5 -> 107.1 us` (`m=1`) and `217.9 -> 220.6 us` (`m=8`), and `BENCH mmvq TQK7` went `30.8 -> 31.2 us` (`nc4`: `41.4 -> 43.2 us`). Reverted.
+- **`STRATA_PATTN_MAX_BATCH` / `STRATA_PATTN_CPB` (`qsa_pattn.cu`):** capping `blocks` batch size (`512`, `384`, `256`, `128`) or setting `cpb=8` regressed 18K `qsa attn` (`1,366 ms` default vs `1,431` / `1,428` / `1,510` / `1,611` / `1,481 ms`) because extra launch/tail overhead outweighed Infinity Cache reuse. Reverted.
+
+### Clean Final Verification (`gyro-s-v3-128k.json`, no timing env)
+
+Kept `--prefill 20480 --kv int8 --vram-reserve-mib 600` and `STRATA_GDN_PP=2` (`9,905` expert slots, `9.68 GiB` VRAM, `+392` slots over baseline):
+
+| Case | Tokens (PP / TG) | PP speed | TG speed | Draft accept | Notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `p1_fib` (cold) | `92 / 256` | `78.9 t/s` | `31.8 t/s` | `138/207` | Cold page cache |
+| `p2_tool` | `323 / 31` | `119.7 t/s` | `5.4 t/s` | `21/29` | Cold stall, output `391` |
+| `p3_2k6` | `3,052 / 125` | **`873.9 t/s`** | `38.5 t/s` | `83/115` | `75.3%` hit, `0 ms` KFD pause |
+| **`p4_16k`** | `18,029 / 78` | **`1,392.3 t/s`** (`+31.5%` vs `1,058.8`) | **`45.3 t/s`** | `51/72` | Exact **`KRYPTON-4729`**, `150 ms` KFD pause |
+| `p1_warm` | `92 / 256` | `85.7 t/s` | `41.4 t/s` | `140/207` | `88.4%` hit, `1,164 ms` KFD pause (`~51 t/s` net) |
+| **`n32k`** | `35,969 / 46` | **`1,436.4 t/s`** (`25.04 s`) | **`42.6 t/s`** | `28/45` | Exact **`NEBULA-9184`**, `329 ms` KFD pause |
+
+**Observed limit:** with `--kv int8` on 16 GB VRAM, `strata serve` auto-clamped `--kv-resident` from `20480` down to **`4096`**, producing KV-streaming overflow warnings (`93.4%` VRAM hit at 18K, `89.8%` at 36K) and `150–1,164 ms` KFD memory-move pauses during the clean verification run. Both needle checks passed.
+
+---
+
+## 10. Verification Status
+
+- **2026-12-24 (`Gyro-S v3`):** `tq_pascal_bench --bench` passed (`0 failures`); `bench_gyro_v3.py` + `n32k` needle check passed (`391`, `KRYPTON-4729`, `NEBULA-9184`). Exploratory `iq_kernels.cu` and `qsa_pattn.cu` edits were reverted and `build-fn/strata` was rebuilt cleanly.
+- **2026-12-18 (`Gyro-S` / `Gyro-M`):**
 - **`tq_pascal_bench` (`STRATA_TQ_SUB8=0` & `STRATA_TQ_SUB8=1`, `gfx1030`):** passed (`0 failures`, identical `SUM` checksums across `TQ2_T`, `TQK6`, `TQK7`, and `TQP5-7`; `--bench` on `16` groups of `TQK6`/`TQK7` improved `130.5 -> 104.4 us` at `m=1` and `321.1 -> 215.1 us` at `m=8`).
 - **`native_grouped_parity` (`STRATA_TQ_SUB8=1 ./build-fn/native_grouped_parity`, `gfx1030`):** passed (`0 failures`, bitwise equal across IQ/Q2/Q3/Q4/Q5/Q6/Q8 grouped shapes).
 - **`native_dense_types_parity` (`STRATA_RDNA_Q80_DPP=1 ./build-fn/native_dense_types_parity`, `gfx1030`):** passed (`0 failures`, `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`IQ4_*`/`Q2_0`/`Q3_K`/`Q5_0` `4-col == 1-col bitwise: yes`).
@@ -242,11 +301,16 @@ Compared to the final tuned `Gyro-M` run (`43.4 tok/s` warm `p1_fib`, `14.6` `p2
 
 ---
 
-## 10. What's Next
+## 11. What's Next
 
-1. **End-to-end oracle validation on `gfx1030`:**
+1. **Remaining Gyro-S v3 prefill targets (`11,501 ms` GPU + `~1,589 ms` untimed gap at 18K):**
+   - Profile the `~1,589 ms` gap between `prompt_ms` (`13,090 ms`) and timed GPU prefill (`11,501 ms`).
+   - Audit `dense_i8.cu` (`gdn proj` `1,332 ms`, `qsa proj` `729 ms`, `hc` `1,586 ms`, `gdn out` `448 ms`) and `i8b_kernel` (`TQK6`/`TQK7` codebook lookups, `3,813 ms`) on `gfx1030`.
+   - Evaluate fused online-softmax `qsa_pattn` (avoiding the intermediate `blocks` DRAM round-trip) and a HIP chunked/parallel GDN recurrence scan (`STRATA_GDN_CHUNKED` / `STRATA_GDN_TC` are currently CUDA-only).
+   - Check `--kv-resident 20480` directly against `build-fn/strata` vs `strata serve`'s auto-clamp to `4096` with `--kv int8`.
+2. **End-to-end oracle validation on `gfx1030`:**
    - Configure a build with `STRATA_ORACLE_GGML_DIR` (agention llama.cpp fork) to run `tq_cpu_parity` and `native_expert_parity --load-check` on `Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf`.
-2. **A/B MTP vs DFlash2 (`~1.0–1.1 GiB` VRAM):**
-   - With `Gyro-S` already reaching `86–91%` VRAM hit rate at `9,513` slots, `~1,000` extra expert slots from an MTP pack (if prepared for `flash_next`) would put `>42%` of all experts in VRAM, trading against DFlash2's `62–95%` window acceptance rate.
-3. **Remaining micro-optimizations (`gfx1030`):**
-   - Test `STRATA_I8_GG=1` with `tm=4` (`32.7 KB` LDS -> 2 WGs/CU) for prefill and `STRATA_IQ_W32_DPP` / `hip_lds_barrier()` removal on `gfx1030` decode; evaluate coalesced 32-bit loads without dynamic-lane `__shfl_sync` for `TQK6`/`TQK7`.
+3. **A/B MTP vs DFlash2 (`~1.0–1.1 GiB` VRAM):**
+   - Without DFlash2, `--kv k8v4 --vram-reserve-mib 850` held `10,325` experts (`+812` slots vs `9,513` with DFlash2); compare against a Flash-Next MTP pack (`~6 GB` download).
+4. **Remaining decode micro-optimizations (`gfx1030`):**
+   - Note: `I8Smem<145/146, 4, true>` is `49,152 B` (still 1 WG/CU on `gfx1030`, not `32.7 KB`), and `STRATA_IQ_W32_DPP` is already `1` on `gfx1030`. Remaining decode angles are LDS codebook bank-conflict reduction (`TQK6`/`TQK7` `159 GB/s`) and `hip_lds_barrier()` on `gfx1030`.
