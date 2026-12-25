@@ -49,7 +49,10 @@ Swept with `--ctx 131072`, `NCX_KV_TYPE=bf16` (`1.25 GiB` VRAM at 128K because o
 
 Live `--serve` verification (`SDOT4=0`, BF16 KV, `128K` ctx):
 - Load `28.3s`, `15.29 GiB` VRAM, `28.0 GiB` RSS, `ssd=0`
-- Needle-in-a-haystack: 16K (`17,272 tok`) PASS (`13.49s`), 32K (`34,520 tok`) PASS (`25.38s`, `54.3 t/s`), 64K (`68,961 tok`) PASS (`50.71s`, `53.6 t/s`)
+- Needle-in-a-haystack (`64c32d2e9`, `SDOT4=0`, `BF16` KV, `NCX_ADMIT_MARGIN=8.0`, `Swap: 0B`):
+  - Earlier baseline: 16K (`17,272 tok`) PASS (`13.49s`), 32K (`34,520 tok`) PASS (`25.38s`, `54.3 t/s`), 64K (`68,961 tok`) PASS (`50.71s`, `53.6 t/s`)
+  - 102K (`101,988 tok`, 50% depth, cold `cache_n=0`): **PASS** (`1,342.0 t/s` prefill, `76.0s`, `38.1 t/s` decode at cold `31.2%` hit, `570 ms` restore)
+  - 128K (`127,468 tok`, 50% depth, `cache_n=49,152`): **PASS** (`1,250.1 t/s` over `78,316` new tok, `62.6s`, `41.9 t/s` decode, `353 ms` restore, `28 GiB` RSS / `2.8 GiB` avail, `15.29 / 15.98 GiB` VRAM)
 - Real production traffic (`nano-server.log`, 114 prefills, 968,321 tokens): weighted `1,014 t/s` before `LM_MAX=49152` (`34.8%` of total time was `>32K` prompts uploading `46.37 GiB` = 2x PCIe passes)
 
 ---
@@ -130,7 +133,6 @@ Remaining lossless targets:
 1. Check non-temporal copy (`_mm256_stream_si256`) for `PPReadPool` `HOME_PAGEABLE -> h_stage` restore (`~570 ms` true restore for `3.63 GiB`, ~`+3–6 t/s` on 48K) and eliminate redundant `quantize_q8k_avx2` calls inside `ncx_cpu_expert.cpp` (`~19 us/expert` 1T, ~`+0.3–0.5 t/s` decode)
 2. Profile & optimize `k_dec_iq_f16_r2` + `bf16->f16` casts inside GDP `w_in` (`~648 ms` non-GEMM gap at `16K`, ~`+20–32 t/s` prefill) and fused `gdp_dec(24)+bet(72)` (`87.7 ms` at `16K`, ~`+8–12 t/s` prefill)
 3. Tune `moe_router` (`1.14 ms`), `ffn_dense` (`0.84 ms`), `dsa_idx` (`0.77 ms`) `M=1` decode kernels (~`+0.5–1.5 t/s` decode if not hidden behind `cpool->wait()`)
-4. Verify a `128K`-token needle-in-a-haystack test
 
 ---
 
