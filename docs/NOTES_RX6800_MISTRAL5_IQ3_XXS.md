@@ -45,7 +45,7 @@ Swept with `--ctx 131072`, `NCX_KV_TYPE=bf16` (`1.25 GiB` VRAM at 128K because o
 | Env: `LM_MAX=49152, FRAC=0.38` | Single-pass super-chunk up to 48K (halves PCIe upload `46.4 -> 23.8 GiB`) | `947.0` | `1,399.6` | `1,453.8` | `1,449.5` (`23.8 GiB` PCIe) | `52.97 t/s` |
 | `5ebabf4ba` | `k_mqa_prefill_whole_row_r2` `tile=16` (`s_pos[16]`, 2 barriers) + `dsa_idx` `split-N=2` in `nc_bf16_linear` | `933.5` | **`1,404.5`** | **`1,458.4`** | **`1,454.0`** | **`53.35 t/s`** (`hit=0.728`, `ssd=0`) |
 | `28e70794e` | Opt-in native `.gguf` MTP sidecar loader (`--dmtp5 *.gguf`, skips duplicated `1.62 GiB` head/embed) | — | — | — | — | Plain unchanged; opt-in only |
-| `HEAD` | Unrolled 4-acc dense `M=1` AVX2 `IQ*` CPU decode (`ncx_cpu_expert_iq_avx2.cpp`, bit-exact `maxd=0.0e+00`) + `NCX_ADMIT_MARGIN=8.0` | `930.0` | `1,402.5` | `1,458.1` | **`1,455.0`** | **`54.99 t/s`** (48K->128g, `7.33 GiB` churn) / **`55.17–55.42 t/s`** (512p->256g) |
+| `64c32d2e9` | Unrolled 4-acc dense `M=1` AVX2 `IQ*` CPU decode (`ncx_cpu_expert_iq_avx2.cpp`, bit-exact `maxd=0.0e+00`) + `NCX_ADMIT_MARGIN=8.0` | `930.0` | `1,402.5` | `1,458.1` | **`1,455.0`** | **`54.99 t/s`** (48K->128g, `7.33 GiB` churn) / **`55.17–55.42 t/s`** (512p->256g) |
 
 Live `--serve` verification (`SDOT4=0`, BF16 KV, `128K` ctx):
 - Load `28.3s`, `15.29 GiB` VRAM, `28.0 GiB` RSS, `ssd=0`
@@ -127,7 +127,38 @@ Decode profile (`512p -> 256g`, `NCX_PROF=1` before patch, `48.75 t/s` profiled;
 - `[ht]` host clock per MoE layer (`512p -> 256g`): baseline `wait+classify 364 us, phase2 189 us` (`53.93 t/s`) -> AVX2 4-acc `wait+classify 371 us, phase2 174 us` (`54.45 t/s`) -> `+NCX_ADMIT_MARGIN=8.0` `wait+classify 342 us, phase2 200 us` (`55.42 t/s`, churn `17.46 -> 13.81 GiB`)
 
 Remaining lossless targets:
-1. Check non-temporal copy (`_mm256_stream_si256`) for `PPReadPool` `HOME_PAGEABLE -> h_stage` restore (`~570 ms` true restore for `3.63 GiB`) and eliminate redundant `quantize_q8k_avx2` calls inside `ncx_cpu_expert.cpp` (`~19 us/expert` 1T)
-2. Profile & optimize `k_dec_iq_f16_r2` inside GDP `w_in` (`~648 ms` non-GEMM gap at `16K`)
-3. Tune `moe_router` (`1.14 ms`), `ffn_dense` (`0.84 ms`), `dsa_idx` (`0.77 ms`) `M=1` decode kernels
+1. Check non-temporal copy (`_mm256_stream_si256`) for `PPReadPool` `HOME_PAGEABLE -> h_stage` restore (`~570 ms` true restore for `3.63 GiB`, ~`+3–6 t/s` on 48K) and eliminate redundant `quantize_q8k_avx2` calls inside `ncx_cpu_expert.cpp` (`~19 us/expert` 1T, ~`+0.3–0.5 t/s` decode)
+2. Profile & optimize `k_dec_iq_f16_r2` + `bf16->f16` casts inside GDP `w_in` (`~648 ms` non-GEMM gap at `16K`, ~`+20–32 t/s` prefill) and fused `gdp_dec(24)+bet(72)` (`87.7 ms` at `16K`, ~`+8–12 t/s` prefill)
+3. Tune `moe_router` (`1.14 ms`), `ffn_dense` (`0.84 ms`), `dsa_idx` (`0.77 ms`) `M=1` decode kernels (~`+0.5–1.5 t/s` decode if not hidden behind `cpool->wait()`)
 4. Verify a `128K`-token needle-in-a-haystack test
+
+---
+
+## `fdot2` / FP16 coverage and hardware ceilings (RX 6800 + R7 3700X)
+
+All major prefill compute paths are already on `fdot2` / FP16 (`~26–29 TFLOPS`, 81–90% of `~32.3 TFLOPS` peak):
+- MoE routed experts (28/28 layers): `NCX_R2_MOE_F16=1` (`hipblasGemmEx` `HIP_R_16F` + FP32 acc)
+- Trunk GEMMs (`w_in`/`wo`, `dsa_wo`, `dffn`, shared experts, `router`/`down`/`up`): `NCX_R2_F16_GEMM=1` (`hipblasGemmEx` `HIP_R_16F` + FP32 acc)
+- GDP chunkwise WY scan: `NCX_GDP_WY_R2=2` (`C=16`, `fdot2`, vec)
+- DSA indexer scores: `NCX_R2_DSA=1` (`32Q x 64K` tiled `__builtin_amdgcn_fdot2`)
+- DSA whole-row MQA: `k_mqa_prefill_whole_row_r2` (`tile=16`, `__builtin_amdgcn_fdot2`)
+- Decode (`M=1`) intentionally uses DP4A / bandwidth-bound GEMVs (decode is memory/CPU-expert bound, not FLOP bound).
+
+| Tier | Prefill (`pp`, 16K–48K) | Decode (`tg`) |
+|---|---:|---:|
+| Current deployed (`64c32d2e9`, lossless) | `1,403–1,458 t/s` | `55.0–55.4 t/s` |
+| Realistic remaining lossless ceiling | `~1,490–1,515 t/s` | `~57–59 t/s` |
+| Hard hardware ceiling (lossless, theoretical) | `~2,410 t/s` (`fdot2` FLOP roof) | `~62–69 t/s` (`36 GB/s` DDR4 + 16 GiB miss rate) |
+
+*(Opt-in lossy contrast only: `SDOT4=all` reached `1,530 t/s` at 16K, ~`1,580–1,600` est. at 32K–48K; degrades code NLL `+0.0611`, kept off by default.)*
+
+---
+
+## Published reference: Strata `Compact` vs ISTA-DASLab `GSQ-RCO IQ3_XXS`
+
+No head-to-head run on the same metric is published (each model card reports a different suite). Summary from the two official Hugging Face cards:
+- **Size:** `GSQ-RCO IQ3_XXS` `34.47 GiB` (`35.38 GB` GPU + `1.61 GB` `BF16` embedding in host RAM) vs Strata `Compact` `35.53 GiB` (`38.15 GB`) — `IQ3_XXS` is `1.06 GiB` smaller on `31 GiB` RAM (`Swap: 0B`).
+- **Precision mix:** `GSQ-RCO IQ3_XXS` keeps `BF16` token embedding, `Q8_0`/`BF16` DSA/dense/latent projections, RCO-searched mixed routed experts (`~2.9–3.0 bpw`), and `IQ4_XS` `output.weight`. Strata `Compact` keeps `8.19 bpw` shared expert and `output.weight`, `8.66 bpw` dense/attention, `2.92 bpw` routed experts, and `6.19 bpw` token embedding.
+- **Strata `Compact` (Golden-36, 5,760 tokens vs base, full 262,144 vocab):** `KLD mean=0.0418`, `top-1=94.58%`, `top-5=99.74%`, high-conf flips (`p>=0.90`) `0.09% (3/3,274)`.
+- **GSQ-RCO `IQ3_XXS` (5 benchmarks, `reasoning_effort=high`, `temp=1.0, top_p=1.0, min_p=0.005`):** AIME25 `92.08` (base `93.96`), GPQA-D `90.91` (`89.56`), LCB v6 `89.90` (`88.57`), TB 2.1 `86.52` (`86.52`), DeepSWE 1.1 `69.03` (`70.80`) — task avg `85.69` vs `85.88` (**`99.8%` recovery**).
+- Note: local `g_def` vs `g_unopt` `KLD=0.0426` above compares kernel rounding on `IQ3_XXS` against itself, not against the base checkpoint.
