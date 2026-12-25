@@ -775,7 +775,7 @@ __global__ void __launch_bounds__(256, 2) k_dsa_indexer_scores_r2(
 #endif
 }
 
-// 16-warp shared-KV whole-row MQA for RDNA2: f16 LDS + fdot2 + batched exp2f online softmax per 8-token tile.
+// 16-warp shared-KV whole-row MQA for RDNA2: f16 LDS + fdot2 + tile=16, direct sp_row load (2 barriers/tile, branchless full tiles).
 __global__ void __launch_bounds__(512, 2) k_mqa_prefill_whole_row_r2(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k_cache,
@@ -789,29 +789,33 @@ __global__ void __launch_bounds__(512, 2) k_mqa_prefill_whole_row_r2(
     const int kv_len = sparse_idx ? topk : (pos_start + t + 1);
     const int32_t* sp_row = sparse_idx ? (sparse_idx + (size_t)t * topk) : nullptr;
     constexpr float SCALE_LOG2 = 0.0625f * 1.4426950408889634f;
-    __shared__ __align__(16) uint4 s_k[8][32], s_v[8][32];
-    __shared__ int s_pos[8];
+    __shared__ __align__(16) uint4 s_k[16][32], s_v[16][32];
+    __shared__ int s_pos[16];
 
     const uint4 qhu = bf16_u4_to_f16_u4(__ldg(reinterpret_cast<const uint4*>(q + (size_t)th * 256) + lane));
     const f16x2_t* qh = reinterpret_cast<const f16x2_t*>(&qhu);
     float a[8] = {}, m_max = -3.402823466e+38f, l_sum = 0.0f;
     const int is_v = tid >> 8, ld_tk = (tid >> 5) & 7, ld_d8 = tid & 31;
 
-    for (int base = 0; base < kv_len; base += 8) {
-        const int cnt = min(8, kv_len - base);
-        if (tid < 8) s_pos[tid] = (tid < cnt) ? (sp_row ? sp_row[base + tid] : (base + tid)) : -1;
-        __syncthreads();
-        const int p = s_pos[ld_tk];
-        if (p >= 0) {
-            if (!is_v) s_k[ld_tk][ld_d8] = bf16_u4_to_f16_u4(__ldg(reinterpret_cast<const uint4*>(k_cache + (size_t)p * 256) + ld_d8));
-            else       s_v[ld_tk][ld_d8] = bf16_u4_to_f16_u4(__ldg(reinterpret_cast<const uint4*>(v_cache + (size_t)p * 256) + ld_d8));
+    int base = 0;
+    for (; base + 16 <= kv_len; base += 16) {
+        const int p0 = sp_row ? __ldg(sp_row + base + ld_tk) : (base + ld_tk);
+        const int p1 = sp_row ? __ldg(sp_row + base + 8 + ld_tk) : (base + 8 + ld_tk);
+        if (!is_v && ld_d8 == 0) { s_pos[ld_tk] = p0; s_pos[ld_tk + 8] = p1; }
+        if (p0 >= 0) {
+            if (!is_v) s_k[ld_tk][ld_d8] = bf16_u4_to_f16_u4(__ldg(reinterpret_cast<const uint4*>(k_cache + (size_t)p0 * 256) + ld_d8));
+            else       s_v[ld_tk][ld_d8] = bf16_u4_to_f16_u4(__ldg(reinterpret_cast<const uint4*>(v_cache + (size_t)p0 * 256) + ld_d8));
+        }
+        if (p1 >= 0) {
+            if (!is_v) s_k[ld_tk + 8][ld_d8] = bf16_u4_to_f16_u4(__ldg(reinterpret_cast<const uint4*>(k_cache + (size_t)p1 * 256) + ld_d8));
+            else       s_v[ld_tk + 8][ld_d8] = bf16_u4_to_f16_u4(__ldg(reinterpret_cast<const uint4*>(v_cache + (size_t)p1 * 256) + ld_d8));
         }
         __syncthreads();
-        float dots[8];
+        float dots[16];
         float tmax = m_max;
         #pragma unroll
-        for (int tk = 0; tk < 8; ++tk) {
-            if (tk < cnt && s_pos[tk] >= 0) {
+        for (int tk = 0; tk < 16; ++tk) {
+            if (s_pos[tk] >= 0) {
                 const uint4 ku = s_k[tk][lane];
                 const f16x2_t* kh = reinterpret_cast<const f16x2_t*>(&ku);
                 float dot = 0.0f;
@@ -830,8 +834,8 @@ __global__ void __launch_bounds__(512, 2) k_mqa_prefill_whole_row_r2(
         #pragma unroll
         for (int i = 0; i < 8; ++i) a[i] *= alpha;
         #pragma unroll
-        for (int tk = 0; tk < 8; ++tk) {
-            if (tk < cnt && s_pos[tk] >= 0) {
+        for (int tk = 0; tk < 16; ++tk) {
+            if (s_pos[tk] >= 0) {
                 const float pr = exp2f(dots[tk] - tmax);
                 l_sum += pr;
                 const uint4 vu = s_v[tk][lane];
@@ -845,6 +849,56 @@ __global__ void __launch_bounds__(512, 2) k_mqa_prefill_whole_row_r2(
         }
         m_max = tmax;
         __syncthreads();
+    }
+    if (base < kv_len) {
+        const int cnt = kv_len - base;
+        const int p0 = (ld_tk < cnt) ? (sp_row ? __ldg(sp_row + base + ld_tk) : (base + ld_tk)) : -1;
+        const int p1 = (ld_tk + 8 < cnt) ? (sp_row ? __ldg(sp_row + base + 8 + ld_tk) : (base + 8 + ld_tk)) : -1;
+        if (!is_v && ld_d8 == 0) { s_pos[ld_tk] = p0; s_pos[ld_tk + 8] = p1; }
+        if (p0 >= 0) {
+            if (!is_v) s_k[ld_tk][ld_d8] = bf16_u4_to_f16_u4(__ldg(reinterpret_cast<const uint4*>(k_cache + (size_t)p0 * 256) + ld_d8));
+            else       s_v[ld_tk][ld_d8] = bf16_u4_to_f16_u4(__ldg(reinterpret_cast<const uint4*>(v_cache + (size_t)p0 * 256) + ld_d8));
+        }
+        if (p1 >= 0) {
+            if (!is_v) s_k[ld_tk + 8][ld_d8] = bf16_u4_to_f16_u4(__ldg(reinterpret_cast<const uint4*>(k_cache + (size_t)p1 * 256) + ld_d8));
+            else       s_v[ld_tk + 8][ld_d8] = bf16_u4_to_f16_u4(__ldg(reinterpret_cast<const uint4*>(v_cache + (size_t)p1 * 256) + ld_d8));
+        }
+        __syncthreads();
+        float dots[16];
+        float tmax = m_max;
+        for (int tk = 0; tk < cnt; ++tk) {
+            if (s_pos[tk] >= 0) {
+                const uint4 ku = s_k[tk][lane];
+                const f16x2_t* kh = reinterpret_cast<const f16x2_t*>(&ku);
+                float dot = 0.0f;
+                dot = __builtin_amdgcn_fdot2(qh[0], kh[0], dot, false);
+                dot = __builtin_amdgcn_fdot2(qh[1], kh[1], dot, false);
+                dot = __builtin_amdgcn_fdot2(qh[2], kh[2], dot, false);
+                dot = __builtin_amdgcn_fdot2(qh[3], kh[3], dot, false);
+                dots[tk] = wsum32(dot) * SCALE_LOG2;
+                tmax = fmaxf(tmax, dots[tk]);
+            } else {
+                dots[tk] = -3.402823466e+38f;
+            }
+        }
+        const float alpha = (m_max <= -3.0e38f) ? 0.0f : exp2f(m_max - tmax);
+        l_sum *= alpha;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) a[i] *= alpha;
+        for (int tk = 0; tk < cnt; ++tk) {
+            if (s_pos[tk] >= 0) {
+                const float pr = exp2f(dots[tk] - tmax);
+                l_sum += pr;
+                const uint4 vu = s_v[tk][lane];
+                const f16x2_t* vh = reinterpret_cast<const f16x2_t*>(&vu);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    a[i * 2 + 0] = fmaf(pr, static_cast<float>(vh[i][0]), a[i * 2 + 0]);
+                    a[i * 2 + 1] = fmaf(pr, static_cast<float>(vh[i][1]), a[i * 2 + 1]);
+                }
+            }
+        }
+        m_max = tmax;
     }
     const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
     __nv_bfloat16 ob[8];
