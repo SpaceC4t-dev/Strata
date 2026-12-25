@@ -27,7 +27,7 @@ Unlike older 39 GiB packs (`33.98 GiB` experts), the 34.47 GiB `IQ3_XXS` file ha
 
 Swept with `--ctx 131072`, `NCX_KV_TYPE=bf16` (`1.25 GiB` VRAM at 128K because only 8/40 layers are DSA), `ssd=0`:
 - `--ram-gib 14`, `NCX_PAGEABLE_RAM_GIB=10`, `NCX_RAM_KEEP_GIB=4`, `NCX_DROP_MAP_RSS=1`, `NCX_DIRECT_IO=1`
-- `--cpu-experts 8`, `NCX_CPU_MAX_PINNED=4`, `NCX_CPU_MAX_PAGEABLE=10`, `NCX_PROMO_BUDGET=1`, `NCX_CPU_ADMIT=6`, `NCX_CPU_SPIN_US=1500`
+- `--cpu-experts 8`, `NCX_CPU_MAX_PINNED=4`, `NCX_CPU_MAX_PAGEABLE=10`, `NCX_PROMO_BUDGET=1`, `NCX_ADMIT_MARGIN=8.0`, `NCX_CPU_ADMIT=6`, `NCX_CPU_SPIN_US=1500`
 - `NCX_CPU_INT8=0` (full FP32 CPU dot product; also faster than `1` on this GGUF)
 - Prefill: `NCX_PP_CHUNK=4096`, `NCX_PP_BG=1`, `NCX_SERVE_SUPER=1`, `NCX_GDP_FULL_SOLVE=1`, `NCX_GDP_WY_R2=2`, `NCX_R2_SB=1`, `NCX_R2_DSA=1`, `NCX_R2_F16_GEMM=1`, `NCX_R2_MOE_F16=1`, `NCX_MOEF16_TIGHT=1`, `NCX_MOEF16_SPLIT=1`, `NCX_MOEF16_OVH=400`, `NCX_MOEF16_DEC=100`, `NCX_PP_RESTORE_FAST=1`, `NCX_PP_SHADOW_PACK=1`, `NCX_PP_LM_MAX=49152`, `NCX_PP_LM_FRAC=0.38`
 - Decode: `NCX_GDP_IN_FUSE=1`, `NCX_HIP_M1_FAST=1`, `NCX_HIP_M1_K12K=1`, `NCX_HIP_BF16_M1_FAST=1`, `NCX_HIP_BF16_M1_RW=4`, `NCX_ASYNC_PACK_WAIT=1`, `NCX_EARLY=1`
@@ -45,6 +45,7 @@ Swept with `--ctx 131072`, `NCX_KV_TYPE=bf16` (`1.25 GiB` VRAM at 128K because o
 | Env: `LM_MAX=49152, FRAC=0.38` | Single-pass super-chunk up to 48K (halves PCIe upload `46.4 -> 23.8 GiB`) | `947.0` | `1,399.6` | `1,453.8` | `1,449.5` (`23.8 GiB` PCIe) | `52.97 t/s` |
 | `5ebabf4ba` | `k_mqa_prefill_whole_row_r2` `tile=16` (`s_pos[16]`, 2 barriers) + `dsa_idx` `split-N=2` in `nc_bf16_linear` | `933.5` | **`1,404.5`** | **`1,458.4`** | **`1,454.0`** | **`53.35 t/s`** (`hit=0.728`, `ssd=0`) |
 | `28e70794e` | Opt-in native `.gguf` MTP sidecar loader (`--dmtp5 *.gguf`, skips duplicated `1.62 GiB` head/embed) | — | — | — | — | Plain unchanged; opt-in only |
+| `HEAD` | Unrolled 4-acc dense `M=1` AVX2 `IQ*` CPU decode (`ncx_cpu_expert_iq_avx2.cpp`, bit-exact `maxd=0.0e+00`) + `NCX_ADMIT_MARGIN=8.0` | `930.0` | `1,402.5` | `1,458.1` | **`1,455.0`** | **`54.99 t/s`** (48K->128g, `7.33 GiB` churn) / **`55.17–55.42 t/s`** (512p->256g) |
 
 Live `--serve` verification (`SDOT4=0`, BF16 KV, `128K` ctx):
 - Load `28.3s`, `15.29 GiB` VRAM, `28.0 GiB` RSS, `ssd=0`
@@ -94,6 +95,12 @@ Conclusion: neither drafter beats plain `ncx` (`53.35 t/s`, `5,190` hot experts)
 - `NCX_PP_STAGE=128`: neutral/slightly slower (`-1.2%` at 4K, tied at 16K–48K)
 - `NCX_PP_LM_MAX=65536`: hit `5–9s` RAM/restore stall at `41–42%` evicted (`28.74–28.93 GiB` RSS, `Swap: 0B`)
 - `split-N=2` on `nc_bf16_linear_f32` (`router`, FP32 C): regressed `rtr+dn` (`558.6 -> 570.9 ms`, reverted)
+- `NCX_HIP_BF16_M1_RW=2`: slower (`54.09` vs `54.45 t/s` on `512p->256g`)
+- `NCX_TOPK_WARP=1`: slower (`53.03` vs `54.45 t/s`)
+- `--cpu-experts 12` / `14` / `16`: `12t`/`14t` cut `phase2 launch` (`174 -> 139/133 us/layer`) but raised `wait+classify` (`371 -> 401/407 us/layer`), tying `8t` at `m=8.0` (`55.26–55.38` vs `55.17–55.42 t/s`); `16t` starved the host thread (`52.70 t/s`). `NCX_CPU_SPIN_US=50/200` on `12t` stayed `54.22–54.30 t/s`.
+- `NCX_PROMO_BUDGET=0` (`51.37 t/s`, `hit=0.600`) and `2` (`53.82 t/s`, `18.30 GiB` churn)
+- `NCX_CPU_MAX_PINNED=0/1/2/3/5/8`: all slower than `4` (`49.53 / 51.19 / 50.95 / 51.81 / 52.90 / 49.48–50.06 t/s`)
+- `NCX_ADMIT_MARGIN=12.0`: flat/saturated vs `8.0` (`55.06` vs `55.17–55.42 t/s`, `13.78` vs `13.81 GiB`)
 
 ---
 
@@ -113,8 +120,14 @@ Sub-profile at `16K` (`5ebabf4ba`):
 - `dffn=487.2 ms`, `rtr+dn=558.6 ms` (before reverted `f32` split)
 - `pp_end()` restore: `389 ms` (4K), `906 ms` (16K), `1,558 ms` (32K), `2,204 ms` (48K) — `100%` `HOME_PAGEABLE` (`1.65 GB/s`!)
 
+Decode profile (`512p -> 256g`, `NCX_PROF=1` before patch, `48.75 t/s` profiled; `53.93 t/s` unprofiled):
+- `x_combine` (`cpool->wait()`): `5.295 ms/tok` (`27.4%`), `x_w1`: `4.074 ms/tok` (`21.1%`), `g_in`: `2.586 ms/tok` (`13.4%`), `moe_router`: `1.138 ms/tok` (`5.9%`), `x_w2`: `1.049 ms/tok` (`5.4%`), `ffn_dense`: `0.843 ms/tok` (`4.4%`), `dsa_idx`: `0.769 ms/tok` (`4.0%`), `mixer_gdp`: `0.722 ms/tok` (`3.7%`)
+- Isolated GPU expert kernels (`NCX_W1W2_SUBPROF=1`, `avg_np=9.43`): `w1=1.018 ms/tok`, `w2=0.922 ms/tok`, `sum=1.940 ms/tok`
+- Standalone CPU microbench (`DDR4` cold read ceiling `36.0 GB/s`, `8t`): AVX2 4-acc dense `M=1` cut `IQ3_S` batch=3 `436.5 -> 380.1 us (-12.9%)` and `IQ2_XXS` batch=3 `230.8 -> 206.1 us (-10.7%)`, verified bit-exact (`maxd=0.0e+00`) across `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`
+- `[ht]` host clock per MoE layer (`512p -> 256g`): baseline `wait+classify 364 us, phase2 189 us` (`53.93 t/s`) -> AVX2 4-acc `wait+classify 371 us, phase2 174 us` (`54.45 t/s`) -> `+NCX_ADMIT_MARGIN=8.0` `wait+classify 342 us, phase2 200 us` (`55.42 t/s`, churn `17.46 -> 13.81 GiB`)
+
 Remaining lossless targets:
-1. Parallelize `pp_end()` restore (`HOME_PAGEABLE` `3.63 GiB` in `2.204s` -> target `~0.3–0.5s`) and overlap `fetch_expert()` host `memcpy` in decode (`69.9 us/layer`)
+1. Check non-temporal copy (`_mm256_stream_si256`) for `PPReadPool` `HOME_PAGEABLE -> h_stage` restore (`~570 ms` true restore for `3.63 GiB`) and eliminate redundant `quantize_q8k_avx2` calls inside `ncx_cpu_expert.cpp` (`~19 us/expert` 1T)
 2. Profile & optimize `k_dec_iq_f16_r2` inside GDP `w_in` (`~648 ms` non-GEMM gap at `16K`)
-3. Tune `moe_router` (`1.15 ms`), `ffn_dense` (`0.85 ms`), `dsa_idx` (`0.77 ms`) `M=1` decode kernels and `ncx_cpu_expert_iq_avx2.cpp`
+3. Tune `moe_router` (`1.14 ms`), `ffn_dense` (`0.84 ms`), `dsa_idx` (`0.77 ms`) `M=1` decode kernels
 4. Verify a `128K`-token needle-in-a-haystack test
