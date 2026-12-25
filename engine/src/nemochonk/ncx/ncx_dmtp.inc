@@ -38,6 +38,311 @@ static inline bool lm_head_supported_by_proxy(const QLin& w) {
 
 bool Engine::load_dmtp(const std::string& path) {
     Mtp& m = mtp;
+    m.gguf_mtp = (path.size() >= 5 && path.compare(path.size() - 5, 5, ".gguf") == 0);
+    if (m.gguf_mtp) {
+        double t0 = now_s();
+        size_t fb_before = 0, tb_before = 0;
+        ncx_mem_info(&fb_before, &tb_before);
+        const size_t used_before = tb_before - fb_before;
+        const double budget_gib = (vram_cap_gib > 0 ? std::min(vram_cap_gib, tb_before / 1073741824.0) : tb_before / 1073741824.0);
+        m.hot_experts = default_mtp_hot_experts(budget_gib);
+        m.router_mode = std::getenv("NCX_MTP_ROUTER_MODE") ? std::atoi(std::getenv("NCX_MTP_ROUTER_MODE")) : 0;
+        m.topk = std::getenv("NCX_MTP_TOPK") ? std::max(1, std::min(TOPK, std::atoi(std::getenv("NCX_MTP_TOPK"))))
+                                             : ((m.hot_experts >= NEXP || m.router_mode == 1) ? TOPK : 6);
+        {
+            int w_req = std::getenv("NCX_MTP_WINDOW") ? std::atoi(std::getenv("NCX_MTP_WINDOW"))
+                                                      : ((arch.vram_bytes >= (size_t)36 << 30) ? 16384 : 8192);
+            w_req = std::max(1024, std::min(32768, w_req));
+            int wp2 = 1024;
+            while ((wp2 << 1) <= w_req) wp2 <<= 1;
+            m.W_mtp = wp2;
+        }
+        // Minimal self-contained GGUF v3 header reader for standalone MTP sidecar (blk.40, MXFP4 experts + Q8_0 trunk).
+        struct GT { std::string name; std::vector<uint64_t> dims; uint32_t tt = 0; uint64_t off = 0; };
+        FILE* fp = std::fopen(path.c_str(), "rb");
+        if (!fp) { std::fprintf(stderr, "dmtp5 gguf open failed: %s\n", path.c_str()); return false; }
+        auto r_u32 = [&]() { uint32_t v = 0; return std::fread(&v, 4, 1, fp) == 1 ? v : 0u; };
+        auto r_u64 = [&]() { uint64_t v = 0; return std::fread(&v, 8, 1, fp) == 1 ? v : 0ull; };
+        auto r_str = [&]() { uint64_t n = r_u64(); std::string s((size_t)n, '\0'); if (n && std::fread(s.data(), 1, (size_t)n, fp) != (size_t)n) s.clear(); return s; };
+        std::function<bool(uint32_t)> skip_v = [&](uint32_t vt) -> bool {
+            size_t nb = 0;
+            if (vt == 0 || vt == 1 || vt == 7) nb = 1;
+            else if (vt == 2 || vt == 3) nb = 2;
+            else if (vt == 4 || vt == 5 || vt == 6) nb = 4;
+            else if (vt == 10 || vt == 11 || vt == 12) nb = 8;
+            else if (vt == 8) { uint64_t n = r_u64(); return std::fseek(fp, (long)n, SEEK_CUR) == 0; }
+            else if (vt == 9) { uint32_t et = r_u32(); uint64_t n = r_u64(); for (uint64_t i = 0; i < n; ++i) if (!skip_v(et)) return false; return true; }
+            else return false;
+            return std::fseek(fp, (long)nb, SEEK_CUR) == 0;
+        };
+        char mag[4] = {};
+        if (std::fread(mag, 1, 4, fp) != 4 || std::memcmp(mag, "GGUF", 4) != 0) { std::fclose(fp); std::fprintf(stderr, "dmtp5 gguf: bad magic\n"); return false; }
+        const uint32_t ver = r_u32();
+        const uint64_t n_ten = r_u64(), n_kv = r_u64();
+        if (ver < 2) { std::fclose(fp); std::fprintf(stderr, "dmtp5 gguf: unsupported version %u\n", ver); return false; }
+        uint64_t align = 32;
+        for (uint64_t i = 0; i < n_kv; ++i) {
+            std::string k = r_str();
+            uint32_t vt = r_u32();
+            if (k == "general.alignment" && vt == 4) align = std::max<uint32_t>(1, r_u32());
+            else if (!skip_v(vt)) { std::fclose(fp); std::fprintf(stderr, "dmtp5 gguf: bad KV %s\n", k.c_str()); return false; }
+        }
+        std::unordered_map<std::string, GT> tmap;
+        std::string bpref;
+        for (uint64_t i = 0; i < n_ten; ++i) {
+            GT g;
+            g.name = r_str();
+            uint32_t nd = r_u32();
+            g.dims.resize(nd);
+            for (uint32_t d = 0; d < nd; ++d) g.dims[d] = r_u64();
+            g.tt = r_u32();
+            g.off = r_u64();
+            const auto pos_e = g.name.find(".nextn.eh_proj.weight");
+            if (pos_e != std::string::npos && bpref.empty()) bpref = g.name.substr(0, pos_e);
+            tmap[g.name] = std::move(g);
+        }
+        const long cur_p = std::ftell(fp);
+        const uint64_t data_base = (((uint64_t)cur_p + align - 1) / align) * align;
+        if (bpref.empty()) { std::fclose(fp); std::fprintf(stderr, "dmtp5 gguf: no nextn.eh_proj.weight found\n"); return false; }
+        auto read_bytes = [&](const GT& g, uint64_t rel, size_t nb, void* dst) -> bool {
+            if (std::fseek(fp, (long)(data_base + g.off + rel), SEEK_SET) != 0) return false;
+            return std::fread(dst, 1, nb, fp) == nb;
+        };
+        auto find_t = [&](const std::string& suf) -> const GT* {
+            auto it = tmap.find(bpref + "." + suf);
+            return it == tmap.end() ? nullptr : &it->second;
+        };
+        auto fp16_to_f32_h = [](uint16_t h) -> float {
+            const uint32_t s = ((uint32_t)(h & 0x8000u)) << 16;
+            const uint32_t e = (h >> 10) & 0x1Fu;
+            const uint32_t mn = h & 0x03FFu;
+            uint32_t u = 0;
+            if (e == 0) { if (mn == 0) u = s; else { uint32_t m2 = mn; int e2 = -14; while (!(m2 & 0x0400u)) { m2 <<= 1; --e2; } u = s | ((uint32_t)(e2 + 127) << 23) | ((m2 & 0x03FFu) << 13); } }
+            else if (e == 31) u = s | 0x7F800000u | (mn << 13);
+            else u = s | ((e + 112u) << 23) | (mn << 13);
+            float f = 0.f; std::memcpy(&f, &u, 4); return f;
+        };
+        auto up_g_bf16 = [&](const std::string& suf, int64_t N, int64_t K) -> bf16* {
+            const GT* g = find_t(suf);
+            if (!g) { std::fprintf(stderr, "dmtp5 gguf: missing %s.%s\n", bpref.c_str(), suf.c_str()); return nullptr; }
+            const size_t numel = (size_t)N * (size_t)K;
+            std::vector<uint16_t> hb(numel);
+            if (g->tt == 0) {  // F32
+                std::vector<float> hf(numel);
+                if (!read_bytes(*g, 0, numel * 4, hf.data())) return nullptr;
+                for (size_t i = 0; i < numel; ++i) hb[i] = f2bf(hf[i]);
+            } else if (g->tt == 30) {  // BF16
+                if (!read_bytes(*g, 0, numel * 2, hb.data())) return nullptr;
+            } else if (g->tt == 8) {  // Q8_0
+                const size_t nblk = numel / 32;
+                std::vector<uint8_t> raw(nblk * 34);
+                if (!read_bytes(*g, 0, raw.size(), raw.data())) return nullptr;
+                for (size_t b = 0; b < nblk; ++b) {
+                    const uint8_t* bp = raw.data() + b * 34;
+                    uint16_t d16 = 0; std::memcpy(&d16, bp, 2);
+                    const float sc = fp16_to_f32_h(d16);
+                    for (int j = 0; j < 32; ++j) hb[b * 32 + (size_t)j] = f2bf(sc * (float)(int8_t)bp[2 + j]);
+                }
+            } else { std::fprintf(stderr, "dmtp5 gguf: unsupported bf16 dtype %u for %s\n", g->tt, suf.c_str()); return nullptr; }
+            bf16* d = dalloc<bf16>(numel, &bytes_trunk);
+            CK(cudaMemcpy(d, hb.data(), numel * 2, cudaMemcpyHostToDevice));
+            return d;
+        };
+        auto up_g_f32 = [&](const std::string& suf, int64_t n, std::vector<float>* host_copy = nullptr) -> float* {
+            const GT* g = find_t(suf);
+            if (!g || g->tt != 0) { std::fprintf(stderr, "dmtp5 gguf: missing/non-F32 %s.%s\n", bpref.c_str(), suf.c_str()); return nullptr; }
+            std::vector<float> hf((size_t)n);
+            if (!read_bytes(*g, 0, (size_t)n * 4, hf.data())) return nullptr;
+            if (host_copy) *host_copy = hf;
+            float* d = dalloc<float>((size_t)n, &bytes_trunk);
+            CK(cudaMemcpy(d, hf.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
+            return d;
+        };
+        auto up_g_q8 = [&](const std::string& suf, int64_t N, int64_t K) -> QLin {
+            QLin w;
+            const GT* g = find_t(suf);
+            if (!g || g->tt != 8) { std::fprintf(stderr, "dmtp5 gguf: expected Q8_0 for %s.%s\n", bpref.c_str(), suf.c_str()); return w; }
+            const size_t nb = ((size_t)N * (size_t)K / 32) * 34;
+            std::vector<uint8_t> raw(nb);
+            if (!read_bytes(*g, 0, nb, raw.data())) return w;
+            w.N = (int)N; w.K = (int)K; w.code = ncx::C_Q8_0; w.fwht = false;
+            w.raw = dalloc<uint8_t>(nb, &bytes_trunk);
+            CK(cudaMemcpy(w.raw, raw.data(), nb, cudaMemcpyHostToDevice));
+            return w;
+        };
+        m.norm_e = up_g_bf16("nextn.enorm.weight", 1, H);
+        m.norm_h = up_g_bf16("nextn.hnorm.weight", 1, H);
+        m.norm_out = up_g_bf16("nextn.shared_head_norm.weight", 1, H);
+        if (!m.norm_e || !m.norm_h || !m.norm_out) { std::fclose(fp); return false; }
+        {
+            const GT* eh = find_t("nextn.eh_proj.weight");
+            if (!eh || eh->tt != 8) { std::fclose(fp); std::fprintf(stderr, "dmtp5 gguf: expected Q8_0 eh_proj\n"); return false; }
+            const size_t row_full = ((size_t)(2 * H) / 32) * 34;
+            const size_t row_half = ((size_t)H / 32) * 34;
+            std::vector<uint8_t> full((size_t)H * row_full), he((size_t)H * row_half), hh((size_t)H * row_half);
+            if (!read_bytes(*eh, 0, full.size(), full.data())) { std::fclose(fp); return false; }
+            for (int r = 0; r < H; ++r) {
+                std::memcpy(he.data() + (size_t)r * row_half, full.data() + (size_t)r * row_full, row_half);
+                std::memcpy(hh.data() + (size_t)r * row_half, full.data() + (size_t)r * row_full + row_half, row_half);
+            }
+            m.lin_e.N = H; m.lin_e.K = H; m.lin_e.code = ncx::C_Q8_0; m.lin_e.fwht = false;
+            m.lin_h.N = H; m.lin_h.K = H; m.lin_h.code = ncx::C_Q8_0; m.lin_h.fwht = false;
+            m.lin_e.raw = dalloc<uint8_t>(he.size(), &bytes_trunk);
+            m.lin_h.raw = dalloc<uint8_t>(hh.size(), &bytes_trunk);
+            CK(cudaMemcpy(m.lin_e.raw, he.data(), he.size(), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(m.lin_h.raw, hh.data(), hh.size(), cudaMemcpyHostToDevice));
+        }
+        Layer& l = m.l;
+        l.mixer = 2; l.ffn = 2;
+        l.attn_norm = up_g_bf16("attn_norm.weight", 1, H);
+        Dsa& d = l.dsa;
+        d.wq = up_g_q8("attn_q.weight", ATT_HEADS * ATT_HD, H);
+        d.wk = up_g_bf16("attn_k.weight", ATT_HD, H);
+        d.wv = up_g_bf16("attn_v.weight", ATT_HD, H);
+        d.wo = up_g_q8("attn_output.weight", H, ATT_HEADS * ATT_HD);
+        m.kc_i8 = dalloc<int8_t>((size_t)m.W_mtp * ATT_HD, &bytes_state);
+        m.vc_i8 = dalloc<int8_t>((size_t)m.W_mtp * ATT_HD, &bytes_state);
+        m.ks_f32 = dalloc<float>((size_t)m.W_mtp, &bytes_state);
+        m.vs_f32 = dalloc<float>((size_t)m.W_mtp, &bytes_state);
+        m.d_ring_meta = dalloc<ncx::MtpRingMeta>(1, &bytes_state);
+        CK(cudaMallocHost(&m.h_ring_meta, sizeof(ncx::MtpRingMeta)));
+        l.ffn_norm = up_g_bf16("ffn_norm.weight", 1, H);
+        l.sc_norm = up_g_bf16("ffn_pre_exp_norm.weight", 1, H);
+        l.gate = up_g_bf16("ffn_gate_inp.weight", NEXP, H);
+        std::vector<float> h_bias;
+        l.router_bias = up_g_f32("exp_probs_b.bias", NEXP, &h_bias);
+        l.down = up_g_bf16("ffn_latent_down.weight", LAT, H);
+        l.up = up_g_bf16("ffn_latent_up.weight", H, LAT);
+        l.sh_w1 = up_g_q8("ffn_up_shexp.weight", IDIM, H);
+        l.sh_w2 = up_g_q8("ffn_down_shexp.weight", H, IDIM);
+        if (!l.attn_norm || !d.wq.raw || !d.wk || !d.wv || !d.wo.raw || !l.ffn_norm || !l.sc_norm ||
+            !l.gate || !l.router_bias || !l.down || !l.up || !l.sh_w1.raw || !l.sh_w2.raw) { std::fclose(fp); return false; }
+
+        int n_loaded_exp = 0;
+        size_t mtp_exp_bytes = 0;
+        {
+            const GT* eu = find_t("ffn_up_exps.weight");
+            const GT* ed = find_t("ffn_down_exps.weight");
+            if (!eu || !ed || eu->tt != 39 || ed->tt != 39) { std::fclose(fp); std::fprintf(stderr, "dmtp5 gguf: expected MXFP4 ffn_up_exps/ffn_down_exps\n"); return false; }
+            const size_t w1b = ((size_t)IDIM * (size_t)LAT / 32) * 17;
+            const size_t w2b = ((size_t)LAT * (size_t)IDIM / 32) * 17;
+            const size_t exb = (w1b + w2b + 255u) & ~(size_t)255u;
+            std::vector<int> keep;
+            if (m.hot_experts < NEXP) {
+                std::vector<int> order((size_t)NEXP);
+                std::iota(order.begin(), order.end(), 0);
+                std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return h_bias[(size_t)a] > h_bias[(size_t)b]; });
+                keep.assign(order.begin(), order.begin() + m.hot_experts);
+            } else {
+                keep.resize((size_t)NEXP);
+                std::iota(keep.begin(), keep.end(), 0);
+            }
+            const size_t tot = keep.size() * exb;
+            m.d_sec4 = dalloc<uint8_t>(tot, &bytes_experts);
+            mtp_exp_bytes = tot;
+            std::vector<uint8_t> hb(w1b + w2b);
+            std::vector<ncx::ExpDesc> tab((size_t)NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
+            std::vector<uint8_t> h_mask((size_t)NEXP, 0);
+            for (size_t k = 0; k < keep.size(); ++k) {
+                const int e = keep[k];
+                if (!read_bytes(*eu, (uint64_t)e * w1b, w1b, hb.data()) ||
+                    !read_bytes(*ed, (uint64_t)e * w2b, w2b, hb.data() + w1b)) { std::fclose(fp); std::fprintf(stderr, "dmtp5 gguf: expert read failed\n"); return false; }
+                CK(cudaMemcpy(m.d_sec4 + k * exb, hb.data(), w1b + w2b, cudaMemcpyHostToDevice));
+                tab[(size_t)e].base = m.d_sec4 + k * exb;
+                tab[(size_t)e].w2off = (uint32_t)w1b;
+                tab[(size_t)e].c1 = ncx::C_GGUF_MXFP4;
+                tab[(size_t)e].c2 = ncx::C_GGUF_MXFP4;
+                tab[(size_t)e].flags = 0;
+                h_mask[(size_t)e] = 1;
+            }
+            n_loaded_exp = (int)keep.size();
+            if (n_loaded_exp < NEXP) {
+                m.d_res_mask = dalloc<uint8_t>((size_t)NEXP, &bytes_experts);
+                CK(cudaMemcpy(m.d_res_mask, h_mask.data(), (size_t)NEXP, cudaMemcpyHostToDevice));
+            } else {
+                m.d_res_mask = nullptr;
+            }
+            m.d_exp = dalloc<ncx::ExpDesc>(tab.size());
+            CK(cudaMemcpy(m.d_exp, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+        }
+        std::fclose(fp);
+        P = &pack;
+        {
+            if (!lm_head_supported_by_proxy(lm_head)) {
+                std::fprintf(stderr, "dmtp5 proxy head: unsupported target lm_head format (code=%d)\n", lm_head.code);
+                return false;
+            }
+            m.ids32k.resize(32768);
+            for (int32_t i = 0; i < 32768; ++i) m.ids32k[(size_t)i] = i;
+            m.in_sub.assign((size_t)VOCAB, 0);
+            m.ctx_ids.assign((size_t)Mtp::PROXY_CTX, -1);
+            std::vector<int32_t> base_toks;
+            base_toks.reserve((size_t)Mtp::PROXY_BASE);
+            for (int32_t id : m.ids32k) {
+                if (id >= 0 && id < 5096 && !m.in_sub[(size_t)id] && (int)base_toks.size() < Mtp::PROXY_BASE) { m.in_sub[(size_t)id] = 1; base_toks.push_back(id); }
+            }
+            for (int32_t id : m.ids32k) {
+                if (id >= 0 && id < VOCAB && !m.in_sub[(size_t)id] && (int)base_toks.size() < Mtp::PROXY_BASE) { m.in_sub[(size_t)id] = 1; base_toks.push_back(id); }
+            }
+            while ((int)base_toks.size() < Mtp::PROXY_BASE) base_toks.push_back(-1);
+            m.d_dvocab = dalloc<int32_t>((size_t)Mtp::PROXY_ROWS, &bytes_trunk);
+            m.d_proxy_codes = dalloc<uint4>((size_t)Mtp::PROXY_TILES * 48 * 32, &bytes_trunk);
+            m.d_proxy_scales = dalloc<__half2>((size_t)Mtp::PROXY_TILES * 48 * 32, &bytes_trunk);
+            m.d_proxy_xrot = dalloc<float>((size_t)H);
+            m.d_proxy_act = dalloc<ncx::MtpActBlk32>(96);
+            m.d_proxy_tm = dalloc<float>((size_t)Mtp::PROXY_TILES);
+            m.d_proxy_tz = dalloc<float>((size_t)Mtp::PROXY_TILES);
+            m.d_proxy_cval = dalloc<float>((size_t)Mtp::PROXY_TILES * 4);
+            m.d_proxy_crow = dalloc<int32_t>((size_t)Mtp::PROXY_TILES * 4);
+            m.d_ctx_rows = dalloc<int32_t>((size_t)Mtp::PROXY_CTX);
+            m.d_ctx_toks = dalloc<int32_t>((size_t)Mtp::PROXY_CTX);
+            CK(cudaMallocHost(&m.h_ctx_rows, (size_t)Mtp::PROXY_CTX * sizeof(int32_t)));
+            CK(cudaMallocHost(&m.h_ctx_toks, (size_t)Mtp::PROXY_CTX * sizeof(int32_t)));
+            m.d_proxy_out = dalloc<ncx::MtpProxyResult>(1);
+            CK(cudaMallocHost(&m.h_proxy_out, sizeof(ncx::MtpProxyResult)));
+            CK(cudaMemsetAsync(m.d_dvocab + Mtp::PROXY_BASE, 0xFF, (size_t)Mtp::PROXY_CTX * sizeof(int32_t), st));
+            int32_t* d_base_toks = nullptr;
+            CK(cudaMalloc(&d_base_toks, (size_t)Mtp::PROXY_BASE * sizeof(int32_t)));
+            CK(cudaMemcpyAsync(d_base_toks, base_toks.data(), (size_t)Mtp::PROXY_BASE * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+            ncx::launch_mtp_proxy_pack_rows(make_lm_view(lm_head), nullptr, d_base_toks, Mtp::PROXY_BASE,
+                                            m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, st);
+            CK(cudaStreamSynchronize(st));
+            CK(cudaFree(d_base_toks));
+        }
+        m.scratch_rows = std::max(8, std::min(Tmax, 128));
+        const size_t T = (size_t)m.scratch_rows;
+        m.pe = dalloc<bf16>(T * H); m.ph = dalloc<bf16>(T * H); m.u0_e = dalloc<bf16>(T * H);
+        m.u0 = dalloc<bf16>(T * H); m.u1 = dalloc<bf16>(T * H); m.out = dalloc<bf16>(T * H);
+        m.h_prev = dalloc<bf16>(H); m.out_b = dalloc<bf16>(H); m.u0_anchor = dalloc<bf16>(H); m.x_attn_anchor = dalloc<bf16>(H);
+#if defined(STRATA_USE_HIP)
+        if (const char* mg = std::getenv("NCX_MTP_GRAPH")) m.mtp_graphs_on = (std::atoi(mg) != 0);
+        else m.mtp_graphs_on = use_graph && acfg.graphs && !(std::getenv("NCX_MTP_NO_GRAPH") && std::atoi(std::getenv("NCX_MTP_NO_GRAPH")) != 0);
+        m.mtp_dual_stream = (st2 != nullptr) && (std::getenv("NCX_MTP_DUAL") && std::atoi(std::getenv("NCX_MTP_DUAL")) != 0);
+#else
+        m.mtp_graphs_on = use_graph && acfg.graphs && !(std::getenv("NCX_MTP_NO_GRAPH") && std::atoi(std::getenv("NCX_MTP_NO_GRAPH")) != 0);
+        m.mtp_dual_stream = (st2 != nullptr) && !(std::getenv("NCX_MTP_NO_DUAL") && std::atoi(std::getenv("NCX_MTP_NO_DUAL")) != 0);
+#endif
+        std::vector<ncx::GdpCommitDesc> cdesc;
+        for (auto& L2 : L) {
+            if (L2.mixer != 1) continue;
+            Gdp& g = L2.gdp;
+            if (!g.ver_fused) g.ver_fused = dalloc<bf16>((size_t)HIST_SLOTS * GDP_FUSED, &bytes_state);
+            cdesc.push_back({g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm});
+        }
+        m.n_gdp_commit = (int)cdesc.size();
+        m.d_gdp_commit = dalloc<ncx::GdpCommitDesc>(cdesc.size());
+        CK(cudaMemcpy(m.d_gdp_commit, cdesc.data(), cdesc.size() * sizeof(ncx::GdpCommitDesc), cudaMemcpyHostToDevice));
+        if (!d_amax_id) { d_amax_id = dalloc<int32_t>(8); d_amax_val = dalloc<float>(8); }
+        m.dcut = acfg.dcut;
+        m.loaded = true;
+        size_t fb_after = 0, tb_after = 0;
+        ncx_mem_info(&fb_after, &tb_after);
+        const double mtp_delta_mib = ((double)(tb_after - fb_after) - (double)used_before) / 1048576.0;
+        std::fprintf(stderr, "[ncx] GGUF MTP (%s) loaded: %d/%d MXFP4 experts (%.1f MiB, top_k=%d, rmode=%d), 2b proxy %d+%d, INT8 KV ring W=%d, total delta %.1f MiB (%.3f GiB) in %.1fs\n",
+                     bpref.c_str(), n_loaded_exp, NEXP, mtp_exp_bytes / 1048576.0, m.topk, m.router_mode,
+                     Mtp::PROXY_BASE, Mtp::PROXY_CTX, m.W_mtp, mtp_delta_mib, mtp_delta_mib / 1024.0, now_s() - t0);
+        return true;
+    }
     std::string err;
     if (!m.pack.open(path, err)) { std::fprintf(stderr, "dmtp5 open: %s\n", err.c_str()); return false; }
     if (!m.pack.read_sec1(err)) { std::fprintf(stderr, "dmtp5 read: %s\n", err.c_str()); return false; }
@@ -430,7 +735,8 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
         ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts,
                                     1, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st2);
         nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st2);
-        ncx::set_gguf_iq_experts(false);
+        if (m.gguf_mtp) ncx::set_gguf_iq_layer_codes(ncx::C_GGUF_MXFP4, ncx::C_GGUF_MXFP4);
+        ncx::set_gguf_iq_experts(m.gguf_mtp);
         ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st2);
         ncx::set_gguf_iq_experts(pack.is_gguf);
         nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, 1, LAT, EPS, st2);
@@ -462,7 +768,8 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
         ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts,
                                     1, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st);
         nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st);
-        ncx::set_gguf_iq_experts(false);
+        if (m.gguf_mtp) ncx::set_gguf_iq_layer_codes(ncx::C_GGUF_MXFP4, ncx::C_GGUF_MXFP4);
+        ncx::set_gguf_iq_experts(m.gguf_mtp);
         ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
         ncx::set_gguf_iq_experts(pack.is_gguf);
         nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, 1, LAT, EPS, st);
@@ -557,7 +864,8 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     bf16_linear(d_shortcut, l.gate, d_router, N, NEXP, H);
     ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts, N, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st);
     bf16_linear(d_shortcut, l.down, d_latent, N, LAT, H);
-    ncx::set_gguf_iq_experts(false);
+    if (m.gguf_mtp) ncx::set_gguf_iq_layer_codes(ncx::C_GGUF_MXFP4, ncx::C_GGUF_MXFP4);
+    ncx::set_gguf_iq_experts(m.gguf_mtp);
     ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
     ncx::set_gguf_iq_experts(pack.is_gguf);
     nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, N, LAT, EPS, st);

@@ -1767,6 +1767,7 @@ struct Engine {
     std::function<void(const char*, const void*, size_t)> sub_cb;  // debug (ncx ident): named intermediates of a layer, device pointer + bytes for all rows
     struct Mtp {
         bool loaded = false;
+        bool gguf_mtp = false;
         ncx::Pack pack;
         Layer l;  // the MTP block: dsa (no indexer), attn_norm, sc_norm, ffn_norm, gate, router_bias, down, up, shared experts
         bf16 *norm_e = nullptr, *norm_h = nullptr, *norm_out = nullptr;
@@ -6256,9 +6257,10 @@ int main(int argc, char** argv) {
         pe.want_golden = (taps == "golden");
         pe.want_hist = spec_arg > 0 || !dmtp_path.empty();  // DMTP loads history even with --spec 0; a plain dry-run stays unchanged
         if (!dmtp_path.empty()) {
+            const bool is_gguf_mtp = dmtp_path.size() >= 5 && dmtp_path.compare(dmtp_path.size() - 5, 5, ".gguf") == 0;
             const double p_bud = vram_cap > 0 ? std::min(plan_total > 0 ? plan_total : 94.97, vram_cap) : (plan_total > 0 ? plan_total : 94.97);
             const int hot_req = default_mtp_hot_experts(p_bud);
-            pe.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.36 : 1.07;  // excludes GDP rollback history (counted in want_hist)
+            pe.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.36 : (is_gguf_mtp ? 1.80 : 1.07);  // excludes GDP rollback history (counted in want_hist)
         }
         Engine::Plan p = pe.plan(plan_total > 0 ? plan_total : 94.97, vram_cap);
         std::printf("{\"context_gib\":%.3f,\"trunk_gib\":%.3f,\"state_gib\":%.3f,\"kv_max_gib\":%.3f,\"kv_elastic\":%s,\"scratch_gib\":%.3f,\"experts_gib\":%.3f,\"expert_mode\":\"%s\",\"pool_slots\":%d,\"planned_start_vram_gib\":%.3f,\"budget_gib\":%.2f}\n",
@@ -6334,10 +6336,11 @@ int main(int argc, char** argv) {
         size_t fb_m = 0, tb_m = 0;
         ncx_mem_info(&fb_m, &tb_m);
         const double m_bud = (vram_cap > 0 ? std::min(vram_cap, tb_m / 1073741824.0) : tb_m / 1073741824.0);
+        const bool is_gguf_mtp = dmtp_path.size() >= 5 && dmtp_path.compare(dmtp_path.size() - 5, 5, ".gguf") == 0;
         const int hot_req = default_mtp_hot_experts(m_bud);
-        // Adaptive MTP: all-512 (~1.07 GiB) on >=22 GiB cards; Hot-64 (~0.36 GiB) on <=16 GiB cards.
+        // Adaptive MTP: all-512 (~1.07 GiB Strata / ~1.80 GiB GGUF MXFP4) on >=22 GiB cards; Hot-64 (~0.36 GiB) on <=16 GiB cards.
         // GDP verify-window history (~9 MiB ver_fused) is reserved separately via want_hist / history_reserve.
-        e.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.36 : 1.07;
+        e.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.36 : (is_gguf_mtp ? 1.80 : 1.07);
     }
     if (cmd == "longctx") {
         // Reserve decode headroom when a requested checkpoint size equals --ctx (e.g. --ids 524288,1048576 --ctx 1048576 --gen 32).
