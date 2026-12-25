@@ -130,7 +130,8 @@ bool nc_f16w_linear_strided(cublasHandle_t handle,
 bool nc_bf16_linear_strided_reuse_a(cublasHandle_t handle,
                                     const __nv_bfloat16* W,
                                     __nv_bfloat16* C_row0, int ldc, int M, int N, int K,
-                                    cudaStream_t stream);
+                                    cudaStream_t stream,
+                                    const __nv_bfloat16* A_fill = nullptr);
 __half* nc_r2_f16_get_scratch(size_t* cap_halfs);
 #endif
 

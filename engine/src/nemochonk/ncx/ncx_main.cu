@@ -1296,6 +1296,28 @@ struct Engine {
             if (M <= 8) { ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st); return; }
             if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
 #if defined(STRATA_USE_HIP)
+            static const bool r2_sdot4_iq = [] {
+                const char* v = std::getenv("NCX_R2_SDOT4_IQ");
+                return v && std::atoi(v) != 0;
+            }();
+            if (r2_sdot4_iq && M >= 64 && ncx::is_s8p32_iq_code(w.code) && (w.K & 255) == 0 && (w.N & 3) == 0) {
+                size_t cap_h = 0;
+                __half* scr = nc_r2_f16_get_scratch(&cap_h);
+                const size_t xq_b = ((size_t)M * (size_t)w.K + 255u) & ~255u;
+                const size_t xs_b = (size_t)M * (size_t)(w.K >> 5) * sizeof(float);
+                const size_t wq_b = ((size_t)w.N * (size_t)w.K + 255u) & ~255u;
+                const size_t ws_b = (size_t)w.N * (size_t)(w.K >> 5) * sizeof(float);
+                const size_t wscr_b = std::max<size_t>(wscratch_elems, (size_t)w.N * (size_t)w.K) * sizeof(bf16);
+                if (scr && xq_b + xs_b <= cap_h * sizeof(__half) && wq_b + ws_b <= wscr_b) {
+                    int8_t* xq = reinterpret_cast<int8_t*>(scr);
+                    float* xs = reinterpret_cast<float*>(xq + xq_b);
+                    int8_t* wq = reinterpret_cast<int8_t*>(d_wscratch);
+                    float* wsc = reinterpret_cast<float*>(wq + wq_b);
+                    if (ncx::launch_quant_x_s8p32(x, M, w.K, false, CLAMP, xq, xs, st) &&
+                        ncx::launch_decode_iq_s8p32(w.code, w.raw, w.N, w.K, wq, wsc, st) &&
+                        ncx::launch_s8p32_gemm_bf16(xq, xs, wq, wsc, M, w.N, w.K, 0, y, st)) return;
+                }
+            }
             static const bool r2_f16_q = [] {
                 const char* v = std::getenv("NCX_R2_F16_GEMM");
                 return v && std::atoi(v) != 0;
@@ -1375,6 +1397,31 @@ struct Engine {
     void qlin_act(const QLin& w, bf16* x, int M, bf16* y) {
         if (w.is_iq()) {
             if (M <= 8) { ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, true, CLAMP, y, st); return; }
+#if defined(STRATA_USE_HIP)
+            static const bool r2_sdot4_iq_act = [] {
+                const char* v = std::getenv("NCX_R2_SDOT4_IQ");
+                return v && std::atoi(v) != 0;
+            }();
+            if (r2_sdot4_iq_act && M >= 64 && ncx::is_s8p32_iq_code(w.code) && (w.K & 255) == 0 && (w.N & 3) == 0) {
+                if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
+                size_t cap_h = 0;
+                __half* scr = nc_r2_f16_get_scratch(&cap_h);
+                const size_t xq_b = ((size_t)M * (size_t)w.K + 255u) & ~255u;
+                const size_t xs_b = (size_t)M * (size_t)(w.K >> 5) * sizeof(float);
+                const size_t wq_b = ((size_t)w.N * (size_t)w.K + 255u) & ~255u;
+                const size_t ws_b = (size_t)w.N * (size_t)(w.K >> 5) * sizeof(float);
+                const size_t wscr_b = std::max<size_t>(wscratch_elems, (size_t)w.N * (size_t)w.K) * sizeof(bf16);
+                if (scr && xq_b + xs_b <= cap_h * sizeof(__half) && wq_b + ws_b <= wscr_b) {
+                    int8_t* xq = reinterpret_cast<int8_t*>(scr);
+                    float* xs = reinterpret_cast<float*>(xq + xq_b);
+                    int8_t* wq = reinterpret_cast<int8_t*>(d_wscratch);
+                    float* wsc = reinterpret_cast<float*>(wq + wq_b);
+                    if (ncx::launch_quant_x_s8p32(x, M, w.K, true, CLAMP, xq, xs, st) &&
+                        ncx::launch_decode_iq_s8p32(w.code, w.raw, w.N, w.K, wq, wsc, st) &&
+                        ncx::launch_s8p32_gemm_bf16(xq, xs, wq, wsc, M, w.N, w.K, 0, y, st)) return;
+                }
+            }
+#endif
             nc_clamped_relu2_inplace(x, (int64_t)M * w.K, CLAMP, st);
             qlin(w, x, M, y);
             return;
@@ -4400,19 +4447,35 @@ int Engine::pick_victim(const std::vector<char>& protect, bool hot_region, uint3
 
 // Heat-density victim selection (lowest heat / slab_bytes among unprotected hot slots, tie-broken by LRU).
 int Engine::pick_victim_heat(const std::vector<char>& protect, uint32_t need) {
+    static std::vector<float> inv_b;
+    if (inv_b.size() != pack.experts.size()) {
+        inv_b.resize(pack.experts.size());
+        for (size_t i = 0; i < pack.experts.size(); ++i)
+            inv_b[i] = 1.0f / (float)std::max<uint32_t>(1u, pack.experts[i].bytes);
+    }
+    const uint32_t* caps = tier.slot_cap.data();
+    const int* sgs = tier.slot_g.data();
+    const float* heats = tier.heat.data();
+    const uint64_t* lasts = tier.last.data();
+    const char* prot = protect.data();
+    const uint64_t* pgen = slot_promo_gen.empty() ? nullptr : slot_promo_gen.data();
+    const size_t pgen_n = slot_promo_gen.size();
+    const uint64_t cur_pg = promo_gen;
+    const float* invp = inv_b.data();
+    const int nhi = tier.nhot_active;
     auto scan = [&](bool skip_homeless) -> int {
         int best = -1, best_any = -1;
-        double bs = 1e30, bs_any = 1e30;
+        float bs = 1e30f, bs_any = 1e30f;
         uint64_t bl = ~0ull, bl_any = ~0ull;
-        for (int s = 0; s < tier.nhot_active; ++s) {
-            if (protect[(size_t)s]) continue;
-            if ((size_t)s < slot_promo_gen.size() && slot_promo_gen[(size_t)s] == promo_gen) continue;
-            const uint32_t cap = tier.slot_cap[(size_t)s];
+        for (int s = 0; s < nhi; ++s) {
+            if (prot[s]) continue;
+            if (pgen && (size_t)s < pgen_n && pgen[s] == cur_pg) continue;
+            const uint32_t cap = caps[s];
             if (cap < need) continue;
-            const int gv = tier.slot_g[(size_t)s];
+            const int gv = sgs[s];
             if (skip_homeless && gv >= 0 && source_home(gv) == HOME_PACK) continue;
-            const double sc = gv < 0 ? -1.0 : (double)tier.heat[(size_t)gv] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gv].bytes);
-            const uint64_t lu = tier.last[(size_t)s];
+            const float sc = gv < 0 ? -1.0f : heats[gv] * invp[gv];
+            const uint64_t lu = lasts[s];
             if (cap == need) {
                 if (sc < bs || (sc == bs && lu < bl)) { bs = sc; bl = lu; best = s; }
             } else {
@@ -5076,27 +5139,68 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
                 qlin(g.w_in_parts[5], d_normed, 1, dst + DQ + DK + DV + DG + DD);
             } else {
 #if defined(STRATA_USE_HIP)
+                static const bool r2_sdot4_gdp = [] {
+                    const char* v = std::getenv("NCX_R2_SDOT4_IQ");
+                    return v && std::atoi(v) != 0;
+                }();
                 static const bool r2_f16_gdp = [] {
                     const char* v = std::getenv("NCX_R2_F16_GEMM");
                     return v && std::atoi(v) != 0;
                 }();
-                if (r2_f16_gdp && T >= 16 &&
+                if ((r2_sdot4_gdp || r2_f16_gdp) && T >= 16 &&
                     g.w_in_parts[0].is_iq() && g.w_in_parts[1].is_iq() && g.w_in_parts[2].is_iq() && g.w_in_parts[3].is_iq() &&
                     g.w_in_parts[4].bf && g.w_in_parts[5].bf) {
                     const int ns[6] = {DQ, DK, DV, DG, DD, DB};
                     const int offs[6] = {0, DQ, DQ + DK, DQ + DK + DV, DQ + DK + DV + DG, DQ + DK + DV + DG + DD};
                     const int ldc = DQ + DK + DV + DG + DD + DB;
+                    bool x_q_ready = false;
+                    int8_t* xq = nullptr;
+                    float* xs = nullptr;
+                    if (r2_sdot4_gdp && T >= 64 && (H & 255) == 0 && (ldc & 3) == 0) {
+                        size_t cap_h = 0;
+                        __half* scr = nc_r2_f16_get_scratch(&cap_h);
+                        const size_t xq_b = ((size_t)T * (size_t)H + 255u) & ~255u;
+                        const size_t xs_b = (size_t)T * (size_t)(H >> 5) * sizeof(float);
+                        if (scr && xq_b + xs_b <= cap_h * sizeof(__half)) {
+                            xq = reinterpret_cast<int8_t*>(scr);
+                            xs = reinterpret_cast<float*>(xq + xq_b);
+                            x_q_ready = ncx::launch_quant_x_s8p32(d_normed, T, H, false, CLAMP, xq, xs, st);
+                        }
+                    }
+                    bool done_part[4] = {false, false, false, false};
+                    if (x_q_ready) {
+                        for (int pi = 0; pi < 4; ++pi) {
+                            const QLin& w = g.w_in_parts[pi];
+                            if (!ncx::is_s8p32_iq_code(w.code) || w.K != H || (ns[pi] & 3) != 0) continue;
+                            if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
+                            const size_t wq_b = ((size_t)w.N * (size_t)w.K + 255u) & ~255u;
+                            const size_t ws_b = (size_t)w.N * (size_t)(w.K >> 5) * sizeof(float);
+                            const size_t wscr_b = std::max<size_t>(wscratch_elems, (size_t)w.N * (size_t)w.K) * sizeof(bf16);
+                            if (wq_b + ws_b <= wscr_b) {
+                                int8_t* wq = reinterpret_cast<int8_t*>(d_wscratch);
+                                float* wsc = reinterpret_cast<float*>(wq + wq_b);
+                                if (ncx::launch_decode_iq_s8p32(w.code, w.raw, w.N, w.K, wq, wsc, st) &&
+                                    ncx::launch_s8p32_gemm_bf16(xq, xs, wq, wsc, T, ns[pi], w.K, ldc, dst + offs[pi], st)) {
+                                    done_part[pi] = true;
+                                }
+                            }
+                        }
+                    }
                     bool ok = true;
+                    bool a16_ready = false;
                     for (int pi = 0; pi < 4 && ok; ++pi) {
+                        if (done_part[pi]) continue;
+                        if (!r2_f16_gdp) { ok = false; break; }
                         const QLin& w = g.w_in_parts[pi];
                         if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
                         __half* wf16 = reinterpret_cast<__half*>(d_wscratch);
                         ncx::launch_decode_f16(w.code, w.raw, w.N, w.K, false, nullptr, wf16, st);
-                        ok = nc_f16w_linear_strided(cb, d_normed, wf16, dst + offs[pi], ldc, T, ns[pi], w.K, pi > 0, st);
+                        ok = nc_f16w_linear_strided(cb, d_normed, wf16, dst + offs[pi], ldc, T, ns[pi], w.K, a16_ready, st);
+                        if (ok) a16_ready = true;
                     }
                     if (ok &&
-                        nc_bf16_linear_strided_reuse_a(cb, g.w_in_parts[4].bf, dst + offs[4], ldc, T, ns[4], H, st) &&
-                        nc_bf16_linear_strided_reuse_a(cb, g.w_in_parts[5].bf, dst + offs[5], ldc, T, ns[5], H, st)) {
+                        nc_bf16_linear_strided_reuse_a(cb, g.w_in_parts[4].bf, dst + offs[4], ldc, T, ns[4], H, st, a16_ready ? nullptr : d_normed) &&
+                        nc_bf16_linear_strided_reuse_a(cb, g.w_in_parts[5].bf, dst + offs[5], ldc, T, ns[5], H, st, nullptr)) {
                         return;
                     }
                 }

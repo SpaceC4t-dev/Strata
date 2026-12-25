@@ -563,12 +563,133 @@ __global__ void __launch_bounds__(256) k_gdp_in_q8q6_bf16_m1(
     }
 }
 
+template <int CODE, int RW>
+__device__ __forceinline__ void gdp_in_run_code(
+    const uint8_t* __restrict__ raw, int N, int nsb, int row0, int lane,
+    const int8_t* __restrict__ s_xq, const float* __restrict__ s_xsc, float (&acc)[RW]) {
+    constexpr int SBB = iq_sb_bytes(CODE);
+    #pragma unroll 1
+    for (int sbi = 0; sbi < nsb; ++sbi) {
+        const int2 xq = *reinterpret_cast<const int2*>(&s_xq[sbi * 256 + lane * 8]);
+        const float xs = s_xsc[sbi * 8 + (lane >> 2)];
+        int w0[RW], w1[RW];
+        float wsc[RW], wmin[RW];
+        #pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            const int row = min(row0 + r, N - 1);
+            const uint8_t* sb = raw + (static_cast<size_t>(row) * static_cast<size_t>(nsb) + static_cast<size_t>(sbi)) * static_cast<size_t>(SBB);
+            dec8_i8<CODE>(sb, lane, w0[r], w1[r], wsc[r], wmin[r]);
+        }
+        #pragma unroll
+        for (int r = 0; r < RW; ++r) acc[r] += dot8_dp4a<CODE>(w0[r], w1[r], wsc[r], wmin[r], xq, xs);
+    }
+}
+
+template <int RW>
+__global__ void __launch_bounds__(256) k_gdp_in_iq_bf16_m1(
+    int c0, const uint8_t* __restrict__ r0, int n0, int g0,
+    int c1, const uint8_t* __restrict__ r1, int n1, int g1,
+    int c2, const uint8_t* __restrict__ r2, int n2, int g2,
+    int c3, const uint8_t* __restrict__ r3, int n3, int g3,
+    const __nv_bfloat16* __restrict__ wd, int nd,
+    const __nv_bfloat16* __restrict__ wb, int nb,
+    const __nv_bfloat16* __restrict__ x, int K, __nv_bfloat16* __restrict__ dst) {
+    const int bx = static_cast<int>(blockIdx.x);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int b1 = g0;
+    const int b2 = b1 + g1;
+    const int b3 = b2 + g2;
+    const int b4 = b3 + g3;
+
+    if (bx >= b4) {
+        const int idx = (bx - b4) * 8 + warp;
+        if (idx >= nd + nb) return;
+        const bool is_b = (idx >= nd);
+        const int row = is_b ? (idx - nd) : idx;
+        const __nv_bfloat16* wr = (is_b ? wb : wd) + static_cast<size_t>(row) * static_cast<size_t>(K);
+        float acc = 0.0f;
+        for (int c = lane * 4; c < K; c += 128) {
+            const uint2 wv = *reinterpret_cast<const uint2*>(wr + c);
+            const uint2 xv = *reinterpret_cast<const uint2*>(x + c);
+            const __nv_bfloat16* wp = reinterpret_cast<const __nv_bfloat16*>(&wv);
+            const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(&xv);
+            acc = fmaf(__bfloat162float(wp[0]), __bfloat162float(xp[0]), acc);
+            acc = fmaf(__bfloat162float(wp[1]), __bfloat162float(xp[1]), acc);
+            acc = fmaf(__bfloat162float(wp[2]), __bfloat162float(xp[2]), acc);
+            acc = fmaf(__bfloat162float(wp[3]), __bfloat162float(xp[3]), acc);
+        }
+        const float v = wsum32(acc);
+        if (lane == 0) dst[n0 + n1 + n2 + n3 + idx] = __float2bfloat16_rn(v);
+        return;
+    }
+
+    int code, N, y_off, local_bx;
+    const uint8_t* raw;
+    if (bx < b1)      { code = c0; raw = r0; N = n0; y_off = 0;            local_bx = bx; }
+    else if (bx < b2) { code = c1; raw = r1; N = n1; y_off = n0;           local_bx = bx - b1; }
+    else if (bx < b3) { code = c2; raw = r2; N = n2; y_off = n0 + n1;      local_bx = bx - b2; }
+    else              { code = c3; raw = r3; N = n3; y_off = n0 + n1 + n2; local_bx = bx - b3; }
+
+    alignas(16) __shared__ int8_t s_xq[4096];
+    __shared__ float s_xsc[128];
+    const int nsb = K >> 8;
+
+    for (int sbi = warp; sbi < nsb; sbi += 8) {
+        const __nv_bfloat16* xm = x + sbi * 256 + lane * 8;
+        float v[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] = __bfloat162float(xm[k]);
+        int2 q2;
+        float sc;
+        quant8_sub32(v, q2, sc);
+        *reinterpret_cast<int2*>(&s_xq[sbi * 256 + lane * 8]) = q2;
+        if ((lane & 3) == 0) s_xsc[sbi * 8 + (lane >> 2)] = sc;
+    }
+    __syncthreads();
+
+    const int row0 = (local_bx * 8 + warp) * RW;
+    if (row0 >= N) return;
+
+    float acc[RW];
+    #pragma unroll
+    for (int r = 0; r < RW; ++r) acc[r] = 0.0f;
+
+    switch (code) {
+        case DC_IQ2_XS:  gdp_in_run_code<DC_IQ2_XS, RW>(raw, N, nsb, row0, lane, s_xq, s_xsc, acc); break;
+        case DC_IQ2_S:   gdp_in_run_code<DC_IQ2_S, RW>(raw, N, nsb, row0, lane, s_xq, s_xsc, acc); break;
+        case DC_IQ3_XXS: gdp_in_run_code<DC_IQ3_XXS, RW>(raw, N, nsb, row0, lane, s_xq, s_xsc, acc); break;
+        case DC_IQ3_S:   gdp_in_run_code<DC_IQ3_S, RW>(raw, N, nsb, row0, lane, s_xq, s_xsc, acc); break;
+        case DC_IQ4_XS:  gdp_in_run_code<DC_IQ4_XS, RW>(raw, N, nsb, row0, lane, s_xq, s_xsc, acc); break;
+        case DC_Q4_K:    gdp_in_run_code<DC_Q4_K, RW>(raw, N, nsb, row0, lane, s_xq, s_xsc, acc); break;
+        case DC_Q8_0:    gdp_in_run_code<DC_Q8_0, RW>(raw, N, nsb, row0, lane, s_xq, s_xsc, acc); break;
+        case DC_Q6_K:    gdp_in_run_code<DC_Q6_K, RW>(raw, N, nsb, row0, lane, s_xq, s_xsc, acc); break;
+        default: break;
+    }
+
+    #pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        if (row0 + r < N) {
+            const float v = wsum32(acc[r]);
+            if (lane == 0) dst[y_off + row0 + r] = cvt_out<__nv_bfloat16>(v);
+        }
+    }
+}
+
 inline bool launch_gdp_in_hip_m1(const int codes[4], const uint8_t* const raws[4], const int ns[4],
                                  const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
                                  const __nv_bfloat16* x, int K, __nv_bfloat16* dst, cudaStream_t st) {
     if (K <= 0 || K > 4096 || (K & 255) != 0) return false;
+    bool all_q8q6 = true;
     for (int i = 0; i < 4; ++i) {
-        if (codes[i] != DC_Q8_0 && codes[i] != DC_Q6_K) return false;
+        const int c = codes[i];
+        if (c != DC_Q8_0 && c != DC_Q6_K) {
+            all_q8q6 = false;
+            if (c != DC_IQ2_XS && c != DC_IQ2_S && c != DC_IQ3_XXS && c != DC_IQ3_S && c != DC_IQ4_XS && c != DC_Q4_K) {
+                return false;
+            }
+        }
     }
     static const int rw = [] {
         const char* v = std::getenv("NCX_HIP_M1_RW");
@@ -581,9 +702,15 @@ inline bool launch_gdp_in_hip_m1(const int codes[4], const uint8_t* const raws[4
     const int g3 = (ns[3] + R - 1) / R;
     const int gdb = (n_decay + n_beta + 7) / 8;
     const dim3 grid(static_cast<unsigned>(g0 + g1 + g2 + g3 + gdb));
-    if (rw >= 4)      k_gdp_in_q8q6_bf16_m1<4><<<grid, 256, 0, st>>>(codes[0], raws[0], ns[0], g0, codes[1], raws[1], ns[1], g1, codes[2], raws[2], ns[2], g2, codes[3], raws[3], ns[3], g3, w_decay, n_decay, w_beta, n_beta, x, K, dst);
-    else if (rw <= 1) k_gdp_in_q8q6_bf16_m1<1><<<grid, 256, 0, st>>>(codes[0], raws[0], ns[0], g0, codes[1], raws[1], ns[1], g1, codes[2], raws[2], ns[2], g2, codes[3], raws[3], ns[3], g3, w_decay, n_decay, w_beta, n_beta, x, K, dst);
-    else              k_gdp_in_q8q6_bf16_m1<2><<<grid, 256, 0, st>>>(codes[0], raws[0], ns[0], g0, codes[1], raws[1], ns[1], g1, codes[2], raws[2], ns[2], g2, codes[3], raws[3], ns[3], g3, w_decay, n_decay, w_beta, n_beta, x, K, dst);
+    if (all_q8q6) {
+        if (rw >= 4)      k_gdp_in_q8q6_bf16_m1<4><<<grid, 256, 0, st>>>(codes[0], raws[0], ns[0], g0, codes[1], raws[1], ns[1], g1, codes[2], raws[2], ns[2], g2, codes[3], raws[3], ns[3], g3, w_decay, n_decay, w_beta, n_beta, x, K, dst);
+        else if (rw <= 1) k_gdp_in_q8q6_bf16_m1<1><<<grid, 256, 0, st>>>(codes[0], raws[0], ns[0], g0, codes[1], raws[1], ns[1], g1, codes[2], raws[2], ns[2], g2, codes[3], raws[3], ns[3], g3, w_decay, n_decay, w_beta, n_beta, x, K, dst);
+        else              k_gdp_in_q8q6_bf16_m1<2><<<grid, 256, 0, st>>>(codes[0], raws[0], ns[0], g0, codes[1], raws[1], ns[1], g1, codes[2], raws[2], ns[2], g2, codes[3], raws[3], ns[3], g3, w_decay, n_decay, w_beta, n_beta, x, K, dst);
+    } else {
+        if (rw >= 4)      k_gdp_in_iq_bf16_m1<4><<<grid, 256, 0, st>>>(codes[0], raws[0], ns[0], g0, codes[1], raws[1], ns[1], g1, codes[2], raws[2], ns[2], g2, codes[3], raws[3], ns[3], g3, w_decay, n_decay, w_beta, n_beta, x, K, dst);
+        else if (rw <= 1) k_gdp_in_iq_bf16_m1<1><<<grid, 256, 0, st>>>(codes[0], raws[0], ns[0], g0, codes[1], raws[1], ns[1], g1, codes[2], raws[2], ns[2], g2, codes[3], raws[3], ns[3], g3, w_decay, n_decay, w_beta, n_beta, x, K, dst);
+        else              k_gdp_in_iq_bf16_m1<2><<<grid, 256, 0, st>>>(codes[0], raws[0], ns[0], g0, codes[1], raws[1], ns[1], g1, codes[2], raws[2], ns[2], g2, codes[3], raws[3], ns[3], g3, w_decay, n_decay, w_beta, n_beta, x, K, dst);
+    }
     return true;
 }
 
@@ -690,6 +817,43 @@ inline bool launch_decode_r4_bf16(int code, const uint8_t* src, int rows, int co
 }
 inline bool launch_decode_r4_f32(int code, const uint8_t* src, int rows, int cols, float* out, cudaStream_t st) {
     return launch_decode_r4<float>(code, src, rows, cols, out, st);
+}
+
+// ============================================================================
+// 2b. Fast Superblock-Parallel GGUF IQ/Q8_0 -> int8 + float per-32 Decoder (zero weight loss!)
+//     Used by opt-in NCX_R2_SDOT4_IQ=1 on RDNA2 (gfx103x).
+// ============================================================================
+template <int CODE>
+__global__ void __launch_bounds__(256) k_dec_iq_to_s8p32(
+    const uint8_t* __restrict__ src, int n_sb, int8_t* __restrict__ wq, float* __restrict__ wsc) {
+    const int sb_idx = static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    if (sb_idx >= n_sb) return;
+    const int lane = threadIdx.x & 31;
+    const uint8_t* sb = src + static_cast<size_t>(sb_idx) * static_cast<size_t>(iq_sb_bytes(CODE));
+    int w0 = 0, w1 = 0;
+    float sc = 0.0f, mn = 0.0f;
+    dec8_i8<CODE>(sb, lane, w0, w1, sc, mn);
+    *reinterpret_cast<int2*>(wq + static_cast<size_t>(sb_idx) * 256u + lane * 8) = make_int2(w0, w1);
+    if ((lane & 3) == 0) wsc[static_cast<size_t>(sb_idx) * 8u + (lane >> 2)] = sc;
+}
+
+inline bool is_s8p32_iq_code(int code) {
+    return code == DC_Q8_0 || code == DC_IQ4_XS || code == DC_IQ3_S || code == DC_IQ3_XXS || code == DC_GGUF_MXFP4;
+}
+
+inline bool launch_decode_iq_s8p32(int code, const uint8_t* src, int rows, int cols,
+                                   int8_t* wq, float* wsc, cudaStream_t st) {
+    if (!is_s8p32_iq_code(code) || !src || !wq || !wsc || (cols & 255) != 0) return false;
+    const int n_sb = static_cast<int>((static_cast<int64_t>(rows) * cols) >> 8);
+    const dim3 grid(static_cast<unsigned>((n_sb + 7) / 8));
+    switch (code) {
+        case DC_Q8_0:       k_dec_iq_to_s8p32<DC_Q8_0>      <<<grid, 256, 0, st>>>(src, n_sb, wq, wsc); return true;
+        case DC_IQ4_XS:     k_dec_iq_to_s8p32<DC_IQ4_XS>    <<<grid, 256, 0, st>>>(src, n_sb, wq, wsc); return true;
+        case DC_IQ3_S:      k_dec_iq_to_s8p32<DC_IQ3_S>     <<<grid, 256, 0, st>>>(src, n_sb, wq, wsc); return true;
+        case DC_IQ3_XXS:    k_dec_iq_to_s8p32<DC_IQ3_XXS>   <<<grid, 256, 0, st>>>(src, n_sb, wq, wsc); return true;
+        case DC_GGUF_MXFP4: k_dec_iq_to_s8p32<DC_GGUF_MXFP4><<<grid, 256, 0, st>>>(src, n_sb, wq, wsc); return true;
+        default: return false;
+    }
 }
 
 // ============================================================================

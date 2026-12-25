@@ -165,12 +165,16 @@ template <> struct IqDec32Avx2<DC_IQ2_S> {
     static constexpr int SBB = 82;
     static constexpr float K = 0.125f;
     static inline void decode(const uint8_t* sb, int ib, __m256i& g, __m256i& sgn, __m256i& sc) {
-        alignas(16) uint16_t sp[8];
-        grid_indices_avx2(sb + 2 + ib * 4, kHiSpreadIq.iq2s[sb[66 + ib]], sp);
-        g = _mm256_set_epi64x(static_cast<long long>(iqtab::iq2s_grid[sp[3]]),
-                              static_cast<long long>(iqtab::iq2s_grid[sp[2]]),
-                              static_cast<long long>(iqtab::iq2s_grid[sp[1]]),
-                              static_cast<long long>(iqtab::iq2s_grid[sp[0]]));
+        const uint8_t* q = sb + 2 + ib * 4;
+        const uint32_t hi = sb[66 + ib];
+        const uint32_t i0 = uint32_t(q[0]) | ((hi << 8) & 0x300u);
+        const uint32_t i1 = uint32_t(q[1]) | ((hi << 6) & 0x300u);
+        const uint32_t i2 = uint32_t(q[2]) | ((hi << 4) & 0x300u);
+        const uint32_t i3 = uint32_t(q[3]) | ((hi << 2) & 0x300u);
+        g = _mm256_set_epi64x(static_cast<long long>(iqtab::iq2s_grid[i3]),
+                              static_cast<long long>(iqtab::iq2s_grid[i2]),
+                              static_cast<long long>(iqtab::iq2s_grid[i1]),
+                              static_cast<long long>(iqtab::iq2s_grid[i0]));
         sgn = sgn_vec_at(sb + 34 + ib * 4);
         sc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kScaleVecsIq.s16[sb[74 + ib]]));
     }
@@ -198,12 +202,20 @@ template <> struct IqDec32Avx2<DC_IQ3_S> {
     static constexpr int SBB = 110;
     static constexpr float K = 1.0f;
     static inline void decode(const uint8_t* sb, int ib, __m256i& g, __m256i& sgn, __m256i& sc) {
-        alignas(16) uint16_t sp[8];
-        grid_indices_avx2(sb + 2 + ib * 8, kHiSpreadIq.iq3s[sb[66 + ib]], sp);
-        g = _mm256_set_epi32(static_cast<int>(iqtab::iq3s_grid[sp[7]]), static_cast<int>(iqtab::iq3s_grid[sp[6]]),
-                             static_cast<int>(iqtab::iq3s_grid[sp[5]]), static_cast<int>(iqtab::iq3s_grid[sp[4]]),
-                             static_cast<int>(iqtab::iq3s_grid[sp[3]]), static_cast<int>(iqtab::iq3s_grid[sp[2]]),
-                             static_cast<int>(iqtab::iq3s_grid[sp[1]]), static_cast<int>(iqtab::iq3s_grid[sp[0]]));
+        const uint8_t* q = sb + 2 + ib * 8;
+        const uint32_t hi = sb[66 + ib];
+        const uint32_t i0 = uint32_t(q[0]) | ((hi << 8) & 0x100u);
+        const uint32_t i1 = uint32_t(q[1]) | ((hi << 7) & 0x100u);
+        const uint32_t i2 = uint32_t(q[2]) | ((hi << 6) & 0x100u);
+        const uint32_t i3 = uint32_t(q[3]) | ((hi << 5) & 0x100u);
+        const uint32_t i4 = uint32_t(q[4]) | ((hi << 4) & 0x100u);
+        const uint32_t i5 = uint32_t(q[5]) | ((hi << 3) & 0x100u);
+        const uint32_t i6 = uint32_t(q[6]) | ((hi << 2) & 0x100u);
+        const uint32_t i7 = uint32_t(q[7]) | ((hi << 1) & 0x100u);
+        g = _mm256_set_epi32(static_cast<int>(iqtab::iq3s_grid[i7]), static_cast<int>(iqtab::iq3s_grid[i6]),
+                             static_cast<int>(iqtab::iq3s_grid[i5]), static_cast<int>(iqtab::iq3s_grid[i4]),
+                             static_cast<int>(iqtab::iq3s_grid[i3]), static_cast<int>(iqtab::iq3s_grid[i2]),
+                             static_cast<int>(iqtab::iq3s_grid[i1]), static_cast<int>(iqtab::iq3s_grid[i0]));
         sgn = sgn_vec_at(sb + 74 + ib * 4);
         const uint8_t s = sb[106 + (ib >> 1)];
         const int si = (ib & 1) ? (s >> 4) : (s & 15);

@@ -1530,6 +1530,21 @@ bool launch_s8_sdot4_gemm_bf16(const int8_t* wq, const float* wsc, const __nv_bf
                                __nv_bfloat16* y, void* scr, size_t scr_bytes, cudaStream_t st) {
     return s8r2::launch_s8_sdot4_gemm_bf16_impl(wq, wsc, x, M, N, K, fwht, act, clamp_scale, y, scr, scr_bytes, st);
 }
+bool is_s8p32_iq_code(int code) {
+    return hipiq::is_s8p32_iq_code(code);
+}
+bool launch_quant_x_s8p32(const __nv_bfloat16* x, int M, int K, bool act, float clamp_scale,
+                          int8_t* xq, float* xs, cudaStream_t st) {
+    return s8r2::launch_quant_x_s8p32_impl(x, M, K, act, clamp_scale, xq, xs, st);
+}
+bool launch_decode_iq_s8p32(int code, const uint8_t* src, int rows, int cols,
+                            int8_t* wq, float* wsc, cudaStream_t st) {
+    return hipiq::launch_decode_iq_s8p32(code, src, rows, cols, wq, wsc, st);
+}
+bool launch_s8p32_gemm_bf16(const int8_t* xq, const float* xs, const int8_t* wq, const float* wsc,
+                            int M, int N, int K, int ldc, __nv_bfloat16* y, cudaStream_t st) {
+    return s8r2::launch_s8p32_gemm_bf16_impl(xq, xs, wq, wsc, M, N, K, ldc, y, st);
+}
 #endif
 
 // nc-fastmtp: the indexer's top-k rows come out of k_dsa_radix_topk / k_dsa_emit11 in the order threads won an atomicAdd, so the

@@ -1498,7 +1498,8 @@ bool nc_f16w_linear_strided(cublasHandle_t handle,
 bool nc_bf16_linear_strided_reuse_a(cublasHandle_t handle,
                                     const __nv_bfloat16* W,
                                     __nv_bfloat16* C_row0, int ldc, int M, int N, int K,
-                                    cudaStream_t stream) {
+                                    cudaStream_t stream,
+                                    const __nv_bfloat16* A_fill) {
     cublasSetStream(handle, stream);
     const float alpha = 1.0f, beta = 0.0f;
     size_t cap = 0;
@@ -1511,6 +1512,10 @@ bool nc_bf16_linear_strided_reuse_a(cublasHandle_t handle,
     __half* a_f16 = scr;
     __half* c_f16 = a_f16 + na;
     __half* w_f16 = c_f16 + nc;
+    if (A_fill) {
+        if ((reinterpret_cast<uintptr_t>(A_fill) & 7) != 0) return false;
+        k_bf16_to_f16_clamp4<<<(int)((((na + 3) >> 2) + 255) / 256), 256, 0, stream>>>(A_fill, a_f16, na);
+    }
     k_bf16_to_f16_clamp4<<<(int)((((nw + 3) >> 2) + 255) / 256), 256, 0, stream>>>(W, w_f16, nw);
     nc_check_cublas(cublasGemmEx(handle,
                  CUBLAS_OP_T, CUBLAS_OP_N,

@@ -34,6 +34,13 @@ void launch_dequant_q8_f16(const int8_t* q, const float* sc, int N, int K, bool 
 bool launch_s8_sdot4_gemm_bf16(const int8_t* wq, const float* wsc, const __nv_bfloat16* x,
                                int M, int N, int K, bool fwht, bool act, float clamp_scale,
                                __nv_bfloat16* y, void* scr, size_t scr_bytes, cudaStream_t st);
+bool is_s8p32_iq_code(int code);
+bool launch_quant_x_s8p32(const __nv_bfloat16* x, int M, int K, bool act, float clamp_scale,
+                          int8_t* xq, float* xs, cudaStream_t st);
+bool launch_decode_iq_s8p32(int code, const uint8_t* src, int rows, int cols,
+                            int8_t* wq, float* wsc, cudaStream_t st);
+bool launch_s8p32_gemm_bf16(const int8_t* xq, const float* xs, const int8_t* wq, const float* wsc,
+                            int M, int N, int K, int ldc, __nv_bfloat16* y, cudaStream_t st);
 #endif
 void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p, float* out,
                        cudaStream_t st);
