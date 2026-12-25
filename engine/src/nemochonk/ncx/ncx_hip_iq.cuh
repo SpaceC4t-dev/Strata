@@ -857,6 +857,58 @@ inline bool launch_decode_iq_s8p32(int code, const uint8_t* src, int rows, int c
 }
 
 // ============================================================================
+// 2c. Fast Compile-Time-Templated GGUF IQ/K/Q8 -> FP16 Decoder (16B coalesced uint4 writes)
+//     Replaces runtime-switch scalar k_decode_iq_mat<__half> for pure FP16 prefill (SDOT4=0).
+// ============================================================================
+template <int CODE>
+__global__ void __launch_bounds__(256) k_dec_iq_f16_r2(
+    const uint8_t* __restrict__ src, int n_sb, __half* __restrict__ out) {
+    const int sb_idx = static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    if (sb_idx >= n_sb) return;
+    const int lane = threadIdx.x & 31;
+    const uint8_t* sb = src + static_cast<size_t>(sb_idx) * static_cast<size_t>(iq_sb_bytes(CODE));
+    int w0 = 0, w1 = 0;
+    float wsc = 0.0f, wmin = 0.0f;
+    dec8_i8<CODE>(sb, lane, w0, w1, wsc, wmin);
+    const int8_t* a0 = reinterpret_cast<const int8_t*>(&w0);
+    const int8_t* a1 = reinterpret_cast<const int8_t*>(&w1);
+    __half h[8];
+    if constexpr (CODE == DC_Q4_K || CODE == DC_Q2_K) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            h[k]     = __float2half_rn(fminf(fmaxf(fmaf(wsc, static_cast<float>(static_cast<uint8_t>(a0[k])), -wmin), -65504.0f), 65504.0f));
+            h[k + 4] = __float2half_rn(fminf(fmaxf(fmaf(wsc, static_cast<float>(static_cast<uint8_t>(a1[k])), -wmin), -65504.0f), 65504.0f));
+        }
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            h[k]     = __float2half_rn(fminf(fmaxf(wsc * static_cast<float>(a0[k]), -65504.0f), 65504.0f));
+            h[k + 4] = __float2half_rn(fminf(fmaxf(wsc * static_cast<float>(a1[k]), -65504.0f), 65504.0f));
+        }
+    }
+    *reinterpret_cast<uint4*>(out + static_cast<size_t>(sb_idx) * 256u + lane * 8) = *reinterpret_cast<const uint4*>(h);
+}
+
+inline bool launch_decode_iq_f16_r2(int code, const uint8_t* src, int n_sb, __half* out, cudaStream_t st) {
+    if (!src || !out || n_sb <= 0) return false;
+    const dim3 grid(static_cast<unsigned>((n_sb + 7) / 8));
+    switch (code) {
+        case DC_IQ2_XXS:    k_dec_iq_f16_r2<DC_IQ2_XXS>   <<<grid, 256, 0, st>>>(src, n_sb, out); return true;
+        case DC_IQ2_XS:     k_dec_iq_f16_r2<DC_IQ2_XS>    <<<grid, 256, 0, st>>>(src, n_sb, out); return true;
+        case DC_IQ2_S:      k_dec_iq_f16_r2<DC_IQ2_S>     <<<grid, 256, 0, st>>>(src, n_sb, out); return true;
+        case DC_IQ3_XXS:    k_dec_iq_f16_r2<DC_IQ3_XXS>   <<<grid, 256, 0, st>>>(src, n_sb, out); return true;
+        case DC_IQ3_S:      k_dec_iq_f16_r2<DC_IQ3_S>     <<<grid, 256, 0, st>>>(src, n_sb, out); return true;
+        case DC_IQ4_XS:     k_dec_iq_f16_r2<DC_IQ4_XS>    <<<grid, 256, 0, st>>>(src, n_sb, out); return true;
+        case DC_Q4_K:       k_dec_iq_f16_r2<DC_Q4_K>      <<<grid, 256, 0, st>>>(src, n_sb, out); return true;
+        case DC_Q2_K:       k_dec_iq_f16_r2<DC_Q2_K>      <<<grid, 256, 0, st>>>(src, n_sb, out); return true;
+        case DC_Q6_K:       k_dec_iq_f16_r2<DC_Q6_K>      <<<grid, 256, 0, st>>>(src, n_sb, out); return true;
+        case DC_Q8_0:       k_dec_iq_f16_r2<DC_Q8_0>      <<<grid, 256, 0, st>>>(src, n_sb, out); return true;
+        case DC_GGUF_MXFP4: k_dec_iq_f16_r2<DC_GGUF_MXFP4><<<grid, 256, 0, st>>>(src, n_sb, out); return true;
+        default: return false;
+    }
+}
+
+// ============================================================================
 // 3. Wave32 DP4A Single-Pair Routed Experts (W1 with fused relu^2 + q32 epilogue, W2)
 //    Stores quantized intermediate activations directly inside existing sc.h:
 //      pair p slot [p*4096 floats = 16384 B]:

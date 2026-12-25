@@ -291,6 +291,7 @@ __global__ void k_decode_iq_mat(int code, const uint8_t* __restrict__ src, int n
 namespace hipiq {
 bool launch_decode_r4_bf16(int code, const uint8_t* src, int rows, int cols, __nv_bfloat16* out, cudaStream_t st);
 bool launch_decode_r4_f32(int code, const uint8_t* src, int rows, int cols, float* out, cudaStream_t st);
+bool launch_decode_iq_f16_r2(int code, const uint8_t* src, int n_sb, __half* out, cudaStream_t st);
 }
 #else
 #include "ncx_iq_repack.cuh"
@@ -317,6 +318,7 @@ void launch_decode_f16(int code, const uint8_t* src, int rows, int cols, bool fw
                        __half* out, cudaStream_t st) {
     if (is_gguf_iq_code(code) && !fwht && (cols & 255) == 0) {
         const int n_sb = (int)(((size_t)rows * (size_t)cols) >> 8);
+        if (hipiq::launch_decode_iq_f16_r2(code, src, n_sb, out, st)) return;
         k_decode_iq_mat<__half><<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, out);
         return;
     }

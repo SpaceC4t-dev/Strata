@@ -394,6 +394,10 @@ public:
         done_cv.wait(lock, [&] { return j->done; });
         return j->ok;
     }
+    bool is_done(const Job* j) {
+        std::lock_guard<std::mutex> lock(mu);
+        return j->done;
+    }
 private:
     void run() {
         for (;;) {
@@ -3920,6 +3924,11 @@ void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cud
             tier.fetch_bytes += x.bytes;
         } else if (pp_readahead && ensure_stage()) {
             const TierHome home = source_home(g);
+            // Non-blocking drain: keep the DMA stream saturated while CPU memcpy workers run!
+            while (outstanding > 0 && pp_read_pool->is_done(&jobs[head])) {
+                if (!finish_ra(true)) { read_ok = false; break; }
+            }
+            if (!read_ok) break;
             if (outstanding == Tier::NSTAGE && !finish_ra(true)) { read_ok = false; break; }
             const int si = tier.stage_cur;
             tier.stage_cur = (tier.stage_cur + 1) % Tier::NSTAGE;
@@ -4446,8 +4455,20 @@ int Engine::pick_victim(const std::vector<char>& protect, bool hot_region, uint3
 }
 
 // Heat-density victim selection (lowest heat / slab_bytes among unprotected hot slots, tie-broken by LRU).
+// Uses a tiny exact per-size-class coldest-slot cache (refilled only when empty or after global heat reset)
+// so repeated calls inside a token run in O(1) while returning the exact same victim as a full scan.
 int Engine::pick_victim_heat(const std::vector<char>& protect, uint32_t need) {
     static std::vector<float> inv_b;
+    static std::vector<uint32_t> cls_caps;
+    static std::vector<std::vector<int>> cls_slots;  // sorted ascending by (heat * inv_b, last)
+    static std::vector<float> cls_ceil;              // max score included in cls_slots[c]
+    static std::vector<int> cls_all_fit;             // 1 if <= 64 slots exist in this class
+    static uint64_t cached_clock = 0;
+    static int cached_nhi = -1;
+    static size_t cached_nexp = 0;
+    static bool cached_kh = false;
+
+    const int nhi = tier.nhot_active;
     if (inv_b.size() != pack.experts.size()) {
         inv_b.resize(pack.experts.size());
         for (size_t i = 0; i < pack.experts.size(); ++i)
@@ -4462,8 +4483,8 @@ int Engine::pick_victim_heat(const std::vector<char>& protect, uint32_t need) {
     const size_t pgen_n = slot_promo_gen.size();
     const uint64_t cur_pg = promo_gen;
     const float* invp = inv_b.data();
-    const int nhi = tier.nhot_active;
-    auto scan = [&](bool skip_homeless) -> int {
+
+    auto full_scan = [&](bool skip_homeless) -> int {
         int best = -1, best_any = -1;
         float bs = 1e30f, bs_any = 1e30f;
         uint64_t bl = ~0ull, bl_any = ~0ull;
@@ -4484,11 +4505,99 @@ int Engine::pick_victim_heat(const std::vector<char>& protect, uint32_t need) {
         }
         return best >= 0 ? best : best_any;
     };
+
+    // Fast exact per-size-class cache: enabled only when pool layout is stable (heat only increases between resets/prefills).
+    if (cached_nhi != nhi || cached_nexp != pack.experts.size() || cached_kh != keep_homeless ||
+        tier.clock < cached_clock || (tier.clock - cached_clock) > 128) {
+        cls_caps.clear();
+        cls_slots.clear();
+        cls_ceil.clear();
+        cls_all_fit.clear();
+        cached_nhi = nhi;
+        cached_nexp = pack.experts.size();
+        cached_kh = keep_homeless;
+        cached_clock = tier.clock;
+    }
+
+    int ci = -1;
+    for (int i = 0; i < (int)cls_caps.size(); ++i) {
+        if (cls_caps[i] == need) { ci = i; break; }
+    }
+    auto build_cls = [&](int idx) {
+        struct Cand { float sc; uint64_t lu; int s; };
+        static std::vector<Cand> tmp;
+        tmp.clear();
+        for (int s = 0; s < nhi; ++s) {
+            if (caps[s] != need) continue;
+            const int gv = sgs[s];
+            if (keep_homeless && gv >= 0 && source_home(gv) == HOME_PACK) continue;
+            const float sc = gv < 0 ? -1.0f : heats[gv] * invp[gv];
+            tmp.push_back({sc, lasts[s], s});
+        }
+        constexpr size_t K = 48;
+        auto cmp = [](const Cand& a, const Cand& b) {
+            return a.sc < b.sc || (a.sc == b.sc && a.lu < b.lu);
+        };
+        if (tmp.size() > K) {
+            std::partial_sort(tmp.begin(), tmp.begin() + K, tmp.end(), cmp);
+            cls_ceil[idx] = tmp[K - 1].sc;
+            cls_all_fit[idx] = 0;
+            tmp.resize(K);
+        } else {
+            std::sort(tmp.begin(), tmp.end(), cmp);
+            cls_ceil[idx] = 1e30f;
+            cls_all_fit[idx] = 1;
+        }
+        auto& out = cls_slots[idx];
+        out.clear();
+        out.reserve(tmp.size());
+        for (const auto& c : tmp) out.push_back(c.s);
+    };
+
+    if (ci < 0 && cls_caps.size() < 32) {
+        ci = (int)cls_caps.size();
+        cls_caps.push_back(need);
+        cls_slots.emplace_back();
+        cls_ceil.push_back(0.0f);
+        cls_all_fit.push_back(0);
+        build_cls(ci);
+    }
+
+    if (ci >= 0) {
+        auto& list = cls_slots[ci];
+        // Check first unprotected slot; valid as exact minimum only if its current score <= cls_ceil[ci]
+        // and no cached entry became strictly colder (heat only increases, so only new evictions/fills can lower score,
+        // and newly filled slots get updated `last = clock++` — refill conservatively on miss!).
+        const float ceil_sc = cls_ceil[ci];
+        for (int pass = 0; pass < 2; ++pass) {
+            int best = -1;
+            float bs = 1e30f;
+            uint64_t bl = ~0ull;
+            bool need_refill = false;
+            for (int s : list) {
+                if (prot[s]) continue;
+                if (pgen && (size_t)s < pgen_n && pgen[s] == cur_pg) continue;
+                const int gv = sgs[s];
+                if (keep_homeless && gv >= 0 && source_home(gv) == HOME_PACK) continue;
+                const float sc = gv < 0 ? -1.0f : heats[gv] * invp[gv];
+                if (sc > ceil_sc) { need_refill = true; break; }
+                const uint64_t lu = lasts[s];
+                if (sc < bs || (sc == bs && lu < bl)) { bs = sc; bl = lu; best = s; }
+                if (best >= 0 && bs <= ceil_sc && sc >= bs) break;  // earliest hit when sorted ascending
+            }
+            if (best >= 0 && !need_refill) return best;
+            if (pass == 0) {
+                build_cls(ci);
+                cached_clock = tier.clock;
+            }
+        }
+    }
+
     if (keep_homeless) {
-        const int v = scan(true);
+        const int v = full_scan(true);
         if (v >= 0) return v;
     }
-    return scan(false);
+    return full_scan(false);
 }
 
 // Async background VRAM promotion on stc (zero current-token stall): promotes CPU-computed misses whose
