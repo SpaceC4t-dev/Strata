@@ -8328,8 +8328,9 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         for (int gi = g0; gi < g0 + gn; ++gi) {
             const PPStgGroup& grp = pp_stg_groups[(size_t)gi];
             off_cnt += grp.gs.size();
-            while (next_stg <= gi) issue_stg();
+            while (!pp_bg && next_stg <= gi) issue_stg();
             const int h = grp.half;
+            bg_wait_cp(gi);
             CK(cudaStreamWaitEvent(st, ev_cp[h], 0));
             if (lm_prof) { CK(cudaEventRecord(lme[3], st)); lm_t_wait += ev_ms(lme[2], lme[3]); }
             const ncx::ExpDesc* d_tab_g = d_pp_stg_tabs + (size_t)gi * NEXP;
