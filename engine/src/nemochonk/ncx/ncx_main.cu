@@ -8025,8 +8025,24 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         bg_cv.notify_all();
         bg_thr.join();
     };
+    static const bool skip_m0_stg = std::getenv("NCX_SKIP_M0_STG") && std::atoi(std::getenv("NCX_SKIP_M0_STG")) != 0;
+    std::vector<int> stg_ms;
+    std::vector<std::array<uint8_t, NEXP>> routed_used;
+    std::unique_ptr<std::atomic<uint8_t>[]> routed_ready;
+    std::atomic<size_t> skipped_m0_cnt{0};
+    if (skip_m0_stg && n_stg > 0) {
+        stg_ms.assign((size_t)n_stg, -1);
+        for (int ms = 0; ms < (int)pp_layer_g0.size(); ++ms) {
+            const int g0 = pp_layer_g0[(size_t)ms], gn = pp_layer_gn[(size_t)ms];
+            for (int gi = g0; gi < g0 + gn; ++gi) stg_ms[(size_t)gi] = ms;
+        }
+        routed_used.resize(pp_layer_g0.size());
+        routed_ready.reset(new std::atomic<uint8_t>[pp_layer_g0.size()]);
+        for (size_t ms = 0; ms < pp_layer_g0.size(); ++ms) routed_ready[ms].store(0, std::memory_order_relaxed);
+    }
     if (pp_bg && n_stg > 0) {
         bg_thr = std::thread([&]() {
+            std::vector<int> f_gs, f_slots;
             for (int gi = 0; gi < n_stg; ++gi) {
                 const PPStgGroup& grp = pp_stg_groups[(size_t)gi];
                 const int h = grp.half;
@@ -8037,10 +8053,29 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
                     bg_comp_ready[h] = 0;
                 }
                 if (gi >= 2 || pp_super_had_prev) CK(cudaStreamWaitEvent(stc, ev_comp[h], 0));
-                if (!nocopy) fetch_experts_batch(grp.gs.data(), grp.slots.data(), (int)grp.gs.size(), stc);
+                if (!nocopy) {
+                    const int ms = skip_m0_stg ? stg_ms[(size_t)gi] : -1;
+                    if (skip_m0_stg && ms >= 0 && routed_ready[(size_t)ms].load(std::memory_order_acquire)) {
+                        f_gs.clear(); f_slots.clear();
+                        f_gs.reserve(grp.gs.size()); f_slots.reserve(grp.slots.size());
+                        for (size_t j = 0; j < grp.gs.size(); ++j) {
+                            if (routed_used[(size_t)ms][(size_t)(grp.gs[j] % NEXP)]) {
+                                f_gs.push_back(grp.gs[j]);
+                                f_slots.push_back(grp.slots[j]);
+                            } else {
+                                skipped_m0_cnt.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                        if (!f_gs.empty()) fetch_experts_batch(f_gs.data(), f_slots.data(), (int)f_gs.size(), stc);
+                        tier.misses += f_gs.size();
+                        tier.scratch_fetch += f_gs.size();
+                    } else {
+                        fetch_experts_batch(grp.gs.data(), grp.slots.data(), (int)grp.gs.size(), stc);
+                        tier.misses += grp.gs.size();
+                        tier.scratch_fetch += grp.gs.size();
+                    }
+                }
                 for (int s : grp.slots) if (s + 1 > pp_stg_used_hi) pp_stg_used_hi = s + 1;
-                tier.misses += grp.gs.size();
-                tier.scratch_fetch += grp.gs.size();
                 CK(cudaEventRecord(ev_cp[h], stc));
                 {
                     std::lock_guard<std::mutex> lk(bg_mu);
@@ -8134,6 +8169,9 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             CK(cudaEventSynchronize(ev_super_ly[(li - 2) & 1]));
             if (!layer_cb(li - 1, nl)) {
                 bg_join();
+    if (skip_m0_stg) {
+        std::fprintf(stderr, "[skip-m0] skipped %zu unused expert staging copies\n", skipped_m0_cnt.load());
+    }
                 CK(cudaStreamSynchronize(st));
                 CK(cudaStreamSynchronize(stc));
                 d_streams = saved_streams;
@@ -8253,6 +8291,15 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         if (lm_prof) { CK(cudaEventRecord(lme[1], st)); lm_t_b1 += ev_ms(lme[0], lme[1]); }
         else if (lm_sync) { CK(cudaStreamSynchronize(st)); }
         static const bool route_prof = std::getenv("NCX_ROUTE_PROF") && std::atoi(std::getenv("NCX_ROUTE_PROF")) != 0;
+        if (skip_m0_stg && !route_prof && l.moe_slot >= 0 && (size_t)l.moe_slot < routed_used.size()) {
+            std::vector<int32_t> h_ids((size_t)M_tot * TOPK);
+            CK(cudaMemcpyAsync(h_ids.data(), d_lm_ids, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            auto& u = routed_used[(size_t)l.moe_slot];
+            u.fill(0);
+            for (int32_t e : h_ids) if (e >= 0 && e < NEXP) u[(size_t)e] = 1;
+            routed_ready[(size_t)l.moe_slot].store(1, std::memory_order_release);
+        }
         if (route_prof) {
             std::vector<int32_t> h_ids((size_t)M_tot * TOPK);
             std::vector<float> h_wts((size_t)M_tot * TOPK);
@@ -8499,6 +8546,9 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         for (int i = 0; i < 4; ++i) (void)cudaEventDestroy(mxe[i]);
     }
     bg_join();
+    if (skip_m0_stg) {
+        std::fprintf(stderr, "[skip-m0] skipped %zu unused expert staging copies\n", skipped_m0_cnt.load());
+    }
     d_streams = saved_streams;
     if (want_last_logits) {
         const SuperChunk& last_c = chunks.back();
@@ -9977,6 +10027,15 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo, bool x_prequant, bool* wo_pr
         ncx::launch_gdp_prefill_fused(d_gdp_fused, state.q_conv, state.k_conv, state.v_conv, g.conv_w, g.A_log, g.dt_bias,
                                       state.ssm, g.o_norm, d_gdp_o, d_gdp_onorm, d_gdp_wy, gdp_wy_bytes,
                                       T, gh_l, -1e30f, EPS, st);
+        if (do_gp) {
+            CK(cudaEventRecord(gpe[2], st));
+            CK(cudaEventSynchronize(gpe[2]));
+            float m0 = 0.f, m1 = 0.f;
+            CK(cudaEventElapsedTime(&m0, gpe[0], gpe[1]));
+            CK(cudaEventElapsedTime(&m1, gpe[1], gpe[2]));
+            gp_in += m0; gp_pp += m1; ++gp_n;
+            if ((gp_n % 80) == 0) std::fprintf(stderr, "[gdp-sub] n=%d: w_in=%.1fms fast_pp=%.1fms (sum=%.1fms)\n", gp_n, gp_in, gp_pp, gp_in + gp_pp);
+        }
         pmark("g_fast_pp");
         if (skip_wo) return;
         qlin(g.wo, d_gdp_onorm, T, d_mixer);
