@@ -166,12 +166,16 @@ template <> struct IqDec32Avx2<DC_IQ2_S> {
     static constexpr int SBB = 82;
     static constexpr float K = 0.125f;
     static inline void decode(const uint8_t* sb, int ib, __m256i& g, __m256i& sgn, __m256i& sc) {
-        alignas(16) uint16_t sp[8];
-        grid_indices_avx2(sb + 2 + ib * 4, kHiSpreadIq.iq2s[sb[66 + ib]], sp);
-        g = _mm256_set_epi64x(static_cast<long long>(iqtab::iq2s_grid[sp[3]]),
-                              static_cast<long long>(iqtab::iq2s_grid[sp[2]]),
-                              static_cast<long long>(iqtab::iq2s_grid[sp[1]]),
-                              static_cast<long long>(iqtab::iq2s_grid[sp[0]]));
+        const uint8_t* q = sb + 2 + ib * 4;
+        const uint32_t hi = sb[66 + ib];
+        const uint32_t i0 = uint32_t(q[0]) | ((hi << 8) & 0x300u);
+        const uint32_t i1 = uint32_t(q[1]) | ((hi << 6) & 0x300u);
+        const uint32_t i2 = uint32_t(q[2]) | ((hi << 4) & 0x300u);
+        const uint32_t i3 = uint32_t(q[3]) | ((hi << 2) & 0x300u);
+        g = _mm256_set_epi64x(static_cast<long long>(iqtab::iq2s_grid[i3]),
+                              static_cast<long long>(iqtab::iq2s_grid[i2]),
+                              static_cast<long long>(iqtab::iq2s_grid[i1]),
+                              static_cast<long long>(iqtab::iq2s_grid[i0]));
         sgn = sgn_vec_at(sb + 34 + ib * 4);
         sc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kScaleVecsIq.s16[sb[74 + ib]]));
     }
@@ -199,12 +203,20 @@ template <> struct IqDec32Avx2<DC_IQ3_S> {
     static constexpr int SBB = 110;
     static constexpr float K = 1.0f;
     static inline void decode(const uint8_t* sb, int ib, __m256i& g, __m256i& sgn, __m256i& sc) {
-        alignas(16) uint16_t sp[8];
-        grid_indices_avx2(sb + 2 + ib * 8, kHiSpreadIq.iq3s[sb[66 + ib]], sp);
-        g = _mm256_set_epi32(static_cast<int>(iqtab::iq3s_grid[sp[7]]), static_cast<int>(iqtab::iq3s_grid[sp[6]]),
-                             static_cast<int>(iqtab::iq3s_grid[sp[5]]), static_cast<int>(iqtab::iq3s_grid[sp[4]]),
-                             static_cast<int>(iqtab::iq3s_grid[sp[3]]), static_cast<int>(iqtab::iq3s_grid[sp[2]]),
-                             static_cast<int>(iqtab::iq3s_grid[sp[1]]), static_cast<int>(iqtab::iq3s_grid[sp[0]]));
+        const uint8_t* q = sb + 2 + ib * 8;
+        const uint32_t hi = sb[66 + ib];
+        const uint32_t i0 = uint32_t(q[0]) | ((hi << 8) & 0x100u);
+        const uint32_t i1 = uint32_t(q[1]) | ((hi << 7) & 0x100u);
+        const uint32_t i2 = uint32_t(q[2]) | ((hi << 6) & 0x100u);
+        const uint32_t i3 = uint32_t(q[3]) | ((hi << 5) & 0x100u);
+        const uint32_t i4 = uint32_t(q[4]) | ((hi << 4) & 0x100u);
+        const uint32_t i5 = uint32_t(q[5]) | ((hi << 3) & 0x100u);
+        const uint32_t i6 = uint32_t(q[6]) | ((hi << 2) & 0x100u);
+        const uint32_t i7 = uint32_t(q[7]) | ((hi << 1) & 0x100u);
+        g = _mm256_set_epi32(static_cast<int>(iqtab::iq3s_grid[i7]), static_cast<int>(iqtab::iq3s_grid[i6]),
+                             static_cast<int>(iqtab::iq3s_grid[i5]), static_cast<int>(iqtab::iq3s_grid[i4]),
+                             static_cast<int>(iqtab::iq3s_grid[i3]), static_cast<int>(iqtab::iq3s_grid[i2]),
+                             static_cast<int>(iqtab::iq3s_grid[i1]), static_cast<int>(iqtab::iq3s_grid[i0]));
         sgn = sgn_vec_at(sb + 74 + ib * 4);
         const uint8_t s = sb[106 + (ib >> 1)];
         const int si = (ib & 1) ? (s >> 4) : (s & 15);
@@ -306,6 +318,12 @@ template <int CODE, int M>
 NCX_IQ_FN void rows_iq_std_m_avx2(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, float* const* outs) {
     using Dec = IqDec32Avx2<CODE>;
     const size_t rowb = static_cast<size_t>(nsb) * Dec::SBB;
+    auto dec_one = [](const uint8_t* sb, int ib, const Q8KBlk& qxb) -> __m256i {
+        __m256i g, sgn, sc;
+        Dec::decode(sb, ib, g, sgn, sc);
+        const __m256i xv = _mm256_load_si256(reinterpret_cast<const __m256i*>(qxb.qs + ib * 32));
+        return _mm256_madd_epi16(_mm256_maddubs_epi16(g, _mm256_sign_epi8(xv, sgn)), sc);
+    };
     for (int i = 0; i < nrows; ++i) {
         const uint8_t* rowp = base + static_cast<size_t>(r0 + i) * rowb;
         __m256 accf[M];
@@ -316,25 +334,49 @@ NCX_IQ_FN void rows_iq_std_m_avx2(const uint8_t* base, int nsb, int r0, int nrow
             if (!any_nz) continue;
             const uint8_t* sb = rowp + static_cast<size_t>(s) * Dec::SBB;
             _mm_prefetch(reinterpret_cast<const char*>(sb + 2048), _MM_HINT_T0);
-            __m256i acci[M];
-            for (int m = 0; m < M; ++m) acci[m] = _mm256_setzero_si256();
-            for (int ib = 0; ib < 8; ++ib) {
-                const uint8_t bit = static_cast<uint8_t>(1u << ib);
-                if (!(any_nz & bit)) continue;
-                __m256i g, sgn, sc;
-                Dec::decode(sb, ib, g, sgn, sc);
-                for (int m = 0; m < M; ++m) {
-                    if (!(qx[m][s].nz32 & bit)) continue;
-                    const __m256i xv = _mm256_load_si256(reinterpret_cast<const __m256i*>(qx[m][s].qs + ib * 32));
-                    const __m256i xs = _mm256_sign_epi8(xv, sgn);
-                    const __m256i p16 = _mm256_maddubs_epi16(g, xs);
-                    acci[m] = iq_madd_acc(acci[m], p16, sc);
+            if constexpr (M == 1) {
+                __m256i acci;
+                if (any_nz == 0xFFu) {
+                    // Dense superblock fast path: unroll all 8 subblocks with 4 independent int32 accumulators (bit-exact).
+                    __m256i a0 = dec_one(sb, 0, qx[0][s]);
+                    __m256i a1 = dec_one(sb, 1, qx[0][s]);
+                    __m256i a2 = dec_one(sb, 2, qx[0][s]);
+                    __m256i a3 = dec_one(sb, 3, qx[0][s]);
+                    a0 = _mm256_add_epi32(a0, dec_one(sb, 4, qx[0][s]));
+                    a1 = _mm256_add_epi32(a1, dec_one(sb, 5, qx[0][s]));
+                    a2 = _mm256_add_epi32(a2, dec_one(sb, 6, qx[0][s]));
+                    a3 = _mm256_add_epi32(a3, dec_one(sb, 7, qx[0][s]));
+                    acci = _mm256_add_epi32(_mm256_add_epi32(a0, a1), _mm256_add_epi32(a2, a3));
+                } else {
+                    acci = _mm256_setzero_si256();
+                    for (int ib = 0; ib < 8; ++ib) {
+                        if (!(any_nz & static_cast<uint8_t>(1u << ib))) continue;
+                        acci = _mm256_add_epi32(acci, dec_one(sb, ib, qx[0][s]));
+                    }
                 }
-            }
-            const float dx = h2f_avx2(iq_u16(sb)) * Dec::K;
-            for (int m = 0; m < M; ++m) {
-                if (!qx[m][s].nz32) continue;
-                accf[m] = _mm256_fmadd_ps(_mm256_set1_ps(dx * qx[m][s].d), _mm256_cvtepi32_ps(acci[m]), accf[m]);
+                const float dx = h2f_avx2(iq_u16(sb)) * Dec::K;
+                accf[0] = _mm256_fmadd_ps(_mm256_set1_ps(dx * qx[0][s].d), _mm256_cvtepi32_ps(acci), accf[0]);
+            } else {
+                __m256i acci[M];
+                for (int m = 0; m < M; ++m) acci[m] = _mm256_setzero_si256();
+                for (int ib = 0; ib < 8; ++ib) {
+                    const uint8_t bit = static_cast<uint8_t>(1u << ib);
+                    if (!(any_nz & bit)) continue;
+                    __m256i g, sgn, sc;
+                    Dec::decode(sb, ib, g, sgn, sc);
+                    for (int m = 0; m < M; ++m) {
+                        if (!(qx[m][s].nz32 & bit)) continue;
+                        const __m256i xv = _mm256_load_si256(reinterpret_cast<const __m256i*>(qx[m][s].qs + ib * 32));
+                        const __m256i xs = _mm256_sign_epi8(xv, sgn);
+                        const __m256i p16 = _mm256_maddubs_epi16(g, xs);
+                        acci[m] = _mm256_add_epi32(acci[m], _mm256_madd_epi16(p16, sc));
+                    }
+                }
+                const float dx = h2f_avx2(iq_u16(sb)) * Dec::K;
+                for (int m = 0; m < M; ++m) {
+                    if (!qx[m][s].nz32) continue;
+                    accf[m] = _mm256_fmadd_ps(_mm256_set1_ps(dx * qx[m][s].d), _mm256_cvtepi32_ps(acci[m]), accf[m]);
+                }
             }
         }
         for (int m = 0; m < M; ++m) outs[m][i] = hsum8_ps(accf[m]);
@@ -583,6 +625,155 @@ NCX_IQ_FN void rows_q80_m_avx2(const uint8_t* base, int nsb, int r0, int nrows, 
     }
 }
 
+// Q2_K AVX2
+template <int M>
+void rows_q2k_m_avx2(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, float* const* outs) {
+    const size_t rowb = static_cast<size_t>(nsb) * 84u;
+    const __m256i m03 = _mm256_set1_epi8(0x03);
+    for (int i = 0; i < nrows; ++i) {
+        const uint8_t* rowp = base + static_cast<size_t>(r0 + i) * rowb;
+        __m256 accf[M];
+        for (int m = 0; m < M; ++m) accf[m] = _mm256_setzero_ps();
+        for (int s = 0; s < nsb; ++s) {
+            uint8_t any_nz = 0;
+            for (int m = 0; m < M; ++m) any_nz |= qx[m][s].nz32;
+            if (!any_nz) continue;
+            const uint8_t* sb = rowp + static_cast<size_t>(s) * 84u;
+            const uint8_t* sc16 = sb;
+            const float d = h2f_avx2(iq_u16(sb + 80));
+            const float dmin = h2f_avx2(iq_u16(sb + 82));
+            __m256i acci[M];
+            int32_t msum[M];
+            for (int m = 0; m < M; ++m) { acci[m] = _mm256_setzero_si256(); msum[m] = 0; }
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint8_t bit = static_cast<uint8_t>(1u << ib);
+                if (!(any_nz & bit)) continue;
+                const uint8_t b0 = sc16[2 * ib], b1 = sc16[2 * ib + 1];
+                const int s0 = b0 & 15, s1 = b1 & 15;
+                const int mn0 = b0 >> 4, mn1 = b1 >> 4;
+                const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sb + 16 + ((ib >> 2) << 5)));
+                const __m256i q2 = _mm256_and_si256(_mm256_srli_epi16(raw, 2 * (ib & 3)), m03);
+                const __m256i sc = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm_set1_epi16(static_cast<short>(s0))),
+                    _mm_set1_epi16(static_cast<short>(s1)), 1);
+                for (int m = 0; m < M; ++m) {
+                    if (!(qx[m][s].nz32 & bit)) continue;
+                    const __m256i xv = _mm256_load_si256(reinterpret_cast<const __m256i*>(qx[m][s].qs + ib * 32));
+                    acci[m] = _mm256_add_epi32(acci[m], _mm256_madd_epi16(_mm256_maddubs_epi16(q2, xv), sc));
+                    const int16_t* bs = qx[m][s].bsums8 + ib * 4;
+                    msum[m] += mn0 * (bs[0] + bs[1]) + mn1 * (bs[2] + bs[3]);
+                }
+            }
+            for (int m = 0; m < M; ++m) {
+                if (!qx[m][s].nz32) continue;
+                accf[m] = _mm256_fmadd_ps(_mm256_set1_ps(d * qx[m][s].d), _mm256_cvtepi32_ps(acci[m]), accf[m]);
+                accf[m] = _mm256_sub_ps(accf[m], _mm256_setr_ps(dmin * qx[m][s].d * static_cast<float>(msum[m]), 0, 0, 0, 0, 0, 0, 0));
+            }
+        }
+        for (int m = 0; m < M; ++m) outs[m][i] = hsum8_ps(accf[m]);
+    }
+}
+
+// Q6_K AVX2
+template <int M>
+void rows_q6k_m_avx2(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, float* const* outs) {
+    const size_t rowb = static_cast<size_t>(nsb) * 210u;
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    const __m256i m03 = _mm256_set1_epi8(0x03);
+    const __m256i c32 = _mm256_set1_epi8(32);
+    for (int i = 0; i < nrows; ++i) {
+        const uint8_t* rowp = base + static_cast<size_t>(r0 + i) * rowb;
+        __m256 accf[M];
+        for (int m = 0; m < M; ++m) accf[m] = _mm256_setzero_ps();
+        for (int s = 0; s < nsb; ++s) {
+            uint8_t any_nz = 0;
+            for (int m = 0; m < M; ++m) any_nz |= qx[m][s].nz32;
+            if (!any_nz) continue;
+            const uint8_t* sb = rowp + static_cast<size_t>(s) * 210u;
+            const float d = h2f_avx2(iq_u16(sb + 208));
+            const int8_t* sc16 = reinterpret_cast<const int8_t*>(sb + 192);
+            __m256i acci[M];
+            for (int m = 0; m < M; ++m) acci[m] = _mm256_setzero_si256();
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint8_t bit = static_cast<uint8_t>(1u << ib);
+                if (!(any_nz & bit)) continue;
+                const int half = ib >> 2;
+                const int plane = ib & 3;
+                const __m256i qlr = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sb + 64 * half + 32 * (plane & 1)));
+                const __m256i qhr = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sb + 128 + 32 * half));
+                const __m256i lo = _mm256_and_si256((plane >= 2) ? _mm256_srli_epi16(qlr, 4) : qlr, m0f);
+                const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(qhr, 2 * plane), m03);
+                const __m256i q6 = _mm256_sub_epi8(_mm256_or_si256(lo, _mm256_slli_epi16(hi, 4)), c32);
+                const __m256i qa = _mm256_abs_epi8(q6);
+                const __m256i sc = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm_set1_epi16(static_cast<short>(sc16[2 * ib]))),
+                    _mm_set1_epi16(static_cast<short>(sc16[2 * ib + 1])), 1);
+                for (int m = 0; m < M; ++m) {
+                    if (!(qx[m][s].nz32 & bit)) continue;
+                    const __m256i xv = _mm256_load_si256(reinterpret_cast<const __m256i*>(qx[m][s].qs + ib * 32));
+                    const __m256i xs = _mm256_sign_epi8(xv, q6);
+                    acci[m] = _mm256_add_epi32(acci[m], _mm256_madd_epi16(_mm256_maddubs_epi16(qa, xs), sc));
+                }
+            }
+            for (int m = 0; m < M; ++m) {
+                if (!qx[m][s].nz32) continue;
+                accf[m] = _mm256_fmadd_ps(_mm256_set1_ps(d * qx[m][s].d), _mm256_cvtepi32_ps(acci[m]), accf[m]);
+            }
+        }
+        for (int m = 0; m < M; ++m) outs[m][i] = hsum8_ps(accf[m]);
+    }
+}
+
+// GGUF MXFP4 AVX2: 8 x 17-byte blocks per 256-weight superblock ([e8m0, 16x split-half E2M1 nibbles])
+template <int M>
+void rows_mxfp4_m_avx2(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, float* const* outs) {
+    const size_t rowb = static_cast<size_t>(nsb) * 136u;
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m256i lut_mag = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12));
+    const __m256i lut_sgn = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1));
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    auto e8m0_half_f = [](uint8_t e) -> float {
+        uint32_t bits = (e >= 2u) ? (static_cast<uint32_t>(e - 1u) << 23) : (0x00200000u << e);
+        float f;
+        std::memcpy(&f, &bits, sizeof(f));
+        return f;
+    };
+    for (int i = 0; i < nrows; ++i) {
+        const uint8_t* rowp = base + static_cast<size_t>(r0 + i) * rowb;
+        __m256 accf[M];
+        for (int m = 0; m < M; ++m) accf[m] = _mm256_setzero_ps();
+        for (int s = 0; s < nsb; ++s) {
+            uint8_t any_nz = 0;
+            for (int m = 0; m < M; ++m) any_nz |= qx[m][s].nz32;
+            if (!any_nz) continue;
+            const uint8_t* sb = rowp + static_cast<size_t>(s) * 136u;
+            _mm_prefetch(reinterpret_cast<const char*>(sb + 2048), _MM_HINT_T0);
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint8_t bit = static_cast<uint8_t>(1u << ib);
+                if (!(any_nz & bit)) continue;
+                const uint8_t* blk = sb + ib * 17;
+                const float dw = e8m0_half_f(blk[0]);
+                const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 1));
+                const __m128i lo = _mm_and_si128(raw, m0f);
+                const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), m0f);
+                const __m256i nib = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+                const __m256i mag = _mm256_shuffle_epi8(lut_mag, nib);
+                const __m256i sgn = _mm256_shuffle_epi8(lut_sgn, nib);
+                for (int m = 0; m < M; ++m) {
+                    if (!(qx[m][s].nz32 & bit)) continue;
+                    const __m256i xv = _mm256_load_si256(reinterpret_cast<const __m256i*>(qx[m][s].qs + ib * 32));
+                    const __m256i xs = _mm256_sign_epi8(xv, sgn);
+                    const __m256i dp = _mm256_madd_epi16(_mm256_maddubs_epi16(mag, xs), ones16);
+                    accf[m] = _mm256_fmadd_ps(_mm256_set1_ps(dw * qx[m][s].d), _mm256_cvtepi32_ps(dp), accf[m]);
+                }
+            }
+        }
+        for (int m = 0; m < M; ++m) outs[m][i] = hsum8_ps(accf[m]);
+    }
+}
+
 template <int M>
 NCX_IQ_FN void dispatch_iq_m_avx2(int code, const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, float* const* outs) {
     if constexpr (M == 1) {
@@ -597,16 +788,19 @@ NCX_IQ_FN void dispatch_iq_m_avx2(int code, const uint8_t* base, int nsb, int r0
         }
     }
     switch (code) {
-        case DC_IQ1_S:   rows_iq1s_m_avx2<M>(base, nsb, r0, nrows, qx, outs); break;
-        case DC_IQ1_M:   rows_iq1m_m_avx2<M>(base, nsb, r0, nrows, qx, outs); break;
-        case DC_IQ2_XXS: rows_iq_std_m_avx2<DC_IQ2_XXS, M>(base, nsb, r0, nrows, qx, outs); break;
-        case DC_IQ2_XS:  rows_iq_std_m_avx2<DC_IQ2_XS, M>(base, nsb, r0, nrows, qx, outs); break;
-        case DC_IQ2_S:   rows_iq_std_m_avx2<DC_IQ2_S, M>(base, nsb, r0, nrows, qx, outs); break;
-        case DC_IQ3_XXS: rows_iq_std_m_avx2<DC_IQ3_XXS, M>(base, nsb, r0, nrows, qx, outs); break;
-        case DC_IQ3_S:   rows_iq_std_m_avx2<DC_IQ3_S, M>(base, nsb, r0, nrows, qx, outs); break;
-        case DC_IQ4_XS:  rows_iq_std_m_avx2<DC_IQ4_XS, M>(base, nsb, r0, nrows, qx, outs); break;
-        case DC_Q4_K:    rows_q4k_m_avx2<M>(base, nsb, r0, nrows, qx, outs); break;
-        case DC_Q8_0:    rows_q80_m_avx2<M>(base, nsb, r0, nrows, qx, outs); break;
+        case DC_IQ1_S:      rows_iq1s_m_avx2<M>(base, nsb, r0, nrows, qx, outs); break;
+        case DC_IQ1_M:      rows_iq1m_m_avx2<M>(base, nsb, r0, nrows, qx, outs); break;
+        case DC_IQ2_XXS:    rows_iq_std_m_avx2<DC_IQ2_XXS, M>(base, nsb, r0, nrows, qx, outs); break;
+        case DC_IQ2_XS:     rows_iq_std_m_avx2<DC_IQ2_XS, M>(base, nsb, r0, nrows, qx, outs); break;
+        case DC_IQ2_S:      rows_iq_std_m_avx2<DC_IQ2_S, M>(base, nsb, r0, nrows, qx, outs); break;
+        case DC_IQ3_XXS:    rows_iq_std_m_avx2<DC_IQ3_XXS, M>(base, nsb, r0, nrows, qx, outs); break;
+        case DC_IQ3_S:      rows_iq_std_m_avx2<DC_IQ3_S, M>(base, nsb, r0, nrows, qx, outs); break;
+        case DC_IQ4_XS:     rows_iq_std_m_avx2<DC_IQ4_XS, M>(base, nsb, r0, nrows, qx, outs); break;
+        case DC_Q4_K:       rows_q4k_m_avx2<M>(base, nsb, r0, nrows, qx, outs); break;
+        case DC_Q8_0:       rows_q80_m_avx2<M>(base, nsb, r0, nrows, qx, outs); break;
+        case DC_Q2_K:       rows_q2k_m_avx2<M>(base, nsb, r0, nrows, qx, outs); break;
+        case DC_Q6_K:       rows_q6k_m_avx2<M>(base, nsb, r0, nrows, qx, outs); break;
+        case DC_GGUF_MXFP4: rows_mxfp4_m_avx2<M>(base, nsb, r0, nrows, qx, outs); break;
         default: break;
     }
 }

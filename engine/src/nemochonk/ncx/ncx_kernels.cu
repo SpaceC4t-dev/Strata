@@ -6,6 +6,9 @@
 #include "../nc_pdl.cuh"
 #if !defined(STRATA_USE_HIP)
 #include <cooperative_groups.h>
+#else
+#include <cublas_v2.h>
+#include "ncx_s8_sdot4_r2.cuh"
 #endif
 
 #include <algorithm>
@@ -250,6 +253,48 @@ __global__ void k_decode_iq_mat(int code, const uint8_t* __restrict__ src, int n
             for (int k = 0; k < 8; ++k) v[k] = d * static_cast<float>(qs[k]);
             break;
         }
+#if defined(STRATA_USE_HIP)
+        case DC_Q2_K: {
+            const uint8_t scb = __ldg(sb + (lane >> 1));
+            const float dl = iq_fp16(iq_rd16(sb + 80)) * static_cast<float>(scb & 0x0Fu);
+            const float ml = iq_fp16(iq_rd16(sb + 82)) * static_cast<float>(scb >> 4);
+            const uint8_t* qp = sb + 16 + ((ib >> 2) << 5) + l * 8;
+            const int sh = (ib & 3) * 2;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) v[k] = fmaf(dl, static_cast<float>((__ldg(qp + k) >> sh) & 0x03u), -ml);
+            break;
+        }
+        case DC_Q6_K: {
+            const int half = ib >> 2;
+            const int plane = ib & 3;
+            const int lo_sh = (plane >= 2) ? 4 : 0;
+            const int hi_sh = plane * 2;
+            const uint8_t* ql = sb + 64 * half + 32 * (plane & 1) + l * 8;
+            const uint8_t* qh = sb + 128 + 32 * half + l * 8;
+            const float dl = iq_fp16(iq_rd16(sb + 208)) * static_cast<float>(static_cast<int8_t>(__ldg(sb + 192 + (lane >> 1))));
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int q = ((__ldg(ql + k) >> lo_sh) & 0x0Fu) | (((__ldg(qh + k) >> hi_sh) & 0x03u) << 4);
+                v[k] = dl * static_cast<float>(q - 32);
+            }
+            break;
+        }
+        case DC_GGUF_MXFP4: {
+            const uint8_t* blk = sb + ib * 17;
+            const uint32_t e = __ldg(blk);
+            const float d = (e >= 2u) ? __uint_as_float((e - 1u) << 23) : __uint_as_float(0x00200000u << e);
+            const uint8_t* qp = blk + 1 + (l & 1) * 8;
+            const int sh = (l >= 2) ? 4 : 0;
+            constexpr float kMag[8] = {0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f};
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const uint32_t q = (__ldg(qp + k) >> sh) & 0x0Fu;
+                const float m = kMag[q & 7u];
+                v[k] = d * ((q & 8u) ? -m : m);
+            }
+            break;
+        }
+#endif
         default:
             #pragma unroll
             for (int k = 0; k < 8; ++k) v[k] = 0.0f;
@@ -441,6 +486,7 @@ __global__ void __launch_bounds__(256) k_decode_iq_to_q8_64(
 namespace hipiq {
 bool launch_decode_r4_bf16(int code, const uint8_t* src, int rows, int cols, __nv_bfloat16* out, cudaStream_t st);
 bool launch_decode_r4_f32(int code, const uint8_t* src, int rows, int cols, float* out, cudaStream_t st);
+bool launch_decode_iq_f16_r2(int code, const uint8_t* src, int n_sb, __half* out, cudaStream_t st);
 }
 #else
 #include "ncx_iq_repack.cuh"
@@ -462,6 +508,18 @@ void launch_decode_bf16(int code, const uint8_t* src, int rows, int cols, bool f
     }
     k_decode_mat<__nv_bfloat16><<<rows, 128, 0, st>>>(code, src, rows, cols, fwht ? 1 : 0, e8p, out);
 }
+#if defined(STRATA_USE_HIP)
+void launch_decode_f16(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p,
+                       __half* out, cudaStream_t st) {
+    if (is_gguf_iq_code(code) && !fwht && (cols & 255) == 0) {
+        const int n_sb = (int)(((size_t)rows * (size_t)cols) >> 8);
+        if (hipiq::launch_decode_iq_f16_r2(code, src, n_sb, out, st)) return;
+        k_decode_iq_mat<__half><<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, out);
+        return;
+    }
+    k_decode_mat<__half><<<rows, 128, 0, st>>>(code, src, rows, cols, fwht ? 1 : 0, e8p, out);
+}
+#endif
 void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p,
                        float* out, cudaStream_t st) {
 #if defined(STRATA_USE_HIP)
@@ -955,6 +1013,18 @@ void launch_decode_iq_to_q8_64(int code, const uint8_t* src, int rows, int cols,
 void set_iq_dedup(bool) {}
 void prealloc_verify_scratch() { (void)hipdedup::ensure_scratch(); }
 void set_gguf_iq_layer_codes(int c1, int c2, const uint8_t* const* colw2_ptrs) { hipiq::set_layer_codes(c1, c2, colw2_ptrs); }
+#include "ncx_moe_f16_r2.cuh"
+void set_gguf_iq_max_exp(int max_exp) { hipiq::set_max_exp(max_exp); }
+bool launch_moe_f16_r2(void* cublas_handle, __half* f16_scratch, size_t f16_cap_halfs,
+                       const ExpDesc* tab, int c1, int c2,
+                       const int* h_es, int n_es,
+                       const __nv_bfloat16* z_all, const int* ids_all, const float* wts_all,
+                       int M_tot, int K10, float clamp_scale, float* z_acc_all, cudaStream_t st,
+                       bool is_strata, const uint8_t* e8p) {
+    return r2moef16::run_moe_f16_cross_chunk(cublas_handle, f16_scratch, f16_cap_halfs,
+                                             tab, c1, c2, h_es, n_es, z_all, ids_all, wts_all,
+                                             M_tot, K10, clamp_scale, z_acc_all, st, is_strata, e8p);
+}
 int hip_r4_code_for_iq(int code) { return hipiq::r4_code_for_iq(code); }
 int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st) {
     return hipiq::launch_repack_iq_to_r4(src_code, src, dst, total_blocks, st);
@@ -1630,6 +1700,9 @@ bool gemv_dm_supported(int K) { return g_trunk_dp && (K == 768 || K == 1536 || K
 void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y,
                          cudaStream_t st) {
 #if defined(STRATA_USE_HIP)
+    if (act ? hipq::try_launch_q8h_m1<true, __nv_bfloat16>(q, sc, x, M, N, K, fwht, cs, y, st)
+            : hipq::try_launch_q8h_m1<false, __nv_bfloat16>(q, sc, x, M, N, K, fwht, cs, y, st))
+        return;
     if (act ? hipq::try_launch_lds_tb<DC_S8, true, __nv_bfloat16>(q, sc, nullptr, nullptr, x, M, N, K, fwht, cs, y, st)
             : hipq::try_launch_lds_tb<DC_S8, false, __nv_bfloat16>(q, sc, nullptr, nullptr, x, M, N, K, fwht, cs, y, st))
         return;
@@ -1823,6 +1896,56 @@ __global__ void k_dequant_q8(const int8_t* __restrict__ q, const float* __restri
 void launch_dequant_q8(const int8_t* q, const float* sc, int N, int K, bool fwht, __nv_bfloat16* out, cudaStream_t st) {
     k_dequant_q8<<<N, 128, 0, st>>>(q, sc, K, fwht ? 1 : 0, out);
 }
+
+#if defined(STRATA_USE_HIP)
+// Coalesced S8_K -> FP16 [N, K] with warp-level FWHT128 (0 LDS, 0 barriers).
+__global__ void __launch_bounds__(256) k_dequant_q8_f16(
+    const int8_t* __restrict__ q, const float* __restrict__ sc, int N, int K, int fwht, __half* __restrict__ out) {
+    const int row = blockIdx.x;
+    if (row >= N) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nch = K >> 7;
+    for (int ch = warp; ch < nch; ch += 8) {
+        const size_t base = (size_t)row * (size_t)K + (size_t)ch * 128 + (size_t)lane * 4;
+        const char4 q4 = *reinterpret_cast<const char4*>(q + base);
+        const float s = sc[base >> 6];
+        float v[4] = {(float)q4.x * s, (float)q4.y * s, (float)q4.z * s, (float)q4.w * s};
+        if (fwht) warp_fwht128(v, lane);
+        __half h[4] = {
+            __float2half_rn(fminf(fmaxf(v[0], -65504.0f), 65504.0f)),
+            __float2half_rn(fminf(fmaxf(v[1], -65504.0f), 65504.0f)),
+            __float2half_rn(fminf(fmaxf(v[2], -65504.0f), 65504.0f)),
+            __float2half_rn(fminf(fmaxf(v[3], -65504.0f), 65504.0f))
+        };
+        *reinterpret_cast<uint2*>(out + base) = *reinterpret_cast<const uint2*>(h);
+    }
+}
+void launch_dequant_q8_f16(const int8_t* q, const float* sc, int N, int K, bool fwht, __half* out, cudaStream_t st) {
+    if ((K & 127) != 0) return;
+    k_dequant_q8_f16<<<N, 256, 0, st>>>(q, sc, N, K, fwht ? 1 : 0, out);
+}
+bool launch_s8_sdot4_gemm_bf16(const int8_t* wq, const float* wsc, const __nv_bfloat16* x,
+                               int M, int N, int K, bool fwht, bool act, float clamp_scale,
+                               __nv_bfloat16* y, void* scr, size_t scr_bytes, cudaStream_t st) {
+    return s8r2::launch_s8_sdot4_gemm_bf16_impl(wq, wsc, x, M, N, K, fwht, act, clamp_scale, y, scr, scr_bytes, st);
+}
+bool is_s8p32_iq_code(int code) {
+    return hipiq::is_s8p32_iq_code(code);
+}
+bool launch_quant_x_s8p32(const __nv_bfloat16* x, int M, int K, bool act, float clamp_scale,
+                          int8_t* xq, float* xs, cudaStream_t st) {
+    return s8r2::launch_quant_x_s8p32_impl(x, M, K, act, clamp_scale, xq, xs, st);
+}
+bool launch_decode_iq_s8p32(int code, const uint8_t* src, int rows, int cols,
+                            int8_t* wq, float* wsc, cudaStream_t st) {
+    return hipiq::launch_decode_iq_s8p32(code, src, rows, cols, wq, wsc, st);
+}
+bool launch_s8p32_gemm_bf16(const int8_t* xq, const float* xs, const int8_t* wq, const float* wsc,
+                            int M, int N, int K, int ldc, __nv_bfloat16* y, cudaStream_t st) {
+    return s8r2::launch_s8p32_gemm_bf16_impl(xq, xs, wq, wsc, M, N, K, ldc, y, st);
+}
+#endif
 
 // nc-fastmtp: the indexer's top-k rows come out of k_dsa_radix_topk / k_dsa_emit11 in the order threads won an atomicAdd, so the
 // attention summed the chosen keys in a different order from run to run (and from a window to a single row). Sort every row ascending
@@ -2835,6 +2958,11 @@ void hip_iq_dump_w2_zstat() {
         std::fprintf(stderr, "[p24] W2 activation zero-fraction: %llu / %llu = %.2f%%\n",
                      (unsigned long long)h[0], (unsigned long long)h[1], 100.0 * (double)h[0] / (double)h[1]);
     }
+}
+bool launch_gdp_in_hip_m1(const int codes[4], const uint8_t* const raws[4], const int ns[4],
+                          const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
+                          const __nv_bfloat16* x, int K, __nv_bfloat16* dst, cudaStream_t st) {
+    return hipiq::launch_gdp_in_hip_m1(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, K, dst, st);
 }
 #endif
 

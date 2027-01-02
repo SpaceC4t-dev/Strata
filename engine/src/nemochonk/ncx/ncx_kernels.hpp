@@ -27,6 +27,21 @@ struct ExpertScratch {
 
 void launch_decode_bf16(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p,
                         __nv_bfloat16* out, cudaStream_t st);
+#if defined(STRATA_USE_HIP)
+void launch_decode_f16(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p,
+                       __half* out, cudaStream_t st);
+void launch_dequant_q8_f16(const int8_t* q, const float* sc, int N, int K, bool fwht, __half* out, cudaStream_t st);
+bool launch_s8_sdot4_gemm_bf16(const int8_t* wq, const float* wsc, const __nv_bfloat16* x,
+                               int M, int N, int K, bool fwht, bool act, float clamp_scale,
+                               __nv_bfloat16* y, void* scr, size_t scr_bytes, cudaStream_t st);
+bool is_s8p32_iq_code(int code);
+bool launch_quant_x_s8p32(const __nv_bfloat16* x, int M, int K, bool act, float clamp_scale,
+                          int8_t* xq, float* xs, cudaStream_t st);
+bool launch_decode_iq_s8p32(int code, const uint8_t* src, int rows, int cols,
+                            int8_t* wq, float* wsc, cudaStream_t st);
+bool launch_s8p32_gemm_bf16(const int8_t* xq, const float* xs, const int8_t* wq, const float* wsc,
+                            int M, int N, int K, int ldc, __nv_bfloat16* y, cudaStream_t st);
+#endif
 void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p, float* out,
                        cudaStream_t st);
 void launch_gather_embed(const __nv_bfloat16* table, const int* d_ids, int T, int H, __nv_bfloat16* out, cudaStream_t st);
@@ -271,8 +286,18 @@ void set_iq_dedup(bool on);
 void prealloc_verify_scratch();
 #if defined(STRATA_USE_HIP)
 void set_gguf_iq_layer_codes(int c1, int c2, const uint8_t* const* colw2_ptrs = nullptr);
+void set_gguf_iq_max_exp(int max_exp);
+bool launch_moe_f16_r2(void* cublas_handle, __half* f16_scratch, size_t f16_cap_halfs,
+                       const ExpDesc* tab, int c1, int c2,
+                       const int* h_es, int n_es,
+                       const __nv_bfloat16* z_all, const int* ids_all, const float* wts_all,
+                       int M_tot, int K10, float clamp_scale, float* z_acc_all, cudaStream_t st,
+                       bool is_strata = false, const uint8_t* e8p = nullptr);
 void hip_iq_init_act_buf();
 void hip_iq_dump_w2_zstat();
+bool launch_gdp_in_hip_m1(const int codes[4], const uint8_t* const raws[4], const int ns[4],
+                          const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
+                          const __nv_bfloat16* x, int K, __nv_bfloat16* dst, cudaStream_t st);
 int hip_r4_code_for_iq(int code);
 int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st);
 size_t hip_colw2_expert_bytes(int code);

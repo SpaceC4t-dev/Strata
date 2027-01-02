@@ -46,6 +46,7 @@ enum Code : int {
     C_BF16 = 16, C_F32 = 17, C_I32 = 18, C_I16 = 19, C_U16 = 20, C_U8 = 21,
     C_IQ1_S = 31, C_IQ1_M = 32, C_IQ2_XXS = 33, C_IQ2_XS = 34, C_IQ2_S = 35,
     C_IQ3_XXS = 36, C_IQ3_S = 37, C_IQ4_XS = 38, C_Q4_K = 39, C_Q8_0 = 40,
+    C_Q2_K = 47, C_Q6_K = 48, C_GGUF_MXFP4 = 49,
 #if defined(STRATA_USE_HIP)
     C_R4_IQ3S = 41, C_R4_IQ3XXS = 42, C_R4_IQ2_32 = 43, C_R4_IQ2_16 = 44, C_R4_IQ1_16 = 45, C_R4_IQ1_32 = 46
 #else
@@ -54,7 +55,9 @@ enum Code : int {
 #endif
 };
 #if defined(STRATA_USE_HIP)
-inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_R4_IQ1_32; }
+inline bool code_is_gguf_iq(int code) {
+    return (code >= C_IQ1_S && code <= C_R4_IQ1_32) || (code >= C_Q2_K && code <= C_GGUF_MXFP4);
+}
 #else
 inline bool code_is_r4(int code) { return code >= C_R4_IQ3S_32 && code <= C_R4_IQ1_16; }
 inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_R4_IQ1_16; }
@@ -111,6 +114,7 @@ struct Pack {
     const uint8_t* map = nullptr;
     uint64_t size = 0;
     int fd = -1;
+    int fd_direct = -1;  // Linux opt-in NCX_DIRECT_IO=1 (O_DIRECT fd for zero-cache NVMe expert reads)
     void* win_file = nullptr;  // Windows: primary file HANDLE and mapping HANDLE (unused on POSIX)
     void* win_map = nullptr;
     mutable std::mutex win_pool_mu;         // P27: per-thread exclusive Windows read HANDLE pool
