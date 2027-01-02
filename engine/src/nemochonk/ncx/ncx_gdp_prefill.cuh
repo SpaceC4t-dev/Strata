@@ -2249,7 +2249,30 @@ static void launch_gdp_prefill_fused_t(__nv_bfloat16* d_fused, __nv_bfloat16* q_
             k_gdp_onorm_gated_strided<HEADS><<<(total_heads + 3) / 4, 128, 0, st>>>(d_o, d_fused, o_norm_w, d_onorm, total_heads, H, eps);
             return;
         } else if (!scan_wave_off && scan_mode != 1 && hip_grouped_arch_gen() >= 10) {
-            k_gdp_scan_wave<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
+            static const int wy_r2_early = [] {
+                const char* v = std::getenv("NCX_GDP_WY_R2");
+                return v ? std::atoi(v) : 0;
+            }();
+            int r2_sub_e = 0;
+            uint8_t* r2_ws_e = (wy_r2_early && scan_mode == 0 && T >= 32) ? gdpr2::get_wy_r2_ws(dev, H, r2_sub_e) : nullptr;
+            if (r2_ws_e && r2_sub_e >= 4) {
+                static const bool reported_e = (std::fprintf(stderr, "[ncx] RDNA2 GDP WY chunkwise scan active (C=16, fdot2%s)\n", wy_r2_early >= 2 ? ", vec" : ""), true);
+                (void)reported_e;
+                const int n_chunks = (T + 15) / 16;
+                for (int ch0 = 0; ch0 < n_chunks; ch0 += r2_sub_e) {
+                    const int sc = std::min(r2_sub_e, n_chunks - ch0);
+                    const int t_base = ch0 * 16;
+                    if (wy_r2_early >= 2) {
+                        gdpr2::k_gdp_wy_prep_c16_r2<true><<<dim3(sc, H), 256, 0, st>>>(d_fused, A_log, dt_bias, r2_ws_e, t_base, T, H, decay_lower_bound);
+                        gdpr2::k_gdp_wy_scan_c16_r2<true><<<dim3(H, 8), 256, 0, st>>>(r2_ws_e, ssm, d_o, t_base, T, sc, H);
+                    } else {
+                        gdpr2::k_gdp_wy_prep_c16_r2<false><<<dim3(sc, H), 256, 0, st>>>(d_fused, A_log, dt_bias, r2_ws_e, t_base, T, H, decay_lower_bound);
+                        gdpr2::k_gdp_wy_scan_c16_r2<false><<<dim3(H, 8), 256, 0, st>>>(r2_ws_e, ssm, d_o, t_base, T, sc, H);
+                    }
+                }
+            } else {
+                k_gdp_scan_wave<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
+            }
             if (g_probe) g_probe("g_scan");
             const int total_heads = T * H;
             k_gdp_onorm_gated_strided<HEADS><<<(total_heads + 3) / 4, 128, 0, st>>>(d_o, d_fused, o_norm_w, d_onorm, total_heads, H, eps);

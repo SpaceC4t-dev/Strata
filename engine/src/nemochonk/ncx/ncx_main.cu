@@ -8145,6 +8145,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         }
         Layer& l = L[(size_t)li];
         if (l.ffn != 2) {
+            if (lm_prof) CK(cudaEventRecord(lme[0], st));
             const bool did_mir = begin_dsa_mirror(l);
             for (int c = 0; c < S; ++c) {
                 const int off = chunks[(size_t)c].off;
@@ -8178,10 +8179,12 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             }
             if (did_mir) end_dsa_mirror(l);
             if (l.mixer == 1) ++gdp_idx;
+            if (lm_prof) { CK(cudaEventRecord(lme[1], st)); lm_t_dense += ev_ms(lme[0], lme[1]); }
             if (layer_cb) CK(cudaEventRecord(ev_super_ly[li & 1], st));
             continue;
         }
         // MoE layer: B1 = router + down + mixer for all S chunks in exact sequential order
+        if (lm_prof) CK(cudaEventRecord(lme[0], st));
         const bool did_mir = begin_dsa_mirror(l);
         int peer_sent = 0, peer_done = 0, peer_head = 0, peer_tail = 0, peer_inflight = 0, zacc_ready = 0;
         int peer_tc[2] = {0, 0};
@@ -8249,6 +8252,56 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         if (l.mixer == 1) ++gdp_idx;
         if (lm_prof) { CK(cudaEventRecord(lme[1], st)); lm_t_b1 += ev_ms(lme[0], lme[1]); }
         else if (lm_sync) { CK(cudaStreamSynchronize(st)); }
+        static const bool route_prof = std::getenv("NCX_ROUTE_PROF") && std::atoi(std::getenv("NCX_ROUTE_PROF")) != 0;
+        if (route_prof) {
+            std::vector<int32_t> h_ids((size_t)M_tot * TOPK);
+            std::vector<float> h_wts((size_t)M_tot * TOPK);
+            CK(cudaMemcpyAsync(h_ids.data(), d_lm_ids, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(h_wts.data(), d_lm_wts, h_wts.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            int ecnt[NEXP] = {};
+            long n_lt01 = 0, n_lt02 = 0, n_lt05 = 0;
+            double w_top[TOPK] = {}, w_tot_all = 0.0, w_res = 0.0;
+            const size_t bg = (size_t)l.moe_slot * NEXP;
+            for (int t = 0; t < M_tot; ++t) {
+                float tw[TOPK];
+                float tsum = 0.0f;
+                for (int k = 0; k < TOPK; ++k) {
+                    const int e = h_ids[(size_t)t * TOPK + k];
+                    const float w = h_wts[(size_t)t * TOPK + k];
+                    tw[k] = w;
+                    tsum += w;
+                    if (e >= 0 && e < NEXP) {
+                        ++ecnt[e];
+                        if (tier.res[bg + (size_t)e] >= 0) w_res += w;
+                    }
+                    if (w < 0.01f) ++n_lt01;
+                    if (w < 0.02f) ++n_lt02;
+                    if (w < 0.05f) ++n_lt05;
+                }
+                std::sort(tw, tw + TOPK, std::greater<float>());
+                double c = 0.0;
+                for (int k = 0; k < TOPK; ++k) { c += tw[k]; w_top[k] += (tsum > 0 ? c / tsum : 0.0); }
+                w_tot_all += tsum;
+            }
+            // Bins: 0, 1-4, 5-8, 9-16, 17-32, 33-64, 65-128, 129-256, 257+
+            int be[9] = {}; long bp[9] = {};
+            for (int e = 0; e < NEXP; ++e) {
+                const int c = ecnt[e];
+                int bi = c == 0 ? 0 : c <= 4 ? 1 : c <= 8 ? 2 : c <= 16 ? 3 : c <= 32 ? 4 : c <= 64 ? 5 : c <= 128 ? 6 : c <= 256 ? 7 : 8;
+                ++be[bi]; bp[bi] += c;
+            }
+            std::fprintf(stderr, "[route-prof] L%02d ms=%02d M=%d c1=%d c2=%d res_w=%.1f%% | exp=[%d,%d,%d,%d,%d,%d,%d,%d,%d] pairs=[%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld] | topk_cum=[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f]%% | w<0.01=%.1f%% w<0.02=%.1f%% w<0.05=%.1f%%\n",
+                         li, l.moe_slot, M_tot, h_tab_meta[bg].c1, h_tab_meta[bg].c2,
+                         w_tot_all > 0 ? 100.0 * w_res / w_tot_all : 0.0,
+                         be[0], be[1], be[2], be[3], be[4], be[5], be[6], be[7], be[8],
+                         bp[0], bp[1], bp[2], bp[3], bp[4], bp[5], bp[6], bp[7], bp[8],
+                         100.0 * w_top[0] / M_tot, 100.0 * w_top[2] / M_tot, 100.0 * w_top[4] / M_tot,
+                         100.0 * w_top[6] / M_tot, 100.0 * w_top[7] / M_tot, 100.0 * w_top[9] / M_tot,
+                         100.0 * n_lt01 / ((double)M_tot * TOPK),
+                         100.0 * n_lt02 / ((double)M_tot * TOPK),
+                         100.0 * n_lt05 / ((double)M_tot * TOPK));
+        }
         pmark("super_mix");
         // B2 = routed experts: resident first, then each off-card staging group ONCE across all S chunks!
 #if defined(STRATA_USE_HIP)
